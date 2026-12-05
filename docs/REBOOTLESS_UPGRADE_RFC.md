@@ -94,10 +94,20 @@ the active production GPU or bypass AGENTS.md hardware rules.
 
 - `tools/live_upgrade_discovery.py`: read-only Linux discovery of distribution,
   package-command presence, session hints, init, lockdown, NVIDIA module
-  holders/refcounts, DRM node ownership and candidate GPU/DMA-BUF descriptors.
+  holders/refcounts, PCI display/accelerator ownership and IOMMU group hints,
+  DRM node and connector ownership, and candidate GPU/DMA-BUF descriptors.
   A missing or inaccessible observation is not evidence of zero references;
   path-based descriptor counts cannot enumerate all aliases, mappings, leases,
   namespaces or GPU clients. The output never grants activation eligibility.
+- `tools/live_upgrade_module_plan.py`: inspect staged module metadata using
+  the real read-only kmod modinfo command, rechecking artifact identity
+  before and after inspection. Derive a deterministic internal hard-dependency
+  order and its reverse; reject duplicate normalized names and cycles.
+  Report external dependencies, unresolved softdeps, firmware requirements,
+  kernel-release mismatches and missing signature metadata. This is a
+  candidate plan only: built-in and installed dependency compatibility,
+  symbol versions, actual signature trust, softdeps and loaded-module
+  ownership are still unqualified. Never execute these orders as commands.
 - `tools/live_upgrade_simulation.py`: bind the old and new selected-artifact
   manifests to a journal, verify both identities before the simulated
   transition, and exercise an in-memory fixture only. It records intent
@@ -123,6 +133,13 @@ python3 tools/live_upgrade_artifacts.py /path/to/staged-generation \
   --kernel "$(uname -r)" --verify manifest.json
 ```
 
+Inspect the module metadata in the same staged directory with:
+
+```sh
+python3 tools/live_upgrade_module_plan.py /path/to/staged-generation manifest.json \
+  --kernel "$(uname -r)"
+```
+
 These commands read staged files only. Preserve both generations and their
 manifests; the output reports no live activation eligibility.
 
@@ -134,6 +151,7 @@ python3 -B tests/offline/test_live_upgrade_journal.py
 python3 -B tests/offline/test_live_upgrade_artifacts.py
 python3 -B tests/offline/test_live_upgrade_discovery.py
 python3 -B tests/offline/test_live_upgrade_simulation.py
+python3 -B tests/offline/test_live_upgrade_module_plan.py
 ```
 
 Process-death tests use temporary SQLite databases and synthetic evidence, not
