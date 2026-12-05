@@ -79,4 +79,10 @@ KERNEL=="nvidia-rs-modeset", MODE="0666"
 KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
 EOF
   fi
+  cat <<'EOF'
+# Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
+EOF
 }

@@ -41,7 +41,12 @@ typedef uint64_t resource_size_t;
 #define NV_RS_IS_ENABLED_1(x) NV_RS_IS_ENABLED_2(NV_RS_ARG_PLACEHOLDER_##x)
 #define IS_ENABLED(option) NV_RS_IS_ENABLED_1(option)
 #endif
+static unsigned int fixture_pci_module_refs;
+#define THIS_MODULE NULL
+#define __module_get(m) ((void)(m), ++fixture_pci_module_refs)
+#define module_put(m) do { (void)(m); assert(fixture_pci_module_refs); --fixture_pci_module_refs; } while (0)
 struct mutex {int placeholder;};
+#define DEFINE_MUTEX(name) struct mutex name = {0}
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
 static void mutex_unlock(struct mutex*m){(void)m;}
@@ -57,7 +62,11 @@ struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
-struct device {u64 mask,stream;};
+struct device {u64 mask,stream;bool locked;};
+static inline bool device_trylock(struct device *d)
+{ if (d->locked) return false; d->locked = true; return true; }
+static inline void device_unlock(struct device *d)
+{ assert(d->locked); d->locked = false; }
 struct pci_driver {const char *name;};
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource {struct resource *child; resource_size_t start,len; unsigned long flags;};
@@ -158,6 +167,9 @@ static void pci_iounmap(struct pci_dev*p,void*mem){assert(mem==mmio&&p->mappings
 static int dma_set_mask_and_coherent(struct device*d,u64 mask){if(fail_at==5)return -EIO;d->mask=mask;d->stream=mask;return 0;}
 /* `mask` is the coherent mask, `stream` the streaming one. */
 static int dma_set_mask(struct device*d,u64 mask){if(fail_at==6)return -EIO;d->stream=mask;return 0;}
+#define U32_MAX UINT32_MAX
+/* The device's max DMA segment size (the mock maps no scatterlists). */
+static void dma_set_max_seg_size(struct device*d,unsigned int size){(void)d;(void)size;}
 static u64 dma_get_mask(struct device*d){return d->stream;}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
 static void pci_set_master(struct pci_dev*p){p->master=true;}
@@ -198,3 +210,6 @@ static u32 readl(const void *address)
 #endif
 }
 static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);*(u32*)address=value;}
+static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
+static inline void iounmap(void *addr) { (void)addr; }
+static inline void wmb(void) {}
