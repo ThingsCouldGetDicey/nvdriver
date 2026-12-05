@@ -1,7 +1,7 @@
 # RFC: rebootless graphics driver upgrades across Linux environments
 
-Status: **offline protocol reference only**. No live swap, hardware access,
-package changes, or certified platform adapter is provided by this patch.
+Status: **offline transaction and staged-artifact tooling**. No live swap,
+hardware access, package changes, or certified platform adapter is provided.
 
 ## Goal and scope
 
@@ -55,15 +55,17 @@ activation, not ordinary installation. Kernel upgrades are a separate problem.
 5. **Recovery:** durable intent journal before each externally visible
    action, independent observation after interruption, no blind replay.
    Restore the old generation and session if feasible; report
-   RECOVERY_REQUIRED when rollback cannot be proved. The reference model is
-   in-memory only; it does not implement a journal or an executor.
+   RECOVERY_REQUIRED when rollback cannot be proved. The reference model
+   is now backed by an optional persistent journal; no live executor exists.
 
 ## Qualification
 
 The offline model exercises transition ordering and conservative gates.
 Synthetic adapter tests demonstrate policy portability, not distro or
-hardware compatibility. Next build concrete read-only discovery adapters,
-mock privileged actions and inject interruption/failure at every boundary.
+hardware compatibility. The offline journal tests inject process death before
+and after commit at each of the eight transitions. Next build concrete read-only
+discovery adapters, bind manifests to transaction identities, and qualify a
+mock privileged-action adapter before any live executor.
 Then qualify using disposable QEMU environments for control-plane behavior,
 and dedicated recoverable physical GPUs for actual display and client
 continuity. Test matrix includes each package/session/security combination
@@ -72,6 +74,49 @@ rollback, CPU fallback, OpenGL/Vulkan/CUDA client recovery, frame continuity,
 latency and performance regression. Unsupported cases must return a precise
 blocker without mutating the system. Never test a destructive transition on
 the active production GPU or bypass AGENTS.md hardware rules.
+
+## Implemented offline foundation
+
+- `tools/live_upgrade_transaction.py`: strict transition and evidence gates.
+- `tools/live_upgrade_journal.py`: exclusive journal creation, SQLite rollback
+  journal and FULL synchronous commit, expected-revision checks, ordered
+  history validation, and recovery classification. Reopen does not replay
+  external operations. A nonterminal phase after interruption requires
+  independent observation. The SQLite journal is not a global GPU transaction
+  lock; a future executor must hold a separate system-wide lock and revalidate
+  fresh observations and artifact identity before acting.
+- `tools/live_upgrade_artifacts.py`: deterministic SHA-256 manifests of
+  explicitly listed regular files. Checks content and kernel-release labels,
+  rejects symlink traversal, duplicate records, changed/missing files and
+  mismatched labels. Identity checks alone do not certify module ABI, trust,
+  signature validity or dependency closure. Do not assume immutable artifacts
+  after verification; later activation must independently secure/recheck them.
+
+For a staged directory, provide a JSON mapping relative filenames to
+`module`, `firmware` or `userspace`. For example:
+
+```sh
+python3 tools/live_upgrade_artifacts.py /path/to/staged-generation \
+  --kernel "$(uname -r)" --inventory inventory.json > manifest.json
+python3 tools/live_upgrade_artifacts.py /path/to/staged-generation \
+  --kernel "$(uname -r)" --verify manifest.json
+```
+
+These commands read staged files only. Preserve both generations and their
+manifests; the output reports no live activation eligibility.
+
+Run offline tests (also repeat with Python `-O`):
+
+```sh
+python3 -B tests/offline/test_live_upgrade_transaction.py
+python3 -B tests/offline/test_live_upgrade_journal.py
+python3 -B tests/offline/test_live_upgrade_artifacts.py
+```
+
+Process-death tests use temporary SQLite databases and synthetic evidence, not
+hardware or a power-loss qualification. The existing dev_reload and Stage 1
+reload helpers remain unchanged; closing clients or stopping the graphical
+session is not session-preserving migration.
 
 ## Public design references
 

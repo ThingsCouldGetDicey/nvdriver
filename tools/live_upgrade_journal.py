@@ -1,0 +1,131 @@
+"""Durable, offline upgrade protocol journal. No live driver operations.
+
+Only the reference state machine is persisted. A real adapter must independently
+observe hardware and session state; this journal grants no activation authority.
+"""
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import sqlite3
+from live_upgrade_transaction import Environment, Evidence, Event, Phase, Preflight, Transaction
+
+TERMINAL = frozenset((Phase.ABORTED, Phase.COMMITTED, Phase.ROLLED_BACK,
+                      Phase.RECOVERY_REQUIRED))
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def evidence_values(kind, value):
+    if not isinstance(value, dict) or set(value) != set(kind.__dataclass_fields__):
+        raise ValueError("invalid evidence fields")
+    if any(type(v) is not bool for v in value.values()):
+        raise ValueError("evidence must be explicit booleans")
+    return kind(**value)
+
+
+class Journal:
+    """One local SQLite file per transaction, rollback journal + synchronous FULL.
+
+    Each append is serialized using BEGIN IMMEDIATE and checks the expected
+    revision. Never automatically replay external effects after interruption.
+    Local filesystem durability depends on filesystem/OS guarantees.
+    """
+    def __init__(self, path, *, create=False, environment=None, preflight=None):
+        self.path = Path(path).absolute()
+        if create:
+            if not isinstance(environment, Environment) or not isinstance(preflight, Preflight):
+                raise ValueError("environment and preflight required")
+            evidence_values(Preflight, asdict(preflight))
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        # mode=rw forbids silently creating missing journals on resume.
+        self.db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True,
+                                  isolation_level=None, timeout=0)
+        try:
+            self.db.execute("PRAGMA synchronous=FULL")
+            if self.db.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+                raise ValueError("unsupported journal mode")
+            if create:
+                self.db.execute("BEGIN IMMEDIATE")
+                self.db.execute("CREATE TABLE header (id INTEGER PRIMARY KEY CHECK(id=1), "
+                                "version INTEGER NOT NULL, environment TEXT NOT NULL, preflight TEXT NOT NULL)")
+                self.db.execute("CREATE TABLE events (revision INTEGER PRIMARY KEY, "
+                                "event TEXT NOT NULL, evidence TEXT NOT NULL, phase TEXT NOT NULL)")
+                self.db.execute("INSERT INTO header VALUES (1,1,?,?)",
+                                (encode(asdict(environment)), encode(asdict(preflight))))
+                self.db.commit()
+                # Persist the directory entry as well as the database contents.
+                dfd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            self.snapshot()
+        except BaseException:
+            self.db.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.db.close()
+
+    def _replay(self):
+        rows = self.db.execute("SELECT version,environment,preflight FROM header WHERE id=1").fetchall()
+        if len(rows) != 1 or rows[0][0] != 1:
+            raise ValueError("invalid journal header")
+        env = Environment(**json.loads(rows[0][1]))
+        preflight = evidence_values(Preflight, json.loads(rows[0][2]))
+        state = Transaction()
+        revision = 0
+        for seq, event, evidence, phase in self.db.execute(
+                "SELECT revision,event,evidence,phase FROM events ORDER BY revision"):
+            if seq != revision + 1:
+                raise ValueError("journal revision gap")
+            state = state.advance(Event[event], evidence_values(Evidence, json.loads(evidence)),
+                                  environment=env, preflight=preflight)
+            if state.phase.name != phase:
+                raise ValueError("journal phase mismatch")
+            revision = seq
+        return revision, state, env, preflight
+
+    def snapshot(self):
+        self.db.execute("BEGIN")
+        try:
+            revision, state, _, _ = self._replay()
+            return revision, state
+        finally:
+            self.db.rollback()
+
+    def append(self, expected_revision, event, evidence=Evidence()):
+        if type(expected_revision) is not int or expected_revision < 0 or not isinstance(event, Event):
+            raise ValueError("invalid revision or event")
+        evidence_values(Evidence, asdict(evidence))
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            revision, state, env, preflight = self._replay()
+            if revision != expected_revision:
+                raise ValueError("stale transaction revision")
+            next_state = state.advance(event, evidence, environment=env, preflight=preflight)
+            self.db.execute("INSERT INTO events VALUES (?,?,?,?)",
+                            (revision + 1, event.name, encode(asdict(evidence)), next_state.phase.name))
+            self.db.commit()
+            return revision + 1, next_state
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def recovery_status(self):
+        revision, state = self.snapshot()
+        if state.phase in TERMINAL:
+            action = "terminal"
+        elif state.phase is Phase.STAGED:
+            action = "staged_no_effect"
+        else:
+            action = "independent_observation_required"
+        return {"revision": revision, "phase": state.phase.name, "action": action,
+                "automatic_effect_replay": False, "live_activation_supported": False}
