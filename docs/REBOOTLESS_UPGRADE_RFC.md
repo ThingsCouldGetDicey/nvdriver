@@ -1,6 +1,6 @@
 # RFC: rebootless graphics driver upgrades across Linux environments
 
-Status: **offline transaction and staged-artifact tooling**. No live swap,
+Status: **read-only discovery and offline upgrade orchestration**. No live swap,
 hardware access, package changes, or certified platform adapter is provided.
 
 ## Goal and scope
@@ -63,9 +63,9 @@ activation, not ordinary installation. Kernel upgrades are a separate problem.
 The offline model exercises transition ordering and conservative gates.
 Synthetic adapter tests demonstrate policy portability, not distro or
 hardware compatibility. The offline journal tests inject process death before
-and after commit at each of the eight transitions. Next build concrete read-only
-discovery adapters, bind manifests to transaction identities, and qualify a
-mock privileged-action adapter before any live executor.
+and after commit at each of the eight transitions. Next extend the read-only
+discovery adapters for individual compositor, package, and security systems;
+qualify actual adapters in disposable environments before any live executor.
 Then qualify using disposable QEMU environments for control-plane behavior,
 and dedicated recoverable physical GPUs for actual display and client
 continuity. Test matrix includes each package/session/security combination
@@ -92,6 +92,27 @@ the active production GPU or bypass AGENTS.md hardware rules.
   signature validity or dependency closure. Do not assume immutable artifacts
   after verification; later activation must independently secure/recheck them.
 
+- `tools/live_upgrade_discovery.py`: read-only Linux discovery of distribution,
+  package-command presence, session hints, init, lockdown, NVIDIA module
+  holders/refcounts, DRM node ownership and candidate GPU/DMA-BUF descriptors.
+  A missing or inaccessible observation is not evidence of zero references;
+  path-based descriptor counts cannot enumerate all aliases, mappings, leases,
+  namespaces or GPU clients. The output never grants activation eligibility.
+- `tools/live_upgrade_simulation.py`: bind the old and new selected-artifact
+  manifests to a journal, verify both identities before the simulated
+  transition, and exercise an in-memory fixture only. It records intent
+  before simulated effects, refuses to restart a nonfresh transaction, and
+  records rollback only from independent synthetic observation. A version-1
+  unbound journal remains readable but is rejected by the bound simulator.
+  Version-2 manifest hashes are integrity labels, not signed evidence.
+  The simulator is not a real compositor or module executor.
+
+Run discovery without privilege escalation, module access or service changes:
+
+```sh
+python3 -B tools/live_upgrade_discovery.py
+```
+
 For a staged directory, provide a JSON mapping relative filenames to
 `module`, `firmware` or `userspace`. For example:
 
@@ -111,6 +132,8 @@ Run offline tests (also repeat with Python `-O`):
 python3 -B tests/offline/test_live_upgrade_transaction.py
 python3 -B tests/offline/test_live_upgrade_journal.py
 python3 -B tests/offline/test_live_upgrade_artifacts.py
+python3 -B tests/offline/test_live_upgrade_discovery.py
+python3 -B tests/offline/test_live_upgrade_simulation.py
 ```
 
 Process-death tests use temporary SQLite databases and synthetic evidence, not
