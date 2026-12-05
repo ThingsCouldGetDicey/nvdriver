@@ -179,6 +179,11 @@ impl Ga10xGpu {
         unsafe { (*self.gsp).boot_id }
     }
 
+    /// True if `NV_FUSE_STATUS_OPT_DISPLAY` reported display fused off during GSP boot.
+    pub fn display_fused_off(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
+    }
+
     /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
     /// `kgraphicsGetMainCtxBufferSize_IMPL` + `kgrctxAlloc{MainCtx,Pm,Patch}Buffer_IMPL`:
     /// `0x20800a32` (`gr_size[0]`, `gr_size[9]`, `gr_size[0x10]`), plus the per-subcontext header
@@ -367,6 +372,44 @@ impl Ga10xGpu {
     ) -> Result<u32, i32> {
         self.rm_control_with_copyback(client, object, cmd, params)
             .map(|(st, _)| st)
+    }
+
+    /// `GSP_RM_CONTROL` executed directly inside `self.scratch` (zero stack array, zero extra
+    /// heap allocation). Calls `fill` with the zeroed `len`-byte parameter window, sends the
+    /// RPC, and returns `(rm_status, Some(&[u8]))` when `rm_status == 0` and GSP-RM copied at
+    /// least `len` reply bytes back.
+    #[inline(never)]
+    pub fn rm_control_in_scratch(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), u32>,
+    ) -> Result<(u32, Option<&[u8]>), i32> {
+        let h = RM_CONTROL_HEADER_BYTES;
+        let b = self.scratch(h + len)?;
+        fw::wr32(b, 0, client).map_err(|_| EINVAL)?;
+        fw::wr32(b, 4, object).map_err(|_| EINVAL)?;
+        fw::wr32(b, 8, cmd).map_err(|_| EINVAL)?;
+        fw::wr32(b, 16, len as u32).map_err(|_| EINVAL)?;
+        if let Err(st) = fill(&mut b[h..h + len]) {
+            return Ok((st, None));
+        }
+        let (res, n) = self.rpc_scratch(function::GSP_RM_CONTROL, h + len)?;
+        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        let st = if res != 0 {
+            res
+        } else if n >= h {
+            fw::rd32(b, 12).unwrap_or(0x40)
+        } else {
+            0x40
+        };
+        if st == 0 && len > 0 && n >= h + len {
+            Ok((0, Some(&b[h..h + len])))
+        } else {
+            Ok((st, None))
+        }
     }
 
     /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a
@@ -1033,6 +1076,7 @@ impl Ga10xGpu {
             self.boot_id().arch_family(),
             Some(
                 nv_rs_core::gpu::chip_arch::ArchFamily::Turing
+                    | nv_rs_core::gpu::chip_arch::ArchFamily::Ada
                     | nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
             )
         );

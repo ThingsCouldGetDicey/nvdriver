@@ -15,7 +15,7 @@ use crate::resources::{self, ResourceDescriptor};
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
 use crate::rmapi::control_table::{ControlMethod, ANCESTORS, METHODS};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
-use crate::rmapi::{escape, status};
+use crate::rmapi::{escape, r620_translate, status};
 use nv_rs_abi::NvStatus;
 
 /// `_nv054244rm` passes this base to `_nv056365rm` (serverSetClientHandleBase).
@@ -255,6 +255,7 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x0073_010c => Some(20),
         0x2080_0102 => Some(588),
         0x2080_0110 => Some(68),
+        0x2080_012f => Some(1_824),
         0x2080_019f => Some(688),
         0x2080_121b => Some(10_264),
         0x2080_3002 => Some(27_704),
@@ -277,7 +278,8 @@ pub fn control_size_matches(cmd: u32, size: u32) -> bool {
 }
 
 /// Static synthetic descriptors for controls handled outside the 580 class export table
-/// (`0x3d0f` OS-Unix 620 control, `0x20800802` BIOS info v1, `0x20801802` bus info v1).
+/// (`0x3d0f` OS-Unix 620 control, `0x20800802` BIOS info v1, `0x20801802` bus info v1,
+/// `0x2080183c` PCI info v2).
 const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
     class: CLIENT_CLASS_ID,
     id: 0x0000_3d0f,
@@ -300,6 +302,14 @@ const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
     flags: 0x48,
     access_right: 0,
     param_size: 16,
+    handler: 0,
+};
+const SYNTH_CMD_2080_183C: ControlMethod = ControlMethod {
+    class: 0x4b01b3,
+    id: 0x2080_183c,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 28,
     handler: 0,
 };
 const SYNTH_CMD_2080_1301: ControlMethod = ControlMethod {
@@ -511,6 +521,7 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
         0x0000_3d0f => Some(&SYNTH_CMD_3D0F),
         0x2080_0802 => Some(&SYNTH_CMD_2080_0802),
         0x2080_1802 => Some(&SYNTH_CMD_2080_1802),
+        0x2080_183c => Some(&SYNTH_CMD_2080_183C),
         0x2080_1301 => Some(&SYNTH_CMD_2080_1301),
         0x2080_0101 => Some(&SYNTH_CMD_2080_0101),
         _ => None,
@@ -633,10 +644,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.clients[slot].as_ref().map(|entry| &entry.share)
     }
 
-    /// Cross-process share policy (`_nv000655rm` -> `serverDupResource` ->
-    /// `clientCanShareResource`): `caller` may take a reference to `(client, handle)` when it
-    /// owns the client, has the same non-zero PID, is admin, or the resource was shared with
-    /// it through `NV_ESC_RM_SHARE` (`_nv000663rm`). Returns the resource slot.
+    /// Whether `caller` may take a reference to `(client, handle)` under the share policy in
+    /// [`Self::may_share_from`], after checking the object exists. Returns the resource slot.
     fn share_check(&self, caller: &Caller, client: u32, handle: u32) -> Result<usize, NvStatus> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return Err(status::OBJECT_NOT_FOUND);
@@ -644,17 +653,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        let src_owner = self.client_owner(client);
-        let src_pid = self
-            .client_slot(client)
-            .and_then(|s| self.clients[s])
-            .map_or(0, |c| c.pid);
-        let allowed = src_owner == Some(caller.owner)
-            || caller.admin
-            || (caller.pid != 0 && src_pid == caller.pid)
-            || res.shared_all
-            || (res.shared_pid != 0 && caller.pid != 0 && res.shared_pid == caller.pid);
-        if !allowed {
+        if !self.may_share_from(caller, client, Some(&res)) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
         Ok(slot)
@@ -800,26 +799,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot].as_mut() else {
             return status::OBJECT_NOT_FOUND;
         };
-        // RS_SHARE_ACTION_FLAG_SHARE = 1, RS_SHARE_ACTION_FLAG_REVOKE = 2.
-        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 5 (target = non-zero PID).
-        match action {
-            2 => {
-                res.shared_all = false;
-                res.shared_pid = 0;
+        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1),
+        // _COMPOSE = NVBIT(2); action 0 = plain share (what CUDA IPC sends).
+        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 4 (target = non-zero PID).
+        // The policy here is one ALL flag plus one PID, so REQUIRE (a restriction, never a
+        // grant) and COMPOSE (adds to or removes from a policy list) are refused without
+        // touching the existing grants. Everything is validated before anything changes.
+        if action & !0x7 != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        if action & 0x6 != 0 {
+            return status::NOT_SUPPORTED;
+        }
+        match share_type {
+            1 => {}
+            4 => {
+                if action == 0 && target == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
             }
-            1 => match share_type {
-                5 => {
-                    if target == 0 {
-                        return status::INVALID_ARGUMENT;
-                    }
-                    res.shared_pid = target;
-                }
-                1 => {
-                    res.shared_all = true;
-                }
-                _ => return status::NOT_SUPPORTED,
-            },
-            _ => return status::INVALID_ARGUMENT,
+            _ => return status::NOT_SUPPORTED,
+        }
+        if action & 0x1 != 0 {
+            res.shared_all = false;
+            res.shared_pid = 0;
+        } else if share_type == 4 {
+            res.shared_pid = target;
+        } else {
+            res.shared_all = true;
         }
         status::OK
     }
@@ -1075,7 +1082,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         if params.len() != expected {
-            return status::INVALID_ARGUMENT;
+            // An R620+ userspace sends the 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it added
+            // `hHandleVASpace`), which the GSP route translates into this table's 368-byte struct
+            // after the handle is placed here; the extra 8 bytes are never read as R580 fields.
+            let r620_channel = expected == r620_translate::SIZE_580_CHANNEL_ALLOC
+                && params.len() == r620_translate::SIZE_620_CHANNEL_ALLOC;
+            if !r620_channel {
+                return status::INVALID_ARGUMENT;
+            }
         }
         if request.flags & ALLOC_FLAG_SERIALIZED != 0 {
             return status::LIB_RM_VERSION_MISMATCH;
@@ -1689,6 +1703,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             || request.cmd == crate::rmapi::gpu::CMD_FB_INFO_V1)
             && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
             && request.params_size == 16)
+            || (request.cmd == crate::rmapi::gpu::CMD_PCI_INFO_V2
+                && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
+                && request.params_size == 28)
             || (request.cmd == 0x80_1b01
                 && object.class == crate::rmapi::gpu::CLASS_DEVICE
                 && request.params_size == 16)
@@ -1700,6 +1717,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 && request.params_size == 24)
         {
             // Deprecated v1 converter commands (not in NVOC_EXPORTED_METHOD_DEF):
+            // 0x2080183c BUS_GET_PCI_INFO_V2 (28 B),
             // 0x20801802 BUS_GET_INFO, 0x20800802 BIOS_GET_INFO, 0x00801b01 MSENC_GET_CAPS,
             // 0x00801c01 NVDEC_GET_CAPS (`_nv012973rm`, 24 B),
             // 0x20802002 PERF_GET_LEVEL_INFO (`_nv012984rm`, 24 B).
