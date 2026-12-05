@@ -6,6 +6,7 @@ observe hardware and session state; this journal grants no activation authority.
 from dataclasses import asdict
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 from live_upgrade_transaction import Environment, Evidence, Event, Phase, Preflight, Transaction
@@ -26,6 +27,18 @@ def evidence_values(kind, value):
     return kind(**value)
 
 
+def validate_binding(binding):
+    if (not isinstance(binding, dict)
+            or set(binding) != {"old_sha256", "new_sha256", "kernel_release"}
+            or any(not isinstance(binding[k], str) or not re.fullmatch(r"[0-9a-f]{64}", binding[k])
+                   for k in ("old_sha256", "new_sha256"))
+            or binding["old_sha256"] == binding["new_sha256"]
+            or not isinstance(binding["kernel_release"], str)
+            or not binding["kernel_release"].strip()):
+        raise ValueError("invalid generation binding")
+    return binding
+
+
 class Journal:
     """One local SQLite file per transaction, rollback journal + synchronous FULL.
 
@@ -33,12 +46,18 @@ class Journal:
     revision. Never automatically replay external effects after interruption.
     Local filesystem durability depends on filesystem/OS guarantees.
     """
-    def __init__(self, path, *, create=False, environment=None, preflight=None):
+    def __init__(self, path, *, create=False, environment=None, preflight=None, binding=None):
         self.path = Path(path).absolute()
+        if not create and binding is not None:
+            raise ValueError("binding only accepted at creation")
         if create:
             if not isinstance(environment, Environment) or not isinstance(preflight, Preflight):
                 raise ValueError("environment and preflight required")
             evidence_values(Preflight, asdict(preflight))
+            if binding is not None:
+                validate_binding(binding)
+                if binding["kernel_release"] != environment.running_kernel or environment.target_kernel != environment.running_kernel:
+                    raise ValueError("binding kernel mismatch")
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(fd)
         # mode=rw forbids silently creating missing journals on resume.
@@ -54,8 +73,12 @@ class Journal:
                                 "version INTEGER NOT NULL, environment TEXT NOT NULL, preflight TEXT NOT NULL)")
                 self.db.execute("CREATE TABLE events (revision INTEGER PRIMARY KEY, "
                                 "event TEXT NOT NULL, evidence TEXT NOT NULL, phase TEXT NOT NULL)")
-                self.db.execute("INSERT INTO header VALUES (1,1,?,?)",
-                                (encode(asdict(environment)), encode(asdict(preflight))))
+                self.db.execute("INSERT INTO header VALUES (1,?, ?,?)",
+                                (2 if binding is not None else 1,
+                                 encode(asdict(environment)), encode(asdict(preflight))))
+                if binding is not None:
+                    self.db.execute("CREATE TABLE generation_binding (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)")
+                    self.db.execute("INSERT INTO generation_binding VALUES (1,?)", (encode(binding),))
                 self.db.commit()
                 # Persist the directory entry as well as the database contents.
                 dfd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -76,10 +99,14 @@ class Journal:
 
     def _replay(self):
         rows = self.db.execute("SELECT version,environment,preflight FROM header WHERE id=1").fetchall()
-        if len(rows) != 1 or rows[0][0] != 1:
+        if len(rows) != 1 or rows[0][0] not in (1, 2):
             raise ValueError("invalid journal header")
         env = Environment(**json.loads(rows[0][1]))
         preflight = evidence_values(Preflight, json.loads(rows[0][2]))
+        if rows[0][0] == 2:
+            binding = self._binding()
+            if binding["kernel_release"] != env.running_kernel or env.target_kernel != env.running_kernel:
+                raise ValueError("binding kernel mismatch")
         state = Transaction()
         revision = 0
         for seq, event, evidence, phase in self.db.execute(
@@ -92,6 +119,21 @@ class Journal:
                 raise ValueError("journal phase mismatch")
             revision = seq
         return revision, state, env, preflight
+
+    def _binding(self):
+        rows = self.db.execute("SELECT value FROM generation_binding WHERE id=1").fetchall()
+        if len(rows) != 1:
+            raise ValueError("missing generation binding")
+        return validate_binding(json.loads(rows[0][0]))
+
+    def generation_binding(self):
+        self.db.execute("BEGIN")
+        try:
+            self._replay()
+            version = self.db.execute("SELECT version FROM header WHERE id=1").fetchone()[0]
+            return self._binding() if version == 2 else None
+        finally:
+            self.db.rollback()
 
     def snapshot(self):
         self.db.execute("BEGIN")
