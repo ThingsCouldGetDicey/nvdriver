@@ -43,6 +43,15 @@ mountpoint() { test -e "$2"; }
         self.assertEqual(sum("SYMLINK+=" in line for line in full), 4)
         self.assertFalse(any("SYMLINK+=" in line for line in coexist))
 
+        # Stage 2 DRM device rules are independent of stock char aliases.
+        drm_full = [line for line in full if line.startswith('SUBSYSTEM=="drm"')]
+        drm_coexist = [line for line in coexist if line.startswith('SUBSYSTEM=="drm"')]
+        self.assertEqual(drm_full, drm_coexist)
+        self.assertEqual(len(drm_full), 3)
+        self.assertIn('MODE="0660"', drm_full[0])
+        self.assertIn('MODE="0666"', drm_full[1])
+        self.assertIn('TAG+="uaccess"', drm_full[2])
+
     def test_stock_persistenced_is_not_stopped_in_coexistence(self):
         self.assertEqual(self.run_policy(
             'nvdriver_stop_persistenced 0; echo "$PERSISTENCED_WAS_ACTIVE"'), ["0"])
