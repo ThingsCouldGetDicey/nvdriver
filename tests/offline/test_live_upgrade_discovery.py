@@ -89,6 +89,26 @@ class DiscoveryTests(unittest.TestCase):
         self.assertFalse(r["clients"]["all_clients_accounted_for"])
         self.assertIn("adapter_not_qualified", r["blockers"])
 
+    def test_pci_topology_connectors_and_unknown_functions(self):
+        for bdf, vendor, devclass in (("0000:01:00.0", "0x10de", "0x030000"),
+                                     ("0000:02:00.0", "0x10de", "0x120000"),
+                                     ("0000:01:00.1", "0x10de", "0x040300"),
+                                     ("0000:03:00.0", "0x1002", "0x030000")):
+            self.put(f"sys/bus/pci/devices/{bdf}/vendor", vendor)
+            self.put(f"sys/bus/pci/devices/{bdf}/class", devclass)
+        (self.sys / "bus/pci/devices/0000:04:00.0").mkdir()
+        self.link("sys/bus/pci/devices/0000:01:00.0/driver", "../../../drivers/nvidia")
+        self.link("sys/class/drm/card0/device", "../../bus/pci/devices/0000:01:00.0")
+        self.put("sys/class/drm/card0-DP-1/status", "connected")
+        self.put("sys/class/drm/card0-DP-1/enabled", "enabled")
+        r = self.report()["topology"]
+        self.assertEqual([x["bdf"] for x in r["nvidia_pci_gpus"]],
+                         ["0000:01:00.0", "0000:02:00.0"])
+        self.assertEqual(r["unidentified_pci_functions"], 1)
+        self.assertEqual(r["connectors"][0]["device_instance"], "0000:01:00.0")
+        self.assertEqual(r["connectors"][0]["status"], "connected")
+        self.assertFalse(r["topology_supported"])
+
     def test_empty_discovery_is_unknown_not_certification(self):
         r = self.report()
         self.assertEqual(r["modules"]["visibility"], "missing")

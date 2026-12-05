@@ -83,6 +83,43 @@ def drm_inventory(sysroot):
     return {"visibility": visibility, "nodes": result}
 
 
+PCI_BDF = re.compile(r"[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}[.][0-7]")
+CONNECTOR = re.compile(r"card[0-9]+-.+")
+
+
+def topology_inventory(sysroot):
+    devices, pci_visibility = entries(sysroot / "bus/pci/devices")
+    gpus, unidentified = [], 0
+    for node in devices:
+        if not PCI_BDF.fullmatch(node.name):
+            continue
+        vendor, device_class = read_text(node / "vendor"), read_text(node / "class")
+        if vendor is None or device_class is None:
+            unidentified += 1
+            continue
+        if vendor != "0x10de" or not device_class.startswith(("0x03", "0x12")):
+            continue
+        gpus.append({"bdf": node.name, "device": read_text(node / "device"),
+                     "class": device_class, "driver": link_name(node / "driver"),
+                     "boot_vga": read_text(node / "boot_vga"),
+                     "iommu_group": link_name(node / "iommu_group")})
+    nodes, drm_visibility = entries(sysroot / "class/drm")
+    connectors = []
+    for node in nodes:
+        if not CONNECTOR.fullmatch(node.name):
+            continue
+        card = node.name.split("-", 1)[0]
+        # Connector name alone is not proof of a physical GPU association.
+        device = link_name(sysroot / "class/drm" / card / "device")
+        connectors.append({"name": node.name, "card": card,
+                           "device_instance": device,
+                           "status": read_text(node / "status"),
+                           "enabled": read_text(node / "enabled")})
+    return {"pci_visibility": pci_visibility, "drm_visibility": drm_visibility,
+            "nvidia_pci_gpus": gpus, "unidentified_pci_functions": unidentified,
+            "connectors": connectors, "topology_supported": False}
+
+
 def client_inventory(proc):
     processes, state = entries(proc)
     examined = inaccessible = vanished = holders = gpu_fds = dmabuf_fds = 0
@@ -142,6 +179,7 @@ def discover(*, root=Path("/"), sysroot=Path("/sys"), proc=Path("/proc"),
         "efi_visibility": entries(sysroot / "firmware/efi")[1],
         "modules": module_inventory(sysroot), "drm": drm_inventory(sysroot),
         "clients": client_inventory(proc),
+        "topology": topology_inventory(sysroot),
         "blockers": ["adapter_not_qualified", "all_gpu_clients_not_verified",
                      "session_preservation_not_verified", "module_abi_and_signatures_not_verified",
                      "generation_artifacts_not_verified", "recovery_channel_not_verified",
