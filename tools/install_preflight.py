@@ -133,6 +133,8 @@ def firmware_inventory(firmware_root):
             # type cannot be determined, retain the directory visibility probe.
             try:
                 if version.is_file():
+                    if family == "nvidia-rs" or version.name.startswith(("gsp_", "gsp-")):
+                        record(version)
                     continue
             except OSError:
                 pass

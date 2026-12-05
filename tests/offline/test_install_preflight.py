@@ -265,6 +265,17 @@ class PreflightTest(unittest.TestCase):
         self.assertNotIn("nvidia-rs/LICENSE", result["firmware"]["visibility"])
         self.assertFalse(any("Firmware inventory incomplete" in x for x in result["warnings"]))
 
+    def test_flat_firmware_layout_preserves_metadata_exclusion(self):
+        for name in ("nvidia/gsp_ga10x.bin", "nvidia/gsp-tu10x.bin.zst",
+                     "nvidia-rs/bootloader-ga102.fw.xz",
+                     "nvidia/README", "nvidia-rs/LICENSE", "nvidia/unrelated.bin"):
+            self.put(self.fw, name)
+        report = self.report()["firmware"]
+        self.assertEqual({f["file"] for f in report["files"]},
+                         {"nvidia/gsp_ga10x.bin", "nvidia/gsp-tu10x.bin.zst",
+                          "nvidia-rs/bootloader-ga102.fw.xz"})
+        self.assertEqual(report["visibility"], {"nvidia": "visible", "nvidia-rs": "visible"})
+
     def test_rustup_without_rustc_is_unverified(self):
         self.prepared()
         for location in ("path", "cargo", "absent"):
