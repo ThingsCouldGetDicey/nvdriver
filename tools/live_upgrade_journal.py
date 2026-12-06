@@ -29,7 +29,11 @@ def evidence_values(kind, value):
 
 def validate_binding(binding):
     if (not isinstance(binding, dict)
-            or set(binding) != {"old_sha256", "new_sha256", "kernel_release"}
+            or set(binding) not in ({"old_sha256", "new_sha256", "kernel_release"},
+                                    {"old_sha256", "new_sha256", "kernel_release", "session_sha256"})
+            or ("session_sha256" in binding
+                and (not isinstance(binding["session_sha256"], str)
+                     or not re.fullmatch(r"[0-9a-f]{64}", binding["session_sha256"])))
             or any(not isinstance(binding[k], str) or not re.fullmatch(r"[0-9a-f]{64}", binding[k])
                    for k in ("old_sha256", "new_sha256"))
             or binding["old_sha256"] == binding["new_sha256"]
@@ -74,7 +78,8 @@ class Journal:
                 self.db.execute("CREATE TABLE events (revision INTEGER PRIMARY KEY, "
                                 "event TEXT NOT NULL, evidence TEXT NOT NULL, phase TEXT NOT NULL)")
                 self.db.execute("INSERT INTO header VALUES (1,?, ?,?)",
-                                (2 if binding is not None else 1,
+                                (3 if binding is not None and "session_sha256" in binding
+                                 else 2 if binding is not None else 1,
                                  encode(asdict(environment)), encode(asdict(preflight))))
                 if binding is not None:
                     self.db.execute("CREATE TABLE generation_binding (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)")
@@ -99,12 +104,14 @@ class Journal:
 
     def _replay(self):
         rows = self.db.execute("SELECT version,environment,preflight FROM header WHERE id=1").fetchall()
-        if len(rows) != 1 or rows[0][0] not in (1, 2):
+        if len(rows) != 1 or rows[0][0] not in (1, 2, 3):
             raise ValueError("invalid journal header")
         env = Environment(**json.loads(rows[0][1]))
         preflight = evidence_values(Preflight, json.loads(rows[0][2]))
-        if rows[0][0] == 2:
+        if rows[0][0] in (2, 3):
             binding = self._binding()
+            if ("session_sha256" in binding) != (rows[0][0] == 3):
+                raise ValueError("binding schema mismatch")
             if binding["kernel_release"] != env.running_kernel or env.target_kernel != env.running_kernel:
                 raise ValueError("binding kernel mismatch")
         state = Transaction()
@@ -131,7 +138,7 @@ class Journal:
         try:
             self._replay()
             version = self.db.execute("SELECT version FROM header WHERE id=1").fetchone()[0]
-            return self._binding() if version == 2 else None
+            return self._binding() if version in (2, 3) else None
         finally:
             self.db.rollback()
 

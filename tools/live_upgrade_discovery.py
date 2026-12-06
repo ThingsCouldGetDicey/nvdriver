@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 
 PACKAGES = ("pacman", "apt-get", "dnf", "zypper", "nixos-rebuild",
             "rpm-ostree", "bootc", "xbps-install", "apk", "emerge")
@@ -120,9 +121,43 @@ def topology_inventory(sysroot):
             "connectors": connectors, "topology_supported": False}
 
 
-def client_inventory(proc):
+def gpu_device_numbers(sysroot, root):
+    """Visible device-number evidence only; never open a character device."""
+    numbers = set()
+    nodes, drm_visibility = entries(sysroot / "class/drm")
+    unresolved = 0
+    for node in nodes:
+        if not DRM.fullmatch(node.name):
+            continue
+        value = read_text(node / "dev")
+        if value is None or not re.fullmatch(r"[0-9]+:[0-9]+", value):
+            unresolved += 1
+            continue
+        major, minor = map(int, value.split(":"))
+        numbers.add((major, minor))
+    nodes, dev_visibility = entries(root / "dev")
+    caps, caps_visibility = entries(root / "dev/nvidia-caps")
+    candidates = [node for node in nodes
+                  if re.fullmatch(r"nvidia(?:[0-9]+|ctl|-uvm(?:-tools)?|-modeset|-rs(?:-.*)?)",
+                                  node.name)]
+    candidates.extend(node for node in caps if re.fullmatch(r"nvidia-cap[0-9]+", node.name))
+    for node in candidates:
+        try:
+            info = node.stat()
+        except OSError:
+            unresolved += 1
+            continue
+        if stat.S_ISCHR(info.st_mode):
+            numbers.add((os.major(info.st_rdev), os.minor(info.st_rdev)))
+    return numbers, {"drm_visibility": drm_visibility, "dev_visibility": dev_visibility,
+                     "caps_visibility": caps_visibility, "known_device_numbers": len(numbers),
+                     "unresolved_observations": unresolved}
+
+
+def client_inventory(proc, device_numbers=frozenset()):
     processes, state = entries(proc)
     examined = inaccessible = vanished = holders = gpu_fds = dmabuf_fds = 0
+    alias_fds = alias_stat_unavailable = 0
     for process in processes:
         if not process.name.isascii() or not process.name.isdecimal():
             continue
@@ -150,6 +185,20 @@ def client_inventory(proc):
             elif "dmabuf" in target.lower() and target.startswith(("anon_inode:", "/dmabuf")):
                 matched = True
                 dmabuf_fds += 1
+            elif device_numbers:
+                # A bind mount or alternate path may name the same character
+                # device. Metadata inspection follows the existing proc fd
+                # link without opening the device or invoking its ioctls.
+                try:
+                    info = descriptor.stat()
+                except OSError:
+                    alias_stat_unavailable += 1
+                    continue
+                if (stat.S_ISCHR(info.st_mode)
+                        and (os.major(info.st_rdev), os.minor(info.st_rdev)) in device_numbers):
+                    matched = True
+                    gpu_fds += 1
+                    alias_fds += 1
         holders += int(matched)
     # No process names, command lines, fd paths, or identifiers are emitted.
     # Bind-mount aliases, namespaces, VMAs, leases and hidden clients may be
@@ -157,7 +206,9 @@ def client_inventory(proc):
     return {"visibility": state, "processes_examined": examined,
             "inaccessible_observations": inaccessible, "vanished_observations": vanished,
             "candidate_holder_processes": holders, "candidate_gpu_fds": gpu_fds,
-            "candidate_dmabuf_fds": dmabuf_fds, "all_clients_accounted_for": False}
+            "candidate_dmabuf_fds": dmabuf_fds, "candidate_device_alias_fds": alias_fds,
+            "alias_stat_unavailable": alias_stat_unavailable,
+            "all_clients_accounted_for": False}
 
 
 def discover(*, root=Path("/"), sysroot=Path("/sys"), proc=Path("/proc"),
@@ -168,6 +219,7 @@ def discover(*, root=Path("/"), sysroot=Path("/sys"), proc=Path("/proc"),
     if session_type not in ("wayland", "x11", "tty"):
         session_type = "unknown"
     packages = [name for name in PACKAGES if which(name)]
+    device_numbers, device_observations = gpu_device_numbers(sysroot, root)
     return {
         "schema": 1, "os": info.system, "running_kernel": info.release,
         "architecture": info.machine, "distribution": distro(root),
@@ -178,7 +230,8 @@ def discover(*, root=Path("/"), sysroot=Path("/sys"), proc=Path("/proc"),
         "lockdown_hint": read_text(sysroot / "kernel/security/lockdown"),
         "efi_visibility": entries(sysroot / "firmware/efi")[1],
         "modules": module_inventory(sysroot), "drm": drm_inventory(sysroot),
-        "clients": client_inventory(proc),
+        "clients": client_inventory(proc, device_numbers),
+        "gpu_device_number_observations": device_observations,
         "topology": topology_inventory(sysroot),
         "blockers": ["adapter_not_qualified", "all_gpu_clients_not_verified",
                      "session_preservation_not_verified", "module_abi_and_signatures_not_verified",
