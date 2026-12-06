@@ -4442,10 +4442,19 @@ fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
         Some((0x0003_f000_0000, 0x0003_f0f1_ffff))
     );
 
-    // 2. 3-tier VRAM sizing: Maxwell (0x10f20c), Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
+    // 2. 3-tier VRAM sizing: Maxwell (sum of per-FBPA CSTATUS 0x11020c + i * 0x1000, NOT the
+    //    broadcast 0x10f20c), Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
     assert_eq!(
         read_vram_bytes_for_family(ArchFamily::Maxwell2, |r| {
-            (r == 0x10_f20c).then_some(8192)
+            Some(match r {
+                0x2_2438 | 0x2_243c => 2,
+                0x2_2458 => 1,
+                0x2_2450 => 2,
+                0x2_1d70 | 0x2_1d74 => 0,
+                0x2_1c14 | 0x2_1d38 => 0,
+                0x10_f20c | 0x11_020c | 0x11_120c => 4096,
+                _ => 0xbadf_1100,
+            })
         }),
         Some(8u64 << 30)
     );
@@ -9019,4 +9028,48 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
         u32::from_le_bytes(vp_out2[28..32].try_into().unwrap()),
         5_505_000
     );
+
+    // Per-board VBIOS P0/Boost/CUDA_MAX clocks:
+    // - 0x10000 (CUDA_MAX) returns cuda_max_gpc_khz
+    // - 0x400 (BOOST) returns boost_gpc_khz
+    // - 0x800 (BASE) returns base_gpc_khz
+    // - Before a live MCLK sample arrives (`live_mclk_observed == false`), a higher GP10x seed
+    //   cannot override a lower VBIOS P0 MCLK rating; once `live_mclk_observed == true`, a higher
+    //   live overclock is reflected.
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.live_mclk_khz = 1_251_000;
+        f.live_mclk_observed = false;
+        f.vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 1_290_000,
+            boost_gpc_khz: 1_480_000,
+            cuda_max_gpc_khz: 1_607_000,
+            p0_mclk_khz: 877_000,
+        });
+    }
+    let query_vp = |node: &mut Node, vp_id: u32| -> (u32, u32) {
+        let mut buf = std::vec![0u8; 532];
+        buf[0..4].copy_from_slice(&vp_id.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // GPCCLK
+        buf[36..40].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // MCLK
+        assert_eq!(
+            run_ctrl(node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut buf),
+            status::OK.0
+        );
+        (
+            u32::from_le_bytes(buf[28..32].try_into().unwrap()),
+            u32::from_le_bytes(buf[44..48].try_into().unwrap()),
+        )
+    };
+    assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 877_000));
+    assert_eq!(query_vp(&mut node, 0x0000_0400), (1_480_000, 877_000));
+    assert_eq!(query_vp(&mut node, 0x0000_0800), (1_290_000, 877_000));
+
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.live_mclk_khz = 1_107_000;
+        f.live_mclk_observed = true;
+    }
+    assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
 }

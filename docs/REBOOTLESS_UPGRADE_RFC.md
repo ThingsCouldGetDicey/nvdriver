@@ -96,9 +96,12 @@ the active production GPU or bypass AGENTS.md hardware rules.
   package-command presence, session hints, init, lockdown, NVIDIA module
   holders/refcounts, PCI display/accelerator ownership and IOMMU group hints,
   DRM node and connector ownership, and candidate GPU/DMA-BUF descriptors.
-  A missing or inaccessible observation is not evidence of zero references;
-  path-based descriptor counts cannot enumerate all aliases, mappings, leases,
-  namespaces or GPU clients. The output never grants activation eligibility.
+  Match known character-device major/minor identities for visible descriptors
+  at alternate paths using metadata only (no GPU opens or ioctls). Missing
+  or inaccessible observations are not evidence of zero references. Neither
+  path nor device-number matching can establish all mappings, leases,
+  namespaces, open-file descriptions or GPU clients. The output never grants
+  activation eligibility.
 - `tools/live_upgrade_module_plan.py`: inspect staged module metadata using
   the real read-only kmod modinfo command, rechecking artifact identity
   before and after inspection. Derive a deterministic internal hard-dependency
@@ -108,14 +111,27 @@ the active production GPU or bypass AGENTS.md hardware rules.
   candidate plan only: built-in and installed dependency compatibility,
   symbol versions, actual signature trust, softdeps and loaded-module
   ownership are still unqualified. Never execute these orders as commands.
+- `tools/live_upgrade_resources.py`: canonical logical inventory of client identity (boot,
+  session, PID namespace, PID, process start tick), resource owners, stable
+  logical IDs, kinds and state digests. Reject incomplete inventories,
+  duplicate identities, recycled PIDs and unexpected/missing/changed
+  resources. The contract describes cooperating adapters and synthetic
+  fixtures, not a way to read arbitrary GPU contexts. Restoration also
+  requires independent functional continuity evidence, not just equal hashes.
 - `tools/live_upgrade_simulation.py`: bind the old and new selected-artifact
   manifests to a journal, verify both identities before the simulated
   transition, and exercise an in-memory fixture only. It records intent
   before simulated effects, refuses to restart a nonfresh transaction, and
   records rollback only from independent synthetic observation. A version-1
-  unbound journal remains readable but is rejected by the bound simulator.
-  Version-2 manifest hashes are integrity labels, not signed evidence.
-  The simulator is not a real compositor or module executor.
+  unbound journal and version-2 generation-only journal remain readable
+  but are rejected by the session-bound simulator. Version 3 additionally
+  binds a digest of the expected client/resource inventory, checked before
+  quiescence and before recording restored/committed or rolled-back state.
+  These hashes are integrity labels, not signed evidence. The synthetic
+  fixture can model a Wayland connection, display state, GPU context,
+  buffer and unsaved application state, but cannot recover actual objects.
+  A real adapter needs an independently observed inventory and functional
+  probe, as well as the outstanding real activation and recovery gates.
 
 Run discovery without privilege escalation, module access or service changes:
 
@@ -152,6 +168,7 @@ python3 -B tests/offline/test_live_upgrade_artifacts.py
 python3 -B tests/offline/test_live_upgrade_discovery.py
 python3 -B tests/offline/test_live_upgrade_simulation.py
 python3 -B tests/offline/test_live_upgrade_module_plan.py
+python3 -B tests/offline/test_live_upgrade_resources.py
 ```
 
 Process-death tests use temporary SQLite databases and synthetic evidence, not
@@ -163,6 +180,8 @@ session is not session-preserving migration.
 
 - Linux DRM userspace API (hot unplug and reset):
   https://docs.kernel.org/gpu/drm-uapi.html
+- DRM client usage statistics (optional driver fdinfo fields, not migration):
+  https://docs.kernel.org/gpu/drm-usage-stats.html
 - VKMS software-only display:
   https://docs.kernel.org/gpu/vkms.html
 - NVIDIA GPU Operator upgrade orchestration (headless reference, not a

@@ -2,6 +2,9 @@
 from collections import namedtuple
 from pathlib import Path
 import sys
+import os
+import stat
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -108,6 +111,28 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(r["connectors"][0]["device_instance"], "0000:01:00.0")
         self.assertEqual(r["connectors"][0]["status"], "connected")
         self.assertFalse(r["topology_supported"])
+
+    def test_descriptor_alias_uses_character_device_identity_without_open(self):
+        self.put("sys/class/drm/renderD128/dev", "226:128")
+        self.link("proc/22/fd/7", "/custom/gpu-alias")
+        self.link("proc/33/fd/2", "/custom/other")
+        self.link("proc/44/fd/1", "/custom/inaccessible")
+        original = Path.stat
+        def metadata(path, *args, **kwargs):
+            if path == self.proc / "22/fd/7":
+                return SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(226, 128))
+            if path == self.proc / "33/fd/2":
+                return SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(1, 3))
+            if path == self.proc / "44/fd/1":
+                raise PermissionError("fixture inaccessible")
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "stat", metadata):
+            report = self.report()
+        self.assertEqual(report["gpu_device_number_observations"]["known_device_numbers"], 1)
+        self.assertEqual(report["clients"]["candidate_gpu_fds"], 1)
+        self.assertEqual(report["clients"]["candidate_device_alias_fds"], 1)
+        self.assertEqual(report["clients"]["alias_stat_unavailable"], 1)
+        self.assertFalse(report["clients"]["all_clients_accounted_for"])
 
     def test_empty_discovery_is_unknown_not_certification(self):
         r = self.report()

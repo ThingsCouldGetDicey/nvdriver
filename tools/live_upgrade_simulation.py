@@ -3,10 +3,11 @@
 No live adapter, commands, device access, service control, or real recovery.
 The journal's evidence is synthetic; it is never permission to activate a GPU.
 """
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 import hashlib
 from live_upgrade_artifacts import verify_manifest
 from live_upgrade_journal import Journal, encode, TERMINAL
+from live_upgrade_resources import Client, Resource, Inventory, continuity_blockers
 from live_upgrade_transaction import Environment, Evidence, Event as E, Phase as P, Preflight
 
 
@@ -18,8 +19,12 @@ def generation_binding(old_root, old, new_root, new, kernel):
             "kernel_release": kernel}
 
 
-def create_simulation(path, old_root, old, new_root, new, kernel):
+def create_simulation(path, old_root, old, new_root, new, kernel, *, fixture=None):
+    fixture = Fixture() if fixture is None else fixture
+    if type(fixture) is not Fixture or not fixture.evidence().old_identity_and_session_restored:
+        raise ValueError("intact simulation fixture required")
     binding = generation_binding(old_root, old, new_root, new, kernel)
+    binding["session_sha256"] = fixture.inventory.fingerprint()
     # Explicit simulation-only labels. No host discovery values feed these
     # synthetic preflight flags or a production adapter.
     env = Environment("linux", kernel, kernel, "simulation", "simulation",
@@ -28,21 +33,49 @@ def create_simulation(path, old_root, old, new_root, new, kernel):
     return Journal(path, create=True, environment=env, preflight=checks, binding=binding)
 
 
+def sample_inventory():
+    compositor = Client("synthetic-namespace", 100, 10)
+    application = Client("synthetic-namespace", 101, 11)
+    def resource(owner, name, kind):
+        return Resource(owner, name, kind, hashlib.sha256(name.encode()).hexdigest())
+    return Inventory("synthetic-boot", "synthetic-session", (compositor, application),
+                     (resource(compositor, "wayland", "session-connection"),
+                      resource(compositor, "display", "display-state"),
+                      resource(application, "context", "gpu-context"),
+                      resource(application, "buffer", "buffer"),
+                      resource(application, "unsaved", "application-state")), True)
+
+
 @dataclass
 class Fixture:
     generation: str = "old"
     clients_quiesced: bool = False
     references_released: bool = False
     session_restored: bool = True
+    inventory: Inventory = field(default_factory=sample_inventory)
+    functional_probe_passed: bool = True
 
-    def evidence(self):
-        return Evidence(clients_quiesced=self.clients_quiesced,
-                        old_references_released=self.references_released,
+    def evidence(self, expected_sha256=None):
+        # The default is only useful for checking an initial synthetic fixture.
+        # All transition/rollback evidence uses the persistent bound baseline.
+        if expected_sha256 is None:
+            try:
+                expected_sha256 = self.inventory.fingerprint()
+            except (AttributeError, TypeError, ValueError):
+                return Evidence()
+        continuity = not continuity_blockers(self.inventory, expected_sha256,
+                                             functional_probe_passed=self.functional_probe_passed)
+        try:
+            inventory_matches = self.inventory.fingerprint() == expected_sha256
+        except (AttributeError, TypeError, ValueError):
+            inventory_matches = False
+        return Evidence(clients_quiesced=self.clients_quiesced and inventory_matches,
+                        old_references_released=self.references_released and inventory_matches,
                         old_driver_detached=self.generation == "detached",
                         new_identity_verified=self.generation == "new",
-                        clients_and_display_restored=self.session_restored and self.generation == "new",
+                        clients_and_display_restored=self.session_restored and self.generation == "new" and continuity,
                         old_identity_and_session_restored=self.session_restored and self.generation == "old"
-                        and not self.clients_quiesced and not self.references_released)
+                        and not self.clients_quiesced and not self.references_released and continuity)
 
     def effect(self, event):
         if event is E.BEGIN_QUIESCE:
@@ -75,17 +108,22 @@ def run_simulation(journal, fixture, old_root, old, new_root, new, kernel,
     revision, state = journal.snapshot()
     if revision != 0 or state.phase is not P.STAGED:
         raise ValueError("nonfresh journal; do not replay interrupted effects")
-    if not fixture.evidence().old_identity_and_session_restored:
-        raise ValueError("fixture must start from intact old generation")
-    if generation_binding(old_root, old, new_root, new, kernel) != journal.generation_binding():
+    binding = journal.generation_binding()
+    if binding is None or "session_sha256" not in binding:
+        raise ValueError("generation binding mismatch: session-bound simulation required")
+    expected = binding["session_sha256"]
+    if not fixture.evidence(expected).old_identity_and_session_restored:
+        raise ValueError("fixture must start from intact bound old generation")
+    generations = {k: v for k, v in binding.items() if k != "session_sha256"}
+    if generation_binding(old_root, old, new_root, new, kernel) != generations:
         raise ValueError("generation binding mismatch")
     for seq, event in enumerate(CHAIN):
         # Reverify actual selected artifact identities before simulated detach,
         # activate, and commit, without asserting ABI or signature parity.
         if event in (E.BEGIN_DETACH, E.BEGIN_ACTIVATE, E.COMMIT):
-            if generation_binding(old_root, old, new_root, new, kernel) != journal.generation_binding():
+            if generation_binding(old_root, old, new_root, new, kernel) != generations:
                 raise ValueError("generation binding mismatch")
-        journal.append(seq, event, fixture.evidence())
+        journal.append(seq, event, fixture.evidence(expected))
         if interrupt == (event, "after_journal"):
             raise SimulatedInterruption(event.name)
         if event in EFFECTS:
@@ -104,13 +142,15 @@ def reconcile_simulation(journal, fixture):
     """
     if type(fixture) is not Fixture:
         raise TypeError("simulation fixture required")
-    if journal.generation_binding() is None:
+    binding = journal.generation_binding()
+    if binding is None or "session_sha256" not in binding:
         raise ValueError("bound simulation journal required")
+    expected = binding["session_sha256"]
     revision, state = journal.snapshot()
     if state.phase in TERMINAL:
         return journal.recovery_status()
     if state.phase is not P.ROLLBACK_REQUIRED:
         revision, state = journal.append(revision, E.FAIL)
-    if state.phase is P.ROLLBACK_REQUIRED and fixture.evidence().old_identity_and_session_restored:
-        journal.append(revision, E.RESTORE_OLD, fixture.evidence())
+    if state.phase is P.ROLLBACK_REQUIRED and fixture.evidence(expected).old_identity_and_session_restored:
+        journal.append(revision, E.RESTORE_OLD, fixture.evidence(expected))
     return journal.recovery_status()
