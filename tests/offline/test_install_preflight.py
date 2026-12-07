@@ -114,6 +114,26 @@ class PreflightTest(unittest.TestCase):
         self.assertNotIn('/private/bad', json.dumps(result))
         self.assertEqual(result['kernel_build']['conflicting_flags'], ['CONFIG_MODULE_SIG_FORCE'])
 
+    def test_invalid_prepared_encoding_never_confirms_source_flags(self):
+        self.prepared(b'CONFIG_MODULES=y\n\xff\n')
+        self.put(self.build, '.config', 'CONFIG_MODULES=y\n# CONFIG_MODULE_SIG_FORCE is not set\n')
+        report = self.report()
+        build = report['kernel_build']
+        self.assertEqual(build['config_states']['include/config/auto.conf'], 'invalid_encoding')
+        self.assertEqual(build['flag_basis'], 'source_only')
+        self.assertEqual(build['source_flags']['CONFIG_MODULE_SIG_FORCE'], 'n')
+        self.assertIsNone(build['flags']['CONFIG_MODULE_SIG_FORCE'])
+        self.assertTrue(any('auto.conf' in warning and 'unverified' in warning for warning in report['warnings']))
+
+    def test_missing_prepared_config_explicit_source_only(self):
+        self.prepared()
+        (self.build / 'include/config/auto.conf').unlink()
+        self.put(self.build, '.config', 'CONFIG_MODULES=y\n')
+        build = self.report()['kernel_build']
+        self.assertEqual(build['config_states']['include/config/auto.conf'], 'missing')
+        self.assertEqual(build['flag_basis'], 'source_only')
+        self.assertEqual(build['source_flags']['CONFIG_MODULES'], 'y')
+
     def test_secure_boot_enabled_disabled_and_invalid(self):
         name = f"firmware/efi/efivars/SecureBoot-{preflight.EFI_GLOBAL}"
         for val, expected in [(1, "enabled"), (0, "disabled"), (2, "unknown")]:

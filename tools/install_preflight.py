@@ -81,13 +81,25 @@ def kernel_config(output):
     configs = {}
     invalid = set()
     conflicts = set()
+    states = {}
     for name in (".config", "include/config/auto.conf"):
-        data = read_text(output / name)
-        if data is not None:
+        try:
+            data = (output / name).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            states[name] = "missing"
+        except PermissionError:
+            states[name] = "inaccessible"
+        except UnicodeError:
+            states[name] = "invalid_encoding"
+        except OSError:
+            states[name] = "unavailable"
+        else:
             configs[name], bad = parse_kernel_flags(data)
             invalid.update(bad)
+            states[name] = "parsed"
+    source_flags = configs.get(".config", {})
     if not configs:
-        return {}, None, [], []
+        return {}, None, [], [], states, "unverified", source_flags
     source = next(iter(configs))
     config = dict(configs[source])
     if len(configs) == 2:
@@ -103,7 +115,13 @@ def kernel_config(output):
                 conflicts.add(flag)
     for flag in invalid | conflicts:
         config.pop(flag, None)
-    return config, source, sorted(invalid), sorted(conflicts)
+    basis = "compared" if len(configs) == 2 else (
+        "prepared_only" if source == "include/config/auto.conf" else "source_only")
+    # A source file may describe desired settings, not the prepared headers.
+    # An unreadable/undecodable prepared file cannot confirm a source value.
+    if basis == "source_only" and states["include/config/auto.conf"] != "missing":
+        config = {}
+    return config, source, sorted(invalid), sorted(conflicts), states, basis, source_flags
 
 def secure_boot(sys_root):
     path = sys_root / "firmware/efi/efivars" / f"SecureBoot-{EFI_GLOBAL}"
@@ -252,7 +270,7 @@ def collect(release, output, sys_root=Path("/sys"),
         "Makefile", ".config", "include/config/auto.conf",
         "include/generated/autoconf.h", "include/config/kernel.release", "Module.symvers",
     )}
-    config, config_source, invalid_flags, conflicting_flags = kernel_config(output) if output is not None else ({}, None, [], [])
+    config, config_source, invalid_flags, conflicting_flags, config_states, flag_basis, source_flags = kernel_config(output) if output is not None else ({}, None, [], [], {}, "unverified", {})
     configured_release = read_text(output / "include/config/kernel.release") if output is not None else None
     tools = {name: bool(which(name)) for name in TOOLS}
     # Match the project's build/inspection fallbacks without executing tools.
@@ -264,6 +282,11 @@ def collect(release, output, sys_root=Path("/sys"),
     overrides = {"rustc": rust_state == "present"}
     missing = []
     warnings = []
+    for name, state in config_states.items():
+        if state not in ("parsed", "missing"):
+            warnings.append(f"Kernel configuration {name}: {state}; unverified")
+    if flag_basis == "source_only":
+        warnings.append("Source configuration only; prepared kernel flags unverified")
     for flag in conflicting_flags:
         warnings.append(f"Kernel flag {flag} differs between source and prepared configuration; unverified")
     for flag in invalid_flags:
@@ -324,6 +347,8 @@ def collect(release, output, sys_root=Path("/sys"),
         "host_architecture": platform.machine(),
         "kernel_build": {"files": files, "configured_release": configured_release,
                          "config_source": config_source, "invalid_flags": invalid_flags, "conflicting_flags": conflicting_flags,
+                         "config_states": config_states, "flag_basis": flag_basis,
+                         "source_flags": {flag: source_flags.get(flag) for flag in KERNEL_FLAGS},
                          "flags": {flag: config.get(flag) for flag in KERNEL_FLAGS}},
         "commands_on_path": tools, "command_fallbacks": fallback_tools,
         "command_overrides": overrides,
