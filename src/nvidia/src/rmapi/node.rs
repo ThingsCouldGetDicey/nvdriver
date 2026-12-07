@@ -178,6 +178,7 @@ struct ExportedObject {
     mem: Option<memory::Object>,
     /// The export's own reference to an RUSD object (`rusd::Table::add_export_ref`).
     rusd_ref: Option<(u32, u32)>,
+    sem_surf: Option<crate::rmapi::gpu::SemaphoreSurfaceEntry>,
 }
 
 /// One GPU a `/dev/nvidiactl` file attached (`NV_ESC_ATTACH_GPUS_TO_FD`), by GPU ID (not by instance, which a later
@@ -1102,9 +1103,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.client = obj.client;
         dup_entry.handle = obj.handle;
         dup_entry.parent = obj.parent;
+        if dup_entry.kind == Kind::SemaphoreSurface {
+            dup_entry.gpu_id = self
+                .classes
+                .find(obj.client, obj.parent)
+                .map_or(0, |parent| parent.gpu_id);
+        }
         if self.classes.insert_entry(dup_entry).is_err() {
             rollback(self);
             return status::INSUFFICIENT_RESOURCES;
+        }
+        if src_entry.kind == Kind::SemaphoreSurface && src_entry.instance != 0 {
+            self.classes.inc_semsurf_ref(src_entry.instance);
         }
         if let Some(mut mem) = src_mem {
             mem.client = obj.client;
@@ -1143,8 +1153,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             rollback(self);
             return st;
         }
-        if src_entry.kind == Kind::SemaphoreSurface && src_entry.instance != 0 {
-            self.classes.inc_semsurf_ref(src_entry.instance);
+        if src_entry.kind == Kind::SemaphoreSurface {
+            let st = self
+                .classes
+                .dup_sem_surf(src_client, src_handle, obj.client, obj.handle);
+            if st != status::OK {
+                rollback(self);
+                return st;
+            }
         }
         self.record_client_object_gpus(obj.client, obj.handle);
         set_word(top, 8, dst_handle);
@@ -4630,6 +4646,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 neg_slice,
             )
         } else if request.cmd == 0x00da_0001 {
+            match self.server.control_plan(caller, request) {
+                crate::rmapi::server::ControlPlan::Done(st) => return st,
+                crate::rmapi::server::ControlPlan::Copy(expected) => {
+                    if params.len() != expected {
+                        return status::INVALID_ARGUMENT;
+                    }
+                }
+            }
+            if request.flags & crate::rmapi::server::CONTROL_FLAG_SERIALIZED != 0 {
+                return status::LIB_RM_VERSION_MISMATCH;
+            }
             self.handle_semsurf_ref_memory(caller, request, params)
         } else if matches!(request.cmd, 0x00da_0003..=0x00da_0005) {
             self.handle_semsurf_waiter_control(os, caller, request, params)
@@ -4971,14 +4998,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         callback_arg = a;
                     } else {
                         let fd = notify_handle as u32;
-                        let Some(rec_os) = self
-                            .classes
-                            .events
-                            .os
-                            .iter()
-                            .flatten()
-                            .find(|o| o.client == request.client && o.fd == fd)
-                        else {
+                        let found_os =
+                            self.classes
+                                .events
+                                .os
+                                .iter()
+                                .flatten()
+                                .find(|o| {
+                                    o.client == request.client
+                                        && notify_handle <= u64::from(u32::MAX)
+                                        && o.fd == fd
+                                })
+                                .or_else(|| {
+                                    self.classes.events.os.iter().flatten().find(|o| {
+                                        o.client == request.client && o.serial == notify_handle
+                                    })
+                                })
+                                .or_else(|| {
+                                    let ev_h = u32::try_from(notify_handle).ok()?;
+                                    let ev = self.classes.events.event(request.client, ev_h)?;
+                                    self.classes.events.os.iter().flatten().find(|o| {
+                                        o.client == request.client && o.serial == ev.record
+                                    })
+                                });
+                        let Some(rec_os) = found_os else {
                             return status::OBJECT_NOT_FOUND;
                         };
                         os_record = rec_os.serial;
@@ -4986,13 +5029,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 let cur = match self.classes.read_semsurf_value(&rec, index, os) {
                     Ok(v) => v,
-                    Err(st) => return st,
+                    Err(st) if st == status::BUSY_RETRY || st == status::NO_MEMORY => return st,
+                    Err(_) => return status::INVALID_STATE,
                 };
                 if cur >= wait_val {
                     if new_val != 0 && new_val > cur {
-                        if let Err(st) = self.classes.write_semsurf_value(&rec, index, new_val, os)
+                        if let Err(st) = self
+                            .classes
+                            .raise_semsurf_value(&rec, index, cur, new_val, os)
                         {
-                            return st;
+                            return if st == status::NOT_SUPPORTED
+                                || st == status::INSUFFICIENT_RESOURCES
+                                || st == status::BUSY_RETRY
+                                || st == status::NO_MEMORY
+                            {
+                                st
+                            } else {
+                                status::INVALID_STATE
+                            };
+                        }
+                        if !caller.is_kernel() {
+                            self.classes.service_user_semsurf_waiters(
+                                Some(rec.id),
+                                Some(index),
+                                None,
+                                os,
+                            );
                         }
                     }
                     // Match 580.178.04 `semsurfCtrlCmdRegisterWaiter_IMPL` (`0x26c4ca..0x26c4d9`):
@@ -5003,6 +5065,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     } else {
                         NvStatus(0x7b) // NV_ERR_ALREADY_SIGNALLED
                     };
+                }
+                let atomic_pinned = new_val > wait_val;
+                if atomic_pinned {
+                    if let Err(st) = self.classes.pin_semsurf_atomic_backing(&rec, index, os) {
+                        return if st == status::NOT_SUPPORTED
+                            || st == status::BUSY_RETRY
+                            || st == status::NO_MEMORY
+                        {
+                            st
+                        } else {
+                            status::INVALID_STATE
+                        };
+                    }
                 }
                 let waiter = crate::rmapi::gpu::SemSurfWaiter {
                     semsurf_id: rec.id,
@@ -5016,10 +5091,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_fn,
                     callback_arg,
                     os_record,
+                    atomic_pinned,
                     order: 0,
-                    threshold_pending: false,
                 };
-                self.classes.register_semsurf_waiter(&rec, waiter, os)
+                if !self.classes.add_semsurf_waiter(waiter) {
+                    if atomic_pinned {
+                        self.classes.unpin_semsurf_atomic_backing(&rec, os);
+                    }
+                    return status::NO_MEMORY;
+                }
+                self.classes
+                    .update_semsurf_threshold_or_defer(&rec, index, os);
+                status::OK
             }
             // NV_SEMAPHORE_SURFACE_CTRL_CMD_SET_VALUE (16 B):
             // +0x00 index (u64), +0x08 newValue (u64).
@@ -5032,8 +5115,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if index >= slot_count {
                     return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
                 }
-                if let Err(st) = self.classes.write_semsurf_value(&rec, index, new_val, os) {
+                let st = self
+                    .classes
+                    .set_semsurf_value_monotonic(&rec, index, new_val, os);
+                if st != status::OK {
                     return st;
+                }
+                // Immediately service satisfied userspace waiters on this slot and shared-backing
+                // aliases; kernel callers drain kernel/auto waiters via `poll_semsurf_waiters`.
+                if !caller.is_kernel() {
+                    self.classes
+                        .service_user_semsurf_waiters(Some(rec.id), Some(index), None, os);
                 }
                 status::OK
             }
@@ -5055,8 +5147,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     index,
                     wait_val,
                     notify_handle,
+                    os,
                 ) {
-                    self.classes.update_semsurf_threshold(&rec, index, os);
+                    self.classes
+                        .update_semsurf_threshold_or_defer(&rec, index, os);
                     status::OK
                 } else {
                     status::OBJECT_NOT_FOUND
@@ -5452,6 +5546,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Ok(())
                     });
             }
+            classes.clear_poisoned_backing(backing);
             classes.memory.release_video_scatter(backing);
             let tmp = memory::Object {
                 client: 0,
@@ -5486,6 +5581,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 mem.backing,
             );
         }
+        if let Some(ref sem) = exp.sem_surf {
+            Self::unpin_and_release_backing_raw(
+                classes,
+                os,
+                engine,
+                sem.sem_gpu,
+                sem.sem_size,
+                sem.sem_backing,
+            );
+            if let Some(max_b) = sem.max_backing {
+                Self::unpin_and_release_backing_raw(
+                    classes,
+                    os,
+                    engine,
+                    sem.max_gpu,
+                    sem.max_size,
+                    max_b,
+                );
+            }
+        }
+        if exp.entry.kind == Kind::SemaphoreSurface && exp.entry.instance != 0 {
+            classes.release_semsurf_ref(exp.entry.instance, os);
+        }
     }
 
     /// Snapshots `(client, h_object)` into export slot `(fd_owner, index)` (`_nv000759rm`).
@@ -5513,6 +5631,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             None
         };
+        let sem_surf = if entry.kind == Kind::SemaphoreSurface {
+            self.classes.sem_surf(client, h_object).copied()
+        } else {
+            None
+        };
         let slot_idx = if let Some(existing) = self.exports.find_slot(fd_owner, index) {
             existing
         } else if let Some(free) = self.exports.slots.alloc_slot() {
@@ -5536,6 +5659,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         };
+        if let Some(sem) = sem_surf {
+            if !self.classes.memory.pin_export(sem.sem_gpu, sem.sem_backing) {
+                if let Some(mem_obj) = mem {
+                    self.classes
+                        .memory
+                        .unpin_export(mem_obj.gpu, mem_obj.backing);
+                }
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            if let Some(max_b) = sem.max_backing {
+                if !self.classes.memory.pin_export(sem.max_gpu, max_b) {
+                    self.classes
+                        .memory
+                        .unpin_export(sem.sem_gpu, sem.sem_backing);
+                    if let Some(mem_obj) = mem {
+                        self.classes
+                            .memory
+                            .unpin_export(mem_obj.gpu, mem_obj.backing);
+                    }
+                    return status::INSUFFICIENT_RESOURCES;
+                }
+            }
+        }
+        if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
+            self.classes.inc_semsurf_ref(entry.instance);
+        }
         if let Some(ref old_exp) = self.exports.slots[slot_idx] {
             Self::release_exported_object(&mut self.classes, os, engine, old_exp);
         }
@@ -5548,6 +5697,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             entry,
             mem,
             rusd_ref,
+            sem_surf,
         });
         status::OK
     }
@@ -5598,6 +5748,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.client = obj.client;
         dup_entry.handle = obj.handle;
         dup_entry.parent = obj.parent;
+        if dup_entry.kind == Kind::SemaphoreSurface {
+            dup_entry.gpu_id = self
+                .classes
+                .find(obj.client, obj.parent)
+                .map_or(0, |parent| parent.gpu_id);
+        }
         if self.classes.insert_entry(dup_entry).is_err() {
             let mut no_os = NoOs;
             let mut no_eng = NoEngine;
@@ -5610,6 +5766,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             };
             let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
             return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
+            self.classes.inc_semsurf_ref(dup_entry.instance);
         }
         let mut obj_type = 1u8;
         if let Some(ref mem_ref) = exp.mem {
@@ -5660,8 +5819,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
             return Err(st);
         }
-        if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
-            self.classes.inc_semsurf_ref(dup_entry.instance);
+        if let Some(ref sem_ref) = exp.sem_surf {
+            let st = self
+                .classes
+                .insert_sem_surf_copy_for(obj.client, obj.handle, sem_ref);
+            if st != status::OK {
+                let mut no_os = NoOs;
+                let mut no_eng = NoEngine;
+                let mut bound = Bound {
+                    classes: &mut self.classes,
+                    gpus: &mut self.gpus,
+                    os: &mut no_os,
+                    engine: &mut no_eng,
+                    nested: &mut [],
+                };
+                let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+                return Err(st);
+            }
         }
         self.record_client_object_gpus(obj.client, obj.handle);
         Ok(obj_type)
@@ -6022,6 +6196,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.server.record_client_gpu(client, mem.gpu);
             }
         }
+        if let Some(sem) = self.classes.sem_surf(client, handle) {
+            if sem.sem_gpu != 0 {
+                self.server.record_client_gpu(client, sem.sem_gpu);
+            }
+            if sem.max_gpu != 0 {
+                self.server.record_client_gpu(client, sem.max_gpu);
+            }
+        }
         if let Some(ch) = self.classes.channels.channel(client, handle) {
             if ch.gpu != 0 {
                 self.server.record_client_gpu(client, ch.gpu);
@@ -6065,6 +6247,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// Visits every live client root owned by `owner`.
     pub fn for_each_client_of_owner(&self, owner: u64, f: impl FnMut(u32)) {
         self.server.for_each_client_of_owner(owner, f);
+    }
+
+    /// `_semsurfEventCallback`: services pending `NV_SEMAPHORE_SURFACE` waiters on `gpu_id`
+    /// after GPU completion interrupts without waiting for a subsequent CPU RM call.
+    pub fn semsurf_event_callback(&mut self, os: &mut dyn OsMemory, gpu_id: u32, slot_mask: u32) {
+        let mut no_eng = NoEngine;
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine: &mut no_eng,
+            nested: &mut [],
+        };
+        bound.semsurf_event_callback(gpu_id, slot_mask);
     }
 
     /// Updates a GPU's UUID, optional name, and initialized state from live GSP-RM static info.
@@ -6366,6 +6562,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             freed += 1;
         }
         let server = &self.server;
+        self.classes.clear_semsurf_notifies_for_gpu(
+            gpu_id,
+            |c| should_skip_client(c, server.client_owner(c)),
+            engine,
+        );
+        self.classes.retire_semsurf_waiters_for_gpu(
+            gpu_id,
+            |c| should_skip_client(c, server.client_owner(c)),
+            os,
+        );
         self.classes
             .remove_gpu_except(gpu_id, |c| should_skip_client(c, server.client_owner(c)));
         self.classes.channels.recover_retired_channels_with_memory(
@@ -6383,6 +6589,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         bound.drain_pending_unmap_cleanups();
         freed
+    }
+
+    /// Retires all pending `NV_SEMAPHORE_SURFACE` waiters bound to `gpu_id`, releasing their held
+    /// atomic backing pins via `os`, canceling any pending kernel callbacks, and reconciling
+    /// monitored-fence thresholds while leaving waiters on other GPUs untouched.
+    #[inline(never)]
+    pub fn retire_semsurf_waiters_for_gpu(&mut self, gpu_id: u32, os: &mut dyn OsMemory) -> usize {
+        self.classes
+            .retire_semsurf_waiters_for_gpu(gpu_id, |_| false, os)
     }
 }
 

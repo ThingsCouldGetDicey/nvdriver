@@ -4103,13 +4103,12 @@ fn exec_mm_op(
             if cur < wait_val {
                 // Lower Ampere+ monitoredFenceThreshold (+0x10) so the GPU immediately raises
                 // a non-stall IRQ when it writes >= wait_val, then re-read cur to close any race.
-                let st = node.classes.lower_semsurf_threshold(
+                if let Err(st) = node.classes.lower_semsurf_threshold(
                     &rec,
                     sem_idx,
                     wait_val,
                     &mut crate::rmapi_node::memory_os::KernelOs,
-                );
-                if st != nv_rs_core::rmapi::status::OK {
+                ) {
                     return Err(st.0);
                 }
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -4127,7 +4126,7 @@ fn exec_mm_op(
                 };
             }
             if cur >= wait_val {
-                node.classes.update_semsurf_threshold(
+                node.classes.update_semsurf_threshold_or_defer(
                     &rec,
                     sem_idx,
                     &mut crate::rmapi_node::memory_os::KernelOs,
@@ -6383,16 +6382,17 @@ fn rearm_mem_mapper_thresholds(node: &mut Node) -> bool {
             if let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) {
                 let sem_idx = u64::from(op.h_virt);
                 if sem_idx < slots {
-                    let st = node.classes.lower_semsurf_threshold(
+                    if let Err(st) = node.classes.lower_semsurf_threshold(
                         &rec,
                         sem_idx,
                         op.virt_off,
                         &mut crate::rmapi_node::memory_os::KernelOs,
-                    );
-                    if st != nv_rs_core::rmapi::status::OK && st.0 != ST_BUSY_RETRY {
-                        fail_mem_mapper(i, st.0);
-                        pending |= publish_mem_mapper_failure(node, i);
-                        continue;
+                    ) {
+                        if st.0 != ST_BUSY_RETRY {
+                            fail_mem_mapper(i, st.0);
+                            pending |= publish_mem_mapper_failure(node, i);
+                            continue;
+                        }
                     }
                 }
             }

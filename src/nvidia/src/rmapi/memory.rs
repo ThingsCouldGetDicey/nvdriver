@@ -2593,6 +2593,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
+    #[cfg(test)]
+    pub pin_export_calls: usize,
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
@@ -2673,6 +2675,8 @@ impl<A: RmAlloc> Table<A> {
             dma_index: HandleIndex::new(),
             last_unmap_dma_size: 0,
             export_pins: Slab::new(),
+            #[cfg(test)]
+            pin_export_calls: 0,
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
@@ -2837,6 +2841,10 @@ impl<A: RmAlloc> Table<A> {
     /// Pins a backing referenced by an FD export slot so freeing the source handle does not
     /// release OS pages / VRAM / user-page locks before a peer imports it.
     pub fn pin_export(&mut self, gpu: u32, backing: Backing) -> bool {
+        #[cfg(test)]
+        {
+            self.pin_export_calls += 1;
+        }
         let Some(idx) = self.export_pins.alloc_slot() else {
             return false;
         };
