@@ -678,7 +678,9 @@ mod tests {
                 .pages
                 .values()
                 .map(|p| p
-                    .chunks_exact(8)
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
                     .filter(|w| w.iter().any(|&b| b != 0))
                     .count())
                 .sum::<usize>(),
