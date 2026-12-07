@@ -83,18 +83,32 @@ pub fn populate(
 
 // Separate bounded frames, using exact production flags. Never create a whole
 // page or all descriptor buffers as a single kernel-stack temporary.
+// Initialize the descriptor's final stack storage directly. Constructing an
+// array with from_fn and then borrowing its bytes can cause LLVM to materialize
+// and move a second array, emitting a forbidden memcpy in the native audit.
+#[inline(always)]
+fn init_words<const N: usize>(storage: &mut core::mem::MaybeUninit<[u32; N]>) -> &mut [u32; N] {
+    let ptr = storage.as_mut_ptr().cast::<u32>();
+    for i in 0..N {
+        // SAFETY: i is within the aligned array's allocated storage.
+        unsafe { core::ptr::write_volatile(ptr.add(i), 0) };
+    }
+    // SAFETY: every word has been initialized above, and no move is needed.
+    unsafe { storage.assume_init_mut() }
+}
 #[inline(never)]
 fn constants(vm: &mut SmallVm, binding: Validated, seed: u32) -> Result<(), Error> {
-    let mut words: [u32; gv100::CONSTANT_WORDS] =
-        core::array::from_fn(|_| core::hint::black_box(0));
-    gv100::write_constants(&mut words, binding, seed);
-    write_words(vm, Role::Constants, &words)
+    let mut storage = core::mem::MaybeUninit::<[u32; gv100::CONSTANT_WORDS]>::uninit();
+    let words = init_words(&mut storage);
+    gv100::write_constants(words, binding, seed);
+    write_words(vm, Role::Constants, words)
 }
 #[inline(never)]
 fn qmd(vm: &mut SmallVm, binding: Validated, payload: NonZeroU32) -> Result<(), Error> {
-    let mut words: [u32; gv100::QMD_WORDS] = core::array::from_fn(|_| core::hint::black_box(0));
-    gv100::write_qmd(&mut words, binding, payload);
-    write_words(vm, Role::Qmd, &words)
+    let mut storage = core::mem::MaybeUninit::<[u32; gv100::QMD_WORDS]>::uninit();
+    let words = init_words(&mut storage);
+    gv100::write_qmd(words, binding, payload);
+    write_words(vm, Role::Qmd, words)
 }
 fn write_words(vm: &mut SmallVm, role: Role, words: &[u32]) -> Result<(), Error> {
     // These are initialized CPU words in an unpublished VM. On little-endian
