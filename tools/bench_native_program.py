@@ -15,6 +15,16 @@ HARNESS=ROOT/'tools/bench_native_program.rs'
 SRC='src/nvidia/kernel/native_program.rs'
 
 def sha(x):return hashlib.sha256(x).hexdigest()
+def validate_oracle(proof):
+ if proof['baseline']!=proof['candidate'] or len(proof['baseline'].splitlines())!=40:
+  raise ValueError('differential oracle output mismatch or incomplete coverage')
+def validated_counts(counts):
+ if len(counts)!=1:raise ValueError('inconsistent operation counts')
+ return next(iter(counts))
+def validate_counts(b,c,baseline_writes):
+ if b['bytes']!=c['bytes']:raise ValueError('byte count mismatch')
+ if b['writes']!=baseline_writes or c['writes']!=14:raise ValueError('unexpected baseline or candidate write count')
+
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);p.add_argument('--baseline-writes',type=int,default=234);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip();cpu=min(os.sched_getaffinity(0));cases=[]
  with tempfile.TemporaryDirectory(prefix='nvdriver-compute-bench-') as tmp:
@@ -34,7 +44,7 @@ def main():
     finally:example.unlink()
    os.sched_setaffinity(0,{cpu})
    proof={name:subprocess.check_output([str(b),'verify']) for name,b in bins.items()}
-   assert proof['baseline']==proof['candidate'];assert len(proof['baseline'].splitlines())==40
+   validate_oracle(proof)
    for n in [0,1,7]:
     pairs=[]
     for i in range(a.pairs):
@@ -44,8 +54,8 @@ def main():
      pairs.append(row)
     summary={}
     for name in bins:
-     xs=[v for pair in pairs for v in pair[name]];times=sorted(v[0] for v in xs);counts={tuple(v[1:]) for v in xs};assert len(counts)==1;writes,byte_count=counts.pop();summary[name]={'median_ns':statistics.median(times),'p99_batch_mean_ns':times[(99*len(times)+99)//100-1],'writes':writes,'bytes':byte_count}
-    b,c=(summary[k] for k in ('baseline','candidate'));assert b['bytes']==c['bytes'];assert b['writes']==a.baseline_writes and c['writes']==14;cases.append({'subchannel':n,'pairs':pairs,'summary':summary})
+     xs=[v for pair in pairs for v in pair[name]];times=sorted(v[0] for v in xs);counts={tuple(v[1:]) for v in xs};writes,byte_count=validated_counts(counts);summary[name]={'median_ns':statistics.median(times),'p99_batch_mean_ns':times[(99*len(times)+99)//100-1],'writes':writes,'bytes':byte_count}
+    b,c=(summary[k] for k in ('baseline','candidate'));validate_counts(b,c,a.baseline_writes);cases.append({'subchannel':n,'pairs':pairs,'summary':summary})
   finally:subprocess.run(['git','worktree','remove','--force',str(old)],cwd=ROOT,check=True)
  print(json.dumps({'base':base,'candidate_head':head,'base_source_sha256':sha(subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT)),'candidate_source_sha256':sha((ROOT/SRC).read_bytes()),'harness_sha256':sha(HARNESS.read_bytes()),'script_sha256':sha(Path(__file__).read_bytes()),'cpu':cpu,'host':platform.platform(),'rustc':subprocess.check_output(['rustc','--version','--verbose'],text=True),'oracle_comparisons':40,'oracle_sha256':sha(proof['baseline']),'method':'actual native program preparation, mock VM, byte-for-byte result and failure at every write; no hardware execution','cases':cases},indent=2))
 if __name__=='__main__':main()
