@@ -66,29 +66,41 @@ class ProbePlanTests(unittest.TestCase):
     def test_interruption_before_script_publication_is_marked(self):
         with tempfile.TemporaryDirectory() as t:
             out=Path(t)/'output';script='probe\n';plan={'script_sha256':hashlib.sha256(script.encode()).hexdigest()}
-            real=p.os.link
-            def fail_script(src,dst,**kwargs):
-                if Path(dst).name=='hotpaths.bt':raise OSError('interrupted')
-                real(src,dst,**kwargs)
-            with patch.object(p.os,'link',side_effect=fail_script):
+            real=p.os.open
+            def fail_script(path,*args,**kwargs):
+                if path=='hotpaths.bt':raise OSError('interrupted')
+                return real(path,*args,**kwargs)
+            with patch.object(p.os,'open',side_effect=fail_script):
                 with self.assertRaises(OSError):p.publish_plan(out,plan,script)
-            self.assertTrue((out/'INCOMPLETE').exists())
-            self.assertFalse((out/'hotpaths.bt').exists())
+            self.assertFalse(out.exists())
+            staged=next(x for x in Path(t).iterdir() if x.name.startswith('.nvdriver-probe-'))
+            self.assertTrue((staged/'INCOMPLETE').exists())
+            self.assertFalse((staged/'hotpaths.bt').exists())
 
-    def test_rebound_destination_never_clears_another_marker(self):
+    def test_competing_directory_is_never_replaced(self):
         with tempfile.TemporaryDirectory() as t:
-            out=Path(t)/'output';moved=Path(t)/'moved';script='probe\n'
-            plan={'script_sha256':hashlib.sha256(script.encode()).hexdigest()}
-            real=p.os.fsync
-            def rebind(fd):
-                real(fd)
-                if p.stat.S_ISDIR(p.os.fstat(fd).st_mode) and not moved.exists() and (out/'hotpaths.bt').exists():
-                    out.rename(moved);out.mkdir();(out/'INCOMPLETE').write_text('second run')
-            with patch.object(p.os,'fsync',side_effect=rebind):
-                with self.assertRaisesRegex(RuntimeError,'rebound'):p.publish_plan(out,plan,script)
+            out=Path(t)/'output';script='probe\n';plan={'script_sha256':hashlib.sha256(script.encode()).hexdigest()}
+            real=p.rename_noreplace
+            def compete(fd,src,dst):
+                out.mkdir();(out/'INCOMPLETE').write_text('second run')
+                real(fd,src,dst)
+            with patch.object(p,'rename_noreplace',side_effect=compete):
+                with self.assertRaises(FileExistsError):p.publish_plan(out,plan,script)
             self.assertEqual((out/'INCOMPLETE').read_text(),'second run')
             self.assertFalse((out/'hotpaths.bt').exists())
-            self.assertTrue((moved/'INCOMPLETE').exists())
+
+    def test_final_directory_sync_failure_is_uncertain(self):
+        with tempfile.TemporaryDirectory() as t:
+            out=Path(t)/'output';script='probe\n';plan={'script_sha256':hashlib.sha256(script.encode()).hexdigest()}
+            real=p.os.fsync
+            def fail(fd):
+                if out.exists() and p.stat.S_ISDIR(p.os.fstat(fd).st_mode):raise OSError('directory sync failed')
+                real(fd)
+            with patch.object(p.os,'fsync',side_effect=fail):
+                with self.assertRaisesRegex(p.PublicationUncertain,'durability'):p.publish_plan(out,plan,script)
+            self.assertEqual(json.loads((out/'plan.json').read_text()),plan)
+            self.assertEqual((out/'hotpaths.bt').read_text(),script)
+            self.assertFalse((out/'INCOMPLETE').exists())
 
     def test_lock_hold_requires_complete_unambiguous_wrapper_group(self):
         raw = '0001 T nv_rs_rmapi_node_lock\n0002 T nv_rs_rmapi_node_trylock\n0003 T nv_rs_rmapi_node_unlock\n'

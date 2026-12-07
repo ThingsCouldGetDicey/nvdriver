@@ -7,6 +7,9 @@ separately authorized test environment for live tracing. Inclusive timings
 include scheduling/waits and overlap; never sum them as total driver cost.
 """
 import argparse
+import ctypes
+import errno
+import uuid
 import hashlib
 import json
 import os
@@ -150,21 +153,53 @@ def module_snapshot(module):
         return raw, digest
 
 
+class PublicationUncertain(RuntimeError):
+    """The visible final pair exists but publication durability is unconfirmed."""
+
+
+def rename_noreplace(parent_fd, source, destination):
+    # Linux renameat2 with RENAME_NOREPLACE is atomic even when a competing
+    # invocation has reserved an empty destination directory. Never fall
+    # back to a check-then-rename sequence that could overwrite it.
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, 'renameat2', None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, 'atomic no-replace directory rename unavailable')
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(parent_fd, os.fsencode(source), parent_fd, os.fsencode(destination), 1):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
 def publish_plan(out, plan, script):
     if plan['script_sha256'] != hashlib.sha256(script.encode()).hexdigest():
         raise ValueError('script digest mismatch')
-    # All publication and marker operations are relative to the same opened
-    # directory, never a pathname that another run could acquire after rename.
-    out.mkdir(parents=True, exist_ok=False)
-    dfd = os.open(out, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    out = out.absolute()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pfd = os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    staged = '.nvdriver-probe-'+uuid.uuid4().hex
+    dfd = None
+    published = False
     try:
+        try:
+            os.stat(out.name, dir_fd=pfd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError(out)
+        # Reserve a random, private staging sibling rather than opening a
+        # predictable final pathname after mkdir. Caller owns the parent;
+        # same-privilege malicious mutation is outside this contract.
+        os.mkdir(staged, 0o700, dir_fd=pfd)
+        dfd = os.open(staged, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
         identity = os.fstat(dfd)
-        def check_destination():
-            try:
-                current = os.stat(out, follow_symlinks=False)
-            except OSError as exc:
-                raise RuntimeError('output directory rebound during publication') from exc
-            if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+        parent = os.fstat(pfd)
+        def check_destination(name):
+            current = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+            current_parent = os.stat(out.parent, follow_symlinks=False)
+            if ((current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino)
+                    or (current_parent.st_dev, current_parent.st_ino) != (parent.st_dev, parent.st_ino)):
                 raise RuntimeError('output directory rebound during publication')
         def write_owned(name, data):
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
@@ -172,20 +207,34 @@ def publish_plan(out, plan, script):
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
+        if identity.st_uid != os.geteuid() or stat.S_IMODE(identity.st_mode) != 0o700:
+            raise RuntimeError('staging directory is not private')
         write_owned('INCOMPLETE', 'Incomplete; do not run any probe from this directory.\n')
         os.fsync(dfd)
-        for name, data in (('plan.json', json.dumps(plan, indent=2)+'\n'), ('hotpaths.bt', script)):
-            staged = '.staged-'+name
-            write_owned(staged, data)
-            os.link(staged, name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
-            os.unlink(staged, dir_fd=dfd)
+        write_owned('plan.json', json.dumps(plan, indent=2)+'\n')
+        write_owned('hotpaths.bt', script)
         os.fsync(dfd)
-        check_destination()
+        check_destination(staged)
         os.unlink('INCOMPLETE', dir_fd=dfd)
         os.fsync(dfd)
-        check_destination()
+        rename_noreplace(pfd, staged, out.name)
+        published = True
+        try:
+            check_destination(out.name)
+            os.fsync(pfd)
+        except (OSError, RuntimeError) as exc:
+            raise PublicationUncertain('final plan may be visible; identity or directory durability uncertain; preserve it and generate a fresh plan at a new destination') from exc
+    except BaseException:
+        # Do not recursively remove a failed or possibly rebound staging
+        # directory. Its private name is never a valid final output.
+        if not published and dfd is not None:
+            import sys
+            print(f'Unpublished staging evidence retained at {out.parent/staged}', file=sys.stderr)
+        raise
     finally:
-        os.close(dfd)
+        if dfd is not None:
+            os.close(dfd)
+        os.close(pfd)
 
 
 def main():
