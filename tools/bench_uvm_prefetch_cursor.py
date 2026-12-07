@@ -48,12 +48,18 @@ fn main(){
 '''
 
 def sha(x): return hashlib.sha256(x).hexdigest()
+def validate_sources(matches,candidate_source):
+ if len(matches)!=2 or matches[0]!=matches[1]:
+  raise ValueError('baseline lookup predicates do not match')
+ if b'cursor.find(va)' not in candidate_source:
+  raise ValueError('candidate lookup path missing')
+
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args()
  base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True).strip();old=subprocess.check_output(['git','show',f'{base}:{BASE_SRC}'],cwd=ROOT);new=(ROOT/CURSOR).read_bytes()
  section=old.decode().split('fn managed_prefetch_gpu(',1)[1].split('fn managed_unmap_gpu(',1)[0]
- matches=re.findall(r'table\.iter\(\)\.find\(\|r\| \{.*?\}\)',section,re.S);assert len(matches)==2 and matches[0]==matches[1],matches
- candidate_source=(ROOT/BASE_SRC).read_bytes();assert b'cursor.find(va)' in candidate_source
+ matches=re.findall(r'table\.iter\(\)\.find\(\|r\| \{.*?\}\)',section,re.S)
+ candidate_source=(ROOT/BASE_SRC).read_bytes();validate_sources(matches,candidate_source)
  cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
  with tempfile.TemporaryDirectory() as tmp:
   d=Path(tmp);(d/'cursor.rs').write_bytes(new);bins={}
