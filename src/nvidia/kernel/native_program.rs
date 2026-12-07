@@ -20,6 +20,9 @@ impl From<small_vm::Error> for Error {
     }
 }
 
+// The acceptance shader expects the same 0xaa sentinel in every output word.
+static OUTPUT_INITIAL: [u8; gv100::OUTPUT_WORDS * 4] = [0xaa; gv100::OUTPUT_WORDS * 4];
+
 /// Metadata only, tied to no hardware readiness or ownership capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramInfo {
@@ -67,13 +70,7 @@ pub fn populate(
     vm.write_buffer(Role::Code, 0, gv100::CODE)?;
     constants(vm, binding, seed)?;
     qmd(vm, binding, payload)?;
-    for index in 0..gv100::OUTPUT_WORDS {
-        vm.write_buffer(
-            Role::Output,
-            (index * 4) as u64,
-            &0xaaaa_aaaau32.to_le_bytes(),
-        )?;
-    }
+    vm.write_buffer(Role::Output, 0, &OUTPUT_INITIAL)?;
     write_words(vm, Role::Pushbuffer, &pushbuffer)?;
     vm.write_buffer(Role::Gpfifo, 0, &entry.to_le_bytes())?;
     Ok(ProgramInfo {
@@ -100,8 +97,15 @@ fn qmd(vm: &mut SmallVm, binding: Validated, payload: NonZeroU32) -> Result<(), 
     write_words(vm, Role::Qmd, &words)
 }
 fn write_words(vm: &mut SmallVm, role: Role, words: &[u32]) -> Result<(), Error> {
-    for (index, word) in words.iter().enumerate() {
-        vm.write_buffer(role, (index * 4) as u64, &word.to_le_bytes())?;
+    // The VM is unpublished. Batch contiguous words without changing their
+    // little-endian representation or the write/sync failure boundary of
+    // the enclosing preparation. Limit the temporary to one cache line.
+    let mut bytes = [core::hint::black_box(0u8); 64];
+    for (index, chunk) in words.chunks(16).enumerate() {
+        for (dst, word) in bytes.chunks_exact_mut(4).zip(chunk) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        vm.write_buffer(role, (index * 64) as u64, &bytes[..chunk.len() * 4])?;
     }
     Ok(())
 }
