@@ -2,6 +2,8 @@ import importlib.util
 from pathlib import Path
 import unittest
 import tempfile
+import subprocess
+from contextlib import ExitStack
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('bench',Path(__file__).resolve().parents[2]/'tools/bench_gsp_sections.py')
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
@@ -24,3 +26,29 @@ class ReviewRegressionTests(unittest.TestCase):
    self.assertEqual(example.read_bytes(),data)
    with self.assertRaises(RuntimeError):mod.stage_harness(root,b'changed harness')
    self.assertEqual(example.read_bytes(),data)
+
+ def test_failed_checkout_hook_leaves_no_registration(self):
+  with tempfile.TemporaryDirectory() as t:
+   root=Path(t)/'repo';root.mkdir()
+   subprocess.run(['git','init','-q',str(root)],check=True)
+   subprocess.run(['git','-C',str(root),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','fixture'],check=True)
+   hook=root/'.git/hooks/post-checkout';hook.write_text('#!/bin/sh\nexit 19\n');hook.chmod(0o755)
+   owned=Path(t)/'owned'
+   with patch.object(mod,'ROOT',root):
+    with self.assertRaises(subprocess.CalledProcessError), ExitStack() as stack:
+     mod.private_worktree(stack,owned,'HEAD')
+   listing=subprocess.check_output(['git','-C',str(root),'worktree','list','--porcelain'],text=True)
+   self.assertNotIn(str(owned),listing)
+   self.assertFalse(owned.exists())
+
+ def test_success_cleanup_and_existing_path_refusal(self):
+  with tempfile.TemporaryDirectory() as t:
+   root=Path(t)/'repo';root.mkdir()
+   subprocess.run(['git','init','-q',str(root)],check=True)
+   subprocess.run(['git','-C',str(root),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','fixture'],check=True)
+   owned=Path(t)/'owned';other=Path(t)/'other';other.mkdir();(other/'keep').write_text('keep')
+   with patch.object(mod,'ROOT',root):
+    with ExitStack() as stack:
+     self.assertEqual(mod.private_worktree(stack,owned,'HEAD'),owned)
+     with self.assertRaises(RuntimeError):mod.private_worktree(stack,other,'HEAD')
+    self.assertFalse(owned.exists());self.assertEqual((other/'keep').read_text(),'keep')

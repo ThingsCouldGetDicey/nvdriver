@@ -34,10 +34,25 @@ def stage_harness(root,data):
  with example.open('xb') as f:f.write(data)
  return example
 
+def registered_worktree(path):
+ raw=subprocess.check_output(['git','worktree','list','--porcelain','-z'],cwd=ROOT)
+ target=os.fsencode(str(path.resolve()))
+ return b'worktree '+target in raw.split(b'\0')
+
 def private_worktree(stack,path,revision):
- subprocess.run(['git','worktree','add','--detach',str(path),revision],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
+ if path.exists() or path.is_symlink() or registered_worktree(path):
+  raise RuntimeError('private worktree path already exists')
+ try:
+  subprocess.run(['git','worktree','add','--detach',str(path),revision],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
+ except BaseException:
+  # post-checkout can fail after Git has registered this exact unique path.
+  # Never prune or remove other worktrees to reconcile failed setup.
+  if registered_worktree(path):
+   subprocess.run(['git','worktree','remove','--force',str(path)],cwd=ROOT,check=True)
+  raise
  stack.callback(subprocess.run,['git','worktree','remove','--force',str(path)],cwd=ROOT,check=True)
  return path
+
 
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip();cpu=min(os.sched_getaffinity(0));cases=[]
