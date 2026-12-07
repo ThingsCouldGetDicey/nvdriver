@@ -197,6 +197,8 @@ session is not session-preserving migration.
 No proprietary driver logic, private ABI assumptions or performance claims.
 The contribution does not change existing driver execution or installer code.
 
-Version-4 simulation journals bind a caller-provided fixture’s unique simulation ID as well as the generation and inventory digests. A different default fixture cannot close an interrupted transaction. An independent synthetic observation must identify the same simulation instance; the ID is a correlation label, not authentication or physical proof. Versions 1–3 remain readable but cannot drive instance-bound simulation transitions or reconciliation.
+Version-4 simulation journals bind a caller-provided fixture’s unique simulation ID as well as the generation and inventory digests. A different default fixture cannot close an interrupted transaction. An independent synthetic observation must identify the same simulation instance; the ID is a correlation label, not authentication or physical proof. Version 4 records the instance identity but does not permit version-5 transaction-bound reconciliation; versions 1–4 remain readable.
 
 Version-5 simulation journals additionally bind a unique transaction ID. An in-memory fixture is claimed once under its lock, before journal creation; a failed/uncertain creation must not be silently retried with that fixture. Versions 1–4 remain readable but cannot drive version-5 instance/transaction-bound simulation transitions. These labels correlate synthetic observations and are not authentication or physical proof.
+
+Journal creation sets DELETE mode. Reopen checks the existing mode without converting it; non-DELETE databases are refused rather than migrated, including unrelated WAL databases.

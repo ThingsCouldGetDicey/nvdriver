@@ -39,6 +39,31 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(j.db.execute("PRAGMA synchronous").fetchone()[0], 3)
             self.assertEqual(j.snapshot()[0], 1)
 
+    def test_unrelated_wal_database_is_not_converted(self):
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            db.execute("CREATE TABLE unrelated (value TEXT)")
+            db.execute("INSERT INTO unrelated VALUES ('preserve')")
+        db.close()
+        with self.assertRaises((ValueError, sqlite3.DatabaseError)):
+            Journal(self.path)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(db.execute("SELECT value FROM unrelated").fetchone()[0], "preserve")
+        db.close()
+
+    def test_changed_journal_mode_is_refused_without_conversion(self):
+        with self.create():
+            pass
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        db.close()
+        with self.assertRaisesRegex(ValueError, "unsupported journal mode"):
+            Journal(self.path)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        db.close()
+
     def test_each_boundary_persisted_and_recovery_requires_observation(self):
         with self.create() as j:
             self.assertEqual(j.recovery_status()["action"], "staged_no_effect")

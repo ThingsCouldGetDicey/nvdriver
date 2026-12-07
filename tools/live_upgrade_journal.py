@@ -77,7 +77,10 @@ class Journal:
                                   isolation_level=None, timeout=0)
         try:
             self.db.execute("PRAGMA synchronous=EXTRA")
-            if self.db.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+            # Only a newly reserved file may have its persistent journal mode set.
+            # Reopen is validation, not migration: never convert an unrelated WAL DB.
+            mode = "PRAGMA journal_mode=DELETE" if create else "PRAGMA journal_mode"
+            if self.db.execute(mode).fetchone()[0] != "delete":
                 raise ValueError("unsupported journal mode")
             if self.db.execute("PRAGMA synchronous").fetchone()[0] != 3:
                 raise ValueError("SQLite EXTRA synchronous mode unavailable")
