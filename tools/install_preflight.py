@@ -150,7 +150,7 @@ def firmware_inventory(firmware_root):
                     for firmware in gsp_entries:
                         if firmware.name.startswith((
                             "gsp-", "gsp_", "bootloader-", "booter_load-",
-                            "booter_unload-", "scrubber-",
+                            "booter_unload-", "scrubber-", "fmc-",
                         )):
                             record(firmware)
                 elif family == "nvidia-rs" or entry.name.startswith(("gsp_", "gsp-")):

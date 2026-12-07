@@ -155,7 +155,11 @@ For a different prepared kernel tree, use `--kernel-release` and
 `--kernel-output`; otherwise the tool follows the build's environment
 overrides. Missing information is explicitly reported; this is advisory
 diagnostics, not an installation gate or proof of driver compatibility.
-The report omits hostnames, GPU UUIDs and absolute user paths.
+The report does not explicitly collect hostnames, GPU UUIDs or absolute user
+paths. Kernel release strings (`running_kernel`, `target_kernel` and
+`kernel_build.configured_release`) are reported verbatim and may contain a
+hostname or other identifying build label. Review these fields and the rest
+of the report before sharing.
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 

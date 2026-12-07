@@ -187,6 +187,23 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(report["visibility"]["nvidia/ga102/gsp"], "visible")
         self.assertTrue(all(f["state"] == "readable" for f in report["files"]))
 
+    def test_blackwell_fmc_inventory_preserves_suffix_and_metadata_filter(self):
+        expected = {"nvidia/gb202/gsp/fmc-580.bin", "nvidia/gb202/gsp/fmc-620.bin.zst"}
+        for name in expected | {"nvidia/gb202/gsp/fmc-invalid.txt", "nvidia/gb202/gsp/README", "nvidia/gb202/gsp/LICENSE", "nvidia/gb202/gsp/unrelated.bin"}:
+            self.put(self.fw, name)
+        report = self.report()["firmware"]
+        self.assertEqual({f["file"] for f in report["files"]}, expected)
+        self.assertEqual(report["visibility"]["nvidia/gb202/gsp"], "visible")
+
+    def test_kernel_release_fields_are_reported_verbatim(self):
+        self.prepared()
+        self.put(self.build, "include/config/kernel.release", "6.12-fixture-buildhost")
+        with mock.patch.object(preflight.platform, "release", return_value="6.12-fixture-runninghost"):
+            report = self.report(release="6.12-fixture-targethost")
+        self.assertEqual(report["running_kernel"], "6.12-fixture-runninghost")
+        self.assertEqual(report["target_kernel"], "6.12-fixture-targethost")
+        self.assertEqual(report["kernel_build"]["configured_release"], "6.12-fixture-buildhost")
+
     def test_inaccessible_chipset_gsp_is_reported_without_hiding_other_files(self):
         nested = self.fw / "nvidia/ga102/gsp"
         nested.mkdir(parents=True)
