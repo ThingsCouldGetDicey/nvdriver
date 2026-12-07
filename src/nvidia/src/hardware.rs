@@ -378,7 +378,19 @@ mod tests {
         }
         fn check(d: u16, v: u16, s: u16) {
             match (product(d, v, s), old_product(d, v, s)) {
-                (Some(a), Some(b)) => assert!(core::ptr::eq(a, b)),
+                (Some(a), Some(b)) => {
+                    // The unlocked fallback is a const slice, so identical
+                    // promoted values need not have pointer identity across
+                    // call sites in debug builds. Compare every public field.
+                    assert_eq!(
+                        (a.device, a.subvendor, a.subdevice, a.name, a.route),
+                        (b.device, b.subvendor, b.subdevice, b.name, b.route),
+                        "device {d:#x}"
+                    );
+                    if PRODUCTS.iter().any(|p| core::ptr::eq(p, b)) {
+                        assert!(core::ptr::eq(a, b), "source row precedence {d:#x}");
+                    }
+                }
                 (None, None) => {}
                 _ => panic!("product mismatch {d:#x}"),
             }
