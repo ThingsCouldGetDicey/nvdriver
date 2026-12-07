@@ -77,6 +77,43 @@ class PreflightTest(unittest.TestCase):
         self.assertTrue(any("MODULES disabled" in x for x in result["observed_build_blockers"]))
         self.assertTrue(any("Module.symvers" in x for x in result["observed_build_blockers"]))
 
+    def test_malformed_known_flags_never_echo_values(self):
+        marker = '/private/fixture/secret'
+        self.prepared('CONFIG_MODULES=y\nCONFIG_MODULE_SIG_FORCE='+marker+'\nCONFIG_MODVERSIONS=m\nCONFIG_CC_IS_CLANG=\n')
+        report = self.report()
+        flags = report['kernel_build']['flags']
+        self.assertEqual(flags['CONFIG_MODULES'], 'y')
+        for name in ('CONFIG_MODULE_SIG_FORCE', 'CONFIG_MODVERSIONS', 'CONFIG_CC_IS_CLANG'):
+            self.assertIsNone(flags[name])
+            self.assertTrue(any(name in warning and 'unverified' in warning for warning in report['warnings']))
+        self.assertNotIn(marker, json.dumps(report))
+
+    def test_duplicate_known_flags_are_unverified(self):
+        self.prepared('CONFIG_MODULES=y\n# CONFIG_MODULES is not set\nCONFIG_MODVERSIONS=y\nCONFIG_MODVERSIONS=y\n')
+        report = self.report()
+        self.assertIsNone(report['kernel_build']['flags']['CONFIG_MODULES'])
+        self.assertIsNone(report['kernel_build']['flags']['CONFIG_MODVERSIONS'])
+        self.assertEqual(report['kernel_build']['invalid_flags'], ['CONFIG_MODULES', 'CONFIG_MODVERSIONS'])
+
+    def test_prepared_config_disagreement_is_unverified(self):
+        self.prepared('CONFIG_MODULES=y\nCONFIG_MODULE_SIG_FORCE=y\nCONFIG_MODVERSIONS=y\n')
+        self.put(self.build, '.config', 'CONFIG_MODULES=y\n# CONFIG_MODULE_SIG_FORCE is not set\nCONFIG_MODVERSIONS=y\n')
+        result = self.report()
+        flags = result['kernel_build']['flags']
+        self.assertIsNone(flags['CONFIG_MODULE_SIG_FORCE'])
+        self.assertEqual(flags['CONFIG_MODULES'], 'y')
+        self.assertEqual(result['kernel_build']['conflicting_flags'], ['CONFIG_MODULE_SIG_FORCE'])
+        self.assertTrue(any('CONFIG_MODULE_SIG_FORCE' in w and 'unverified' in w for w in result['warnings']))
+
+    def test_prepared_omission_and_malformed_secondary(self):
+        self.prepared('CONFIG_MODULES=y\nCONFIG_MODVERSIONS=/private/bad\n')
+        self.put(self.build, '.config', 'CONFIG_MODULES=y\nCONFIG_MODVERSIONS=y\nCONFIG_MODULE_SIG_FORCE=y\n')
+        result = self.report()
+        self.assertIsNone(result['kernel_build']['flags']['CONFIG_MODVERSIONS'])
+        self.assertIsNone(result['kernel_build']['flags']['CONFIG_MODULE_SIG_FORCE'])
+        self.assertNotIn('/private/bad', json.dumps(result))
+        self.assertEqual(result['kernel_build']['conflicting_flags'], ['CONFIG_MODULE_SIG_FORCE'])
+
     def test_secure_boot_enabled_disabled_and_invalid(self):
         name = f"firmware/efi/efivars/SecureBoot-{preflight.EFI_GLOBAL}"
         for val, expected in [(1, "enabled"), (0, "disabled"), (2, "unknown")]:
