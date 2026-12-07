@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 import re
 import subprocess
@@ -97,29 +98,37 @@ def module_snapshot(module):
 def publish_plan(out, plan, script):
     if plan['script_sha256'] != hashlib.sha256(script.encode()).hexdigest():
         raise ValueError('script digest mismatch')
-    # Reserve the destination exclusively. A durable incomplete marker remains
-    # until both fully serialized artifacts have been published; publish the
-    # manifest first, so a failed run cannot expose a script without a plan.
+    # All publication and marker operations are relative to the same opened
+    # directory, never a pathname that another run could acquire after rename.
     out.mkdir(parents=True, exist_ok=False)
-    marker = out / 'INCOMPLETE'
-    with marker.open('x') as f:
-        f.write('Incomplete; do not run any probe from this directory.\n')
-        f.flush()
-        os.fsync(f.fileno())
-    with tempfile.TemporaryDirectory(prefix='.staging-', dir=out) as tmp:
-        staged = Path(tmp)
-        for name, data in (('plan.json', json.dumps(plan, indent=2)+'\n'), ('hotpaths.bt', script)):
-            with (staged/name).open('x') as f:
+    dfd = os.open(out, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        identity = os.fstat(dfd)
+        def check_destination():
+            try:
+                current = os.stat(out, follow_symlinks=False)
+            except OSError as exc:
+                raise RuntimeError('output directory rebound during publication') from exc
+            if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+                raise RuntimeError('output directory rebound during publication')
+        def write_owned(name, data):
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+            with os.fdopen(fd, 'w') as f:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-        os.link(staged/'plan.json', out/'plan.json')
-        os.link(staged/'hotpaths.bt', out/'hotpaths.bt')
-    dfd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
-    try:
+        write_owned('INCOMPLETE', 'Incomplete; do not run any probe from this directory.\n')
         os.fsync(dfd)
-        marker.unlink()
+        for name, data in (('plan.json', json.dumps(plan, indent=2)+'\n'), ('hotpaths.bt', script)):
+            staged = '.staged-'+name
+            write_owned(staged, data)
+            os.link(staged, name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+            os.unlink(staged, dir_fd=dfd)
         os.fsync(dfd)
+        check_destination()
+        os.unlink('INCOMPLETE', dir_fd=dfd)
+        os.fsync(dfd)
+        check_destination()
     finally:
         os.close(dfd)
 

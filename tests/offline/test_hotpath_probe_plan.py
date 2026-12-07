@@ -67,10 +67,25 @@ class ProbePlanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             out=Path(t)/'output';script='probe\n';plan={'script_sha256':hashlib.sha256(script.encode()).hexdigest()}
             real=p.os.link
-            def fail_script(src,dst):
+            def fail_script(src,dst,**kwargs):
                 if Path(dst).name=='hotpaths.bt':raise OSError('interrupted')
-                real(src,dst)
+                real(src,dst,**kwargs)
             with patch.object(p.os,'link',side_effect=fail_script):
                 with self.assertRaises(OSError):p.publish_plan(out,plan,script)
             self.assertTrue((out/'INCOMPLETE').exists())
             self.assertFalse((out/'hotpaths.bt').exists())
+
+    def test_rebound_destination_never_clears_another_marker(self):
+        with tempfile.TemporaryDirectory() as t:
+            out=Path(t)/'output';moved=Path(t)/'moved';script='probe\n'
+            plan={'script_sha256':hashlib.sha256(script.encode()).hexdigest()}
+            real=p.os.fsync
+            def rebind(fd):
+                real(fd)
+                if p.stat.S_ISDIR(p.os.fstat(fd).st_mode) and not moved.exists() and (out/'hotpaths.bt').exists():
+                    out.rename(moved);out.mkdir();(out/'INCOMPLETE').write_text('second run')
+            with patch.object(p.os,'fsync',side_effect=rebind):
+                with self.assertRaisesRegex(RuntimeError,'rebound'):p.publish_plan(out,plan,script)
+            self.assertEqual((out/'INCOMPLETE').read_text(),'second run')
+            self.assertFalse((out/'hotpaths.bt').exists())
+            self.assertTrue((moved/'INCOMPLETE').exists())
