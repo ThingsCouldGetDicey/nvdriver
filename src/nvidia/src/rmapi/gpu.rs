@@ -6127,10 +6127,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         id
     }
     pub fn find_semsurf(&self, id: u32) -> Option<SemSurfEntry> {
+        Self::find_semsurf_in(&self.semsurfs, id)
+    }
+    fn find_semsurf_in(surfaces: &[Option<SemSurfEntry>], id: u32) -> Option<SemSurfEntry> {
         if id == 0 {
             return None;
         }
-        self.semsurfs.iter().flatten().find(|s| s.id == id).copied()
+        surfaces.iter().flatten().find(|s| s.id == id).copied()
     }
     pub fn inc_semsurf_ref(&mut self, id: u32) {
         if id == 0 {
@@ -6290,16 +6293,22 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Self::monitored_semsurf_for_pages(memory, surfaces, pages)
     }
 
+    #[inline(never)]
     fn semsurf_waiter_matches_gpu(
+        memory: &memory::Table<A>,
+        surfaces: &[Option<SemSurfEntry>],
         bindings: &[Option<SemaphoreChannelBinding>],
         waiter: &SemSurfWaiter,
+        surface: &SemSurfEntry,
         gpu: u32,
     ) -> bool {
         waiter.gpu == gpu
             || bindings.iter().flatten().any(|binding| {
                 binding.gpu_id == gpu
-                    && binding.semsurf_id == waiter.semsurf_id
                     && binding.num_indices != 0
+                    && Self::find_semsurf_in(surfaces, binding.semsurf_id).is_some_and(|bound| {
+                        Self::semsurf_shares_backing_in(memory, surface, &bound)
+                    })
             })
     }
 
@@ -6657,6 +6666,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.semsurf_waiters.iter().any(Option::is_some)
     }
 
+    pub fn has_pending_semsurf_work(&self) -> bool {
+        self.has_semsurf_waiters() || self.has_pending_semsurf_thresholds()
+    }
+
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
         if semsurf_id == 0 {
             return false;
@@ -6967,14 +6980,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Returns `true` when `a` and `b` refer to the same semaphore surface or share the same
     /// underlying payload backing memory resource.
     #[inline(never)]
-    pub fn semsurf_shares_backing(&self, a: &SemSurfEntry, b: &SemSurfEntry) -> bool {
+    fn semsurf_shares_backing_in(
+        memory: &memory::Table<A>,
+        a: &SemSurfEntry,
+        b: &SemSurfEntry,
+    ) -> bool {
         if a.id == b.id {
             return true;
         }
-        let Some(ma) = self.memory.find(0, a.sem_pin) else {
+        let Some(ma) = memory.find(0, a.sem_pin) else {
             return false;
         };
-        let Some(mb) = self.memory.find(0, b.sem_pin) else {
+        let Some(mb) = memory.find(0, b.sem_pin) else {
             return false;
         };
         memory::backing_shares_resource(ma.gpu, ma.backing, mb.gpu, mb.backing)
@@ -7776,12 +7793,23 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// non-zero (`> cur`), updates monitored-fence threshold, and appends its notification target
     /// to `out`. Repeats up to 4 passes when a `new_val` write may satisfy chained waiters on the
     /// same slot.
-    #[inline(never)]
     pub fn poll_semsurf_waiters(
         &mut self,
         gpu_filter: Option<u32>,
         os: &mut dyn OsMemory,
         out: &mut [FiredSemWaiter],
+    ) -> usize {
+        self.poll_semsurf_waiters_with_callback_capacity(gpu_filter, os, out, |_| usize::MAX)
+    }
+
+    /// Polls waiters with the number of free callback slots available on each destination GPU.
+    #[inline(never)]
+    pub fn poll_semsurf_waiters_with_callback_capacity(
+        &mut self,
+        gpu_filter: Option<u32>,
+        os: &mut dyn OsMemory,
+        out: &mut [FiredSemWaiter],
+        callback_capacity: impl Fn(u32) -> usize,
     ) -> usize {
         self.flush_pending_semsurf_thresholds(os);
         let mut emitted = 0usize;
@@ -7798,21 +7826,31 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 let Some(w) = *slot else {
                     continue;
                 };
-                if gpu_filter.is_some_and(|gpu| {
-                    !Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &w, gpu)
-                }) {
-                    continue;
-                }
-                let Some(rec) = self
-                    .semsurfs
-                    .iter()
-                    .flatten()
-                    .find(|s| s.id == w.semsurf_id)
-                    .copied()
-                else {
+                let Some(rec) = Self::find_semsurf_in(&self.semsurfs, w.semsurf_id) else {
                     *slot = None;
                     continue;
                 };
+                if gpu_filter.is_some_and(|gpu| {
+                    !Self::semsurf_waiter_matches_gpu(
+                        &self.memory,
+                        &self.semsurfs,
+                        &self.sem_chan_binds,
+                        &w,
+                        &rec,
+                        gpu,
+                    )
+                }) {
+                    continue;
+                }
+                if w.callback_fn != 0 {
+                    let queued = out[..emitted]
+                        .iter()
+                        .filter(|f| f.callback_fn != 0 && f.gpu == w.gpu)
+                        .count();
+                    if queued >= callback_capacity(w.gpu) {
+                        continue;
+                    }
+                }
                 let mut retire_uncompletable = false;
                 let cur = match Self::read_semsurf_value_in_mut(
                     &self.memory,
@@ -7924,8 +7962,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         emitted
     }
     /// Evaluates satisfied non-kernel waiters (`callback_fn == 0`) matching
-    /// `(semsurf_filter, index_filter, gpu_filter)` — including alias surfaces sharing the same
-    /// backing memory as `semsurf_filter` — applying `new_val` auto-updates BEFORE signaling
+    /// `(semsurf_filter, index_filter, gpu_filter)`, including alias surfaces sharing backing with
+    /// the filtered surface or a binding on the filtered GPU. Applies `new_val` auto-updates before signaling
     /// each OS-event waiter at most once (withholding notification while a transient write fails),
     /// and updating monitored-fence thresholds.
     #[inline(never)]
@@ -7958,18 +7996,23 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if index_filter.is_some_and(|idx| idx != w.index) {
                     continue;
                 }
-                if gpu_filter.is_some_and(|gpu| {
-                    gpu != 0 && !Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &w, gpu)
-                }) {
-                    continue;
-                }
                 let Some(rec) = self.find_semsurf(w.semsurf_id) else {
                     self.semsurf_waiters[slot_idx] = None;
                     continue;
                 };
-                if filter_surface
-                    .is_some_and(|surface| !self.semsurf_shares_backing(&rec, &surface))
-                {
+                if gpu_filter.is_some_and(|gpu| {
+                    gpu != 0
+                        && !Self::semsurf_waiter_matches_gpu(
+                            &self.memory,
+                            &self.semsurfs,
+                            &self.sem_chan_binds,
+                            &w,
+                            &rec,
+                            gpu,
+                        )
+                }) || filter_surface.is_some_and(|surface| {
+                    !Self::semsurf_shares_backing_in(&self.memory, &rec, &surface)
+                }) {
                     continue;
                 }
                 let mut retire_uncompletable = false;

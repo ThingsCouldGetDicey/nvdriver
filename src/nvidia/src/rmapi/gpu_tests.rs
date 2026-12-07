@@ -11055,6 +11055,7 @@ pub(in crate::rmapi) mod pr10_tests {
             Ok(tok)
         }
         fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+            self.pages.retain(|(token, _)| *token != pages);
             self.freed_pages.push(pages);
             if let Some(log) = &self.op_log {
                 log.borrow_mut().push(TestOp::FreePages(pages));

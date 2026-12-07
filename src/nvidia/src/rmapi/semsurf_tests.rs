@@ -247,6 +247,61 @@ impl OsMemory for ThresholdWriteFault<'_> {
     }
 }
 
+struct SplitCasFault<'a> {
+    inner: &'a mut TestOs,
+    u64_cas_calls: u32,
+    concurrent_raise_before_rollback: Option<(OsToken, u64, u64)>,
+}
+impl<'a> SplitCasFault<'a> {
+    fn new(inner: &'a mut TestOs) -> Self {
+        Self {
+            inner,
+            u64_cas_calls: 0,
+            concurrent_raise_before_rollback: None,
+        }
+    }
+}
+
+impl OsMemory for SplitCasFault<'_> {
+    forward_page_memory!();
+    forward_memory!(kernel_read, kernel_write, check_atomic_backing);
+    typed_reads_from_u64!(u64, u32);
+    pin_via_backing_check!();
+    fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
+        let (_, buf) = self.inner.pages.iter().find(|(t, _)| *t == pages)?;
+        let off = offset as usize;
+        Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
+    }
+    fn kernel_cmpxchg_u64(
+        &mut self,
+        g: u32,
+        p: OsToken,
+        o: u64,
+        e: u64,
+        d: u64,
+    ) -> Result<u64, NvStatus> {
+        self.u64_cas_calls += 1;
+        if self.u64_cas_calls >= 2 {
+            if let Some((rtok, roff, rval)) = self.concurrent_raise_before_rollback.take() {
+                self.inner.write_u64(rtok, roff, rval);
+            } else {
+                return Err(status::INVALID_STATE);
+            }
+        }
+        self.inner.kernel_cmpxchg_u64(g, p, o, e, d)
+    }
+    fn kernel_cmpxchg_u32(
+        &mut self,
+        _: u32,
+        _: OsToken,
+        _: u64,
+        _: u32,
+        _: u32,
+    ) -> Result<u32, NvStatus> {
+        Err(status::INVALID_STATE)
+    }
+}
+
 fn sysmem_params(size: u64) -> [u8; memory::PARAMS] {
     let mut p = [0u8; memory::PARAMS];
     p[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
@@ -3224,55 +3279,6 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
 
     let ev_ser = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 90);
 
-    // Wrapper OS that lets the initial maxSubmitted bump CAS succeed, then fails BOTH the
-    // payload u32 CAS AND the compensating maxSubmitted rollback u64 CAS.
-    struct DoubleFailSplitOs<'a> {
-        inner: &'a mut TestOs,
-        u64_cas_calls: u32,
-        fail_rollback_u64: bool,
-        concurrent_raise_before_rollback: Option<(OsToken, u64, u64)>,
-    }
-    impl OsMemory for DoubleFailSplitOs<'_> {
-        forward_page_memory!();
-        forward_memory!(kernel_read, kernel_write, check_atomic_backing);
-        typed_reads_from_u64!(u64, u32);
-        pin_via_backing_check!();
-        fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
-            let (_, buf) = self.inner.pages.iter().find(|(t, _)| *t == pages)?;
-            let off = offset as usize;
-            Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
-        }
-        fn kernel_cmpxchg_u64(
-            &mut self,
-            g: u32,
-            p: OsToken,
-            o: u64,
-            e: u64,
-            d: u64,
-        ) -> Result<u64, NvStatus> {
-            self.u64_cas_calls += 1;
-            if self.u64_cas_calls >= 2 {
-                if let Some((rtok, roff, rval)) = self.concurrent_raise_before_rollback.take() {
-                    self.inner.write_u64(rtok, roff, rval);
-                }
-                if self.fail_rollback_u64 {
-                    return Err(status::INVALID_STATE);
-                }
-            }
-            self.inner.kernel_cmpxchg_u64(g, p, o, e, d)
-        }
-        fn kernel_cmpxchg_u32(
-            &mut self,
-            _: u32,
-            _: OsToken,
-            _: u64,
-            _: u32,
-            _: u32,
-        ) -> Result<u32, NvStatus> {
-            Err(status::INVALID_STATE)
-        }
-    }
-
     // 1a) `atomic_raise_split_32`: BOTH payload CAS and maxSubmitted rollback CAS fail.
     // Slot 0 starts at 10; slot 1 starts at 7. Register a waiter on slot 0 for 15 (which
     // would falsely fire if readers reconstructed uncommitted 0x1_0000_000a!).
@@ -3298,12 +3304,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
         0
     );
     {
-        let mut df_os = DoubleFailSplitOs {
-            inner: &mut os,
-            u64_cas_calls: 0,
-            fail_rollback_u64: true,
-            concurrent_raise_before_rollback: None,
-        };
+        let mut df_os = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
                 .raise_semsurf_value(&rec_raise, 0, 10, 0x1_0000_0014, &mut df_os),
@@ -3353,16 +3354,9 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
     os.write_u64(tok_set_sem, 0, 10);
     os.write_u64(tok_set_max, SEMSURF_MAX_SUBMITTED_OFF, 10);
     {
-        let mut df_os = DoubleFailSplitOs {
-            inner: &mut os,
-            u64_cas_calls: 0,
-            fail_rollback_u64: false,
-            concurrent_raise_before_rollback: Some((
-                tok_set_max,
-                SEMSURF_MAX_SUBMITTED_OFF,
-                0x1_0000_0030,
-            )),
-        };
+        let mut df_os = SplitCasFault::new(&mut os);
+        df_os.concurrent_raise_before_rollback =
+            Some((tok_set_max, SEMSURF_MAX_SUBMITTED_OFF, 0x1_0000_0030));
         assert_eq!(
             node.classes
                 .set_semsurf_value_monotonic(&rec_set, 0, 0x1_0000_0014, &mut df_os),
@@ -3384,12 +3378,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
     os.write_u64(tok_set_sem, 0, 10);
     os.write_u64(tok_set_max, SEMSURF_MAX_SUBMITTED_OFF, 10);
     {
-        let mut df_os = DoubleFailSplitOs {
-            inner: &mut os,
-            u64_cas_calls: 0,
-            fail_rollback_u64: true,
-            concurrent_raise_before_rollback: None,
-        };
+        let mut df_os = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
                 .set_semsurf_value_monotonic(&rec_set, 0, 0x1_0000_0014, &mut df_os),
@@ -3626,52 +3615,9 @@ fn sem_surf_round5_poison_slot_reservation_no_global_overflow_and_recovery() {
     os.write_u64(tok_b_sem, SEMSURF_STRIDE, 7);
     os.write_u64(tok_b_max, SEMSURF_STRIDE + SEMSURF_MAX_SUBMITTED_OFF, 20);
 
-    struct DoubleFailOs<'a> {
-        inner: &'a mut TestOs,
-        u64_cas_calls: u32,
-    }
-    impl OsMemory for DoubleFailOs<'_> {
-        forward_page_memory!();
-        forward_memory!(kernel_read, kernel_write, check_atomic_backing);
-        typed_reads_from_u64!(u64, u32);
-        pin_via_backing_check!();
-        fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
-            let (_, buf) = self.inner.pages.iter().find(|(t, _)| *t == pages)?;
-            let off = offset as usize;
-            Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
-        }
-        fn kernel_cmpxchg_u64(
-            &mut self,
-            g: u32,
-            p: OsToken,
-            o: u64,
-            e: u64,
-            d: u64,
-        ) -> Result<u64, NvStatus> {
-            self.u64_cas_calls += 1;
-            if self.u64_cas_calls >= 2 {
-                return Err(status::INVALID_STATE);
-            }
-            self.inner.kernel_cmpxchg_u64(g, p, o, e, d)
-        }
-        fn kernel_cmpxchg_u32(
-            &mut self,
-            _: u32,
-            _: OsToken,
-            _: u64,
-            _: u32,
-            _: u32,
-        ) -> Result<u32, NvStatus> {
-            Err(status::INVALID_STATE)
-        }
-    }
-
     // Fill all 8 poison slots across slots 0..8 of surface A (4 via raise, 4 via set_monotonic).
     for idx in 0..4u64 {
-        let mut df = DoubleFailOs {
-            inner: &mut os,
-            u64_cas_calls: 0,
-        };
+        let mut df = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
                 .raise_semsurf_value(&rec_a, idx, 10, 0x1_0000_0014, &mut df),
@@ -3680,10 +3626,7 @@ fn sem_surf_round5_poison_slot_reservation_no_global_overflow_and_recovery() {
         assert_eq!(df.u64_cas_calls, 2);
     }
     for idx in 4..8u64 {
-        let mut df = DoubleFailOs {
-            inner: &mut os,
-            u64_cas_calls: 0,
-        };
+        let mut df = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
                 .set_semsurf_value_monotonic(&rec_a, idx, 0x1_0000_0014, &mut df),
@@ -3695,10 +3638,7 @@ fn sem_surf_round5_poison_slot_reservation_no_global_overflow_and_recovery() {
     // All 8 poisoned slots fail closed, while non-poisoned slot 8 on A and unrelated surface B
     // remain readable via both immutable and mutable paths (no global `poisoned_overflow` DoS!).
     {
-        let df = DoubleFailOs {
-            inner: &mut os,
-            u64_cas_calls: 0,
-        };
+        let df = SplitCasFault::new(&mut os);
         for idx in 0..8u64 {
             assert_eq!(
                 node.classes.peek_semsurf_value(&rec_a, idx, &df),
@@ -3789,10 +3729,7 @@ fn sem_surf_round5_poison_slot_reservation_no_global_overflow_and_recovery() {
         status::OK
     );
     {
-        let df = DoubleFailOs {
-            inner: &mut os,
-            u64_cas_calls: 0,
-        };
+        let df = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes.peek_semsurf_value(&rec_b, 0, &df),
             Ok(0x1_0000_0050)
@@ -4312,52 +4249,9 @@ fn sem_surf_round6_poison_keyed_only_to_max_submitted_backing() {
     os.write_u64(tok_max_shared, SEMSURF_MAX_SUBMITTED_OFF, 10);
     os.write_u64(tok_sem_b, 0, 10);
 
-    struct PoisonOs<'a> {
-        inner: &'a mut TestOs,
-        u64_cas_calls: u32,
-    }
-    impl OsMemory for PoisonOs<'_> {
-        forward_page_memory!();
-        forward_memory!(kernel_read, kernel_write, check_atomic_backing);
-        typed_reads_from_u64!(u64, u32);
-        pin_via_backing_check!();
-        fn kernel_read_u64(&self, p: OsToken, o: u64) -> Option<u64> {
-            let (_, buf) = self.inner.pages.iter().find(|(t, _)| *t == p)?;
-            let off = o as usize;
-            Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
-        }
-        fn kernel_cmpxchg_u64(
-            &mut self,
-            g: u32,
-            p: OsToken,
-            o: u64,
-            e: u64,
-            d: u64,
-        ) -> Result<u64, NvStatus> {
-            self.u64_cas_calls += 1;
-            if self.u64_cas_calls >= 2 {
-                return Err(status::INVALID_STATE);
-            }
-            self.inner.kernel_cmpxchg_u64(g, p, o, e, d)
-        }
-        fn kernel_cmpxchg_u32(
-            &mut self,
-            _: u32,
-            _: OsToken,
-            _: u64,
-            _: u32,
-            _: u32,
-        ) -> Result<u32, NvStatus> {
-            Err(status::INVALID_STATE)
-        }
-    }
-
     // Poison slot 0 on `(sem_A, max_shared)` — provisional 0x1_0000_0014 stays on `max_shared`.
     {
-        let mut pos = PoisonOs {
-            inner: &mut os,
-            u64_cas_calls: 0,
-        };
+        let mut pos = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
                 .set_semsurf_value_monotonic(&rec_a, 0, 0x1_0000_0014, &mut pos),
@@ -4465,10 +4359,7 @@ fn sem_surf_round6_poison_keyed_only_to_max_submitted_backing() {
     os.write_u64(tok_sem_b, 0, 10);
     os.write_u64(tok_sem_b, SEMSURF_MAX_SUBMITTED_OFF, 10);
     {
-        let mut pos = PoisonOs {
-            inner: &mut os,
-            u64_cas_calls: 0,
-        };
+        let mut pos = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
                 .set_semsurf_value_monotonic(&rec_s, 0, 0x1_0000_0014, &mut pos),
@@ -4983,50 +4874,8 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     );
 
     // Poison all 8 slots (0..8) on `tok_max`.
-    struct PermFailOs<'a> {
-        inner: &'a mut TestOs,
-        u64_cas_calls: u32,
-    }
-    impl OsMemory for PermFailOs<'_> {
-        forward_page_memory!();
-        forward_memory!(kernel_read, kernel_write, check_atomic_backing);
-        typed_reads_from_u64!(u64, u32);
-        pin_via_backing_check!();
-        fn kernel_read_u64(&self, p: OsToken, o: u64) -> Option<u64> {
-            let (_, buf) = self.inner.pages.iter().find(|(t, _)| *t == p)?;
-            let off = o as usize;
-            Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
-        }
-        fn kernel_cmpxchg_u64(
-            &mut self,
-            g: u32,
-            p: OsToken,
-            o: u64,
-            e: u64,
-            d: u64,
-        ) -> Result<u64, NvStatus> {
-            self.u64_cas_calls += 1;
-            if self.u64_cas_calls >= 2 {
-                return Err(status::INVALID_STATE);
-            }
-            self.inner.kernel_cmpxchg_u64(g, p, o, e, d)
-        }
-        fn kernel_cmpxchg_u32(
-            &mut self,
-            _: u32,
-            _: OsToken,
-            _: u64,
-            _: u32,
-            _: u32,
-        ) -> Result<u32, NvStatus> {
-            Err(status::INVALID_STATE)
-        }
-    }
     for idx in 0..8u64 {
-        let mut pf = PermFailOs {
-            inner: &mut os,
-            u64_cas_calls: 0,
-        };
+        let mut pf = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
                 .set_semsurf_value_monotonic(&rec_split, idx, 0x1_0000_0014, &mut pf),
@@ -6703,35 +6552,29 @@ fn round13_semsurf_threshold_busy_retry_deferred_without_losing_registration() {
     assert_eq!(os.atomic_pins, vec![tok_sem]);
     assert!(os.atomic_unpins.is_empty());
 
-    // Unregister both waiters before testing deferred threshold flush.
     let mut unreg_top = [0u8; 32];
     unreg_top[0..4].copy_from_slice(&cl.to_le_bytes());
     unreg_top[4..8].copy_from_slice(&h_ss.to_le_bytes());
     unreg_top[8..12].copy_from_slice(&0x00da_0005u32.to_le_bytes());
     unreg_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
     unreg_top[24..28].copy_from_slice(&24u32.to_le_bytes());
-    for wv in [25u64, 50u64] {
-        let mut unreg_p = [0u8; 24];
-        unreg_p[8..16].copy_from_slice(&wv.to_le_bytes());
-        assert_eq!(
-            run_escape(
-                &mut node,
-                &mut os,
-                &mut eng,
-                who,
-                escape::RM_CONTROL,
-                &mut unreg_top,
-                &mut unreg_p,
-            ),
-            0
-        );
-    }
-    assert_eq!(os.atomic_pins.len(), os.atomic_unpins.len());
-    os.write_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF, 50);
+    let mut unreg_p = [0u8; 24];
+    unreg_p[8..16].copy_from_slice(&25u64.to_le_bytes());
+    assert_eq!(
+        run_escape(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_CONTROL,
+            &mut unreg_top,
+            &mut unreg_p
+        ),
+        0
+    );
+    assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 50);
 
-    // 3) Persistent BUSY_RETRY on `update_semsurf_threshold_or_defer` records pending refresh;
-    //    polling while the fault stays active retains the pending entry and threshold 50,
-    //    and polling once BUSY_RETRY clears flushes it to u64::MAX.
+    // 3) The last unregister leaves work queued until the threshold is restored.
     let mut fired = [FiredSemWaiter::default(); 2];
     {
         let mut bos = BusyThresholdOs {
@@ -6742,25 +6585,38 @@ fn round13_semsurf_threshold_busy_retry_deferred_without_losing_registration() {
             write_attempts: 0,
             read_attempts: 0,
         };
-        node.classes
-            .update_semsurf_threshold_or_defer(&rec, 0, &mut bos);
-        assert!(node.classes.has_pending_semsurf_thresholds());
+        unreg_p[8..16].copy_from_slice(&50u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut bos,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut unreg_top,
+                &mut unreg_p
+            ),
+            0
+        );
+        assert!(!node.classes.has_semsurf_waiters());
+        assert!(node.classes.has_pending_semsurf_work());
         assert_eq!(
             node.classes
                 .poll_semsurf_waiters(None, &mut bos, &mut fired),
             0
         );
         assert!(
-            node.classes.has_pending_semsurf_thresholds(),
+            node.classes.has_pending_semsurf_work(),
             "pending threshold entry must remain queued while BUSY_RETRY persists"
         );
     }
+    assert_eq!(os.atomic_pins.len(), os.atomic_unpins.len());
     assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 50);
     assert_eq!(
         node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
         0
     );
-    assert!(!node.classes.has_pending_semsurf_thresholds());
+    assert!(!node.classes.has_pending_semsurf_work());
     assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
 }
 
@@ -7749,6 +7605,7 @@ fn round17_semsurf_native_64bit_rejects_max_mem_without_pinning_and_notify_subs(
     free_top[0..4].copy_from_slice(&cl.to_le_bytes());
     free_top[4..8].copy_from_slice(&dev.to_le_bytes());
     free_top[8..12].copy_from_slice(&0x3f02u32.to_le_bytes());
+    assert_eq!(os.kernel_read_u64_status(gpu_id, tok_sem2, 0), Ok(0));
     assert_eq!(
         run_escape(
             &mut node,
@@ -7765,6 +7622,18 @@ fn round17_semsurf_native_64bit_rejects_max_mem_without_pinning_and_notify_subs(
         os.freed_pages,
         vec![tok_sem2],
         "freeing 0x3f02 must release tok_sem2 immediately"
+    );
+    assert_eq!(
+        os.kernel_read_u64_status(gpu_id, tok_sem2, 0),
+        Err(status::OBJECT_NOT_FOUND)
+    );
+    assert_eq!(
+        os.kernel_write(gpu_id, tok_sem2, 0, &[0; 8]),
+        status::OBJECT_NOT_FOUND
+    );
+    assert_eq!(
+        os.kernel_cmpxchg_u64(gpu_id, tok_sem2, 0, 0, 1),
+        Err(status::OBJECT_NOT_FOUND)
     );
     free_top[8..12].copy_from_slice(&0x3f01u32.to_le_bytes());
     assert_eq!(
@@ -9078,10 +8947,10 @@ fn round20_gpu_teardown_retires_unsatisfied_auto_update_waiters_and_releases_pin
     register_auto_waiter(&mut node, &mut os, &mut eng, h_ss_a, 40, 41);
     register_auto_waiter(&mut node, &mut os, &mut eng, h_ss_b, 50, 51);
 
-    let active_pins = |os: &TestOs, tok: OsToken| -> usize {
+    let active_pins = |os: &TestOs, tok: OsToken| -> isize {
         let pins = os.atomic_pins.iter().filter(|&&t| t == tok).count();
         let unpins = os.atomic_unpins.iter().filter(|&&t| t == tok).count();
-        pins.saturating_sub(unpins)
+        pins as isize - unpins as isize
     };
     assert_eq!(
         active_pins(&os, tok_a),
@@ -9182,6 +9051,164 @@ fn surface_params(backing: u32) -> [u8; 16] {
     let mut params = [0; 16];
     params[..4].copy_from_slice(&backing.to_le_bytes());
     params
+}
+
+#[test]
+fn semsurf_gpu_completion_services_alias_waiters_with_destination_capacity() {
+    let (gpu, alias_gpu) = (0x1117, 0x1118);
+    let mut node = Box::new(Node::new());
+    for (minor, id) in [(0, gpu), (1, alias_gpu)] {
+        node.gpus.add(ga106(minor, id)).unwrap();
+        node.gpu_open(minor).unwrap();
+    }
+    let who = caller(321, false, 0b11);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let client = root(&mut node, &who);
+    let (device, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    let (_, alias_subdevice) = subdevice_on(&mut node, &who, client, 1);
+    let (backing, surface, alias, channel) = (0x3f01, 0x4f01, 0x4f02, 0x6f11);
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            device,
+            backing,
+            memory::CLASS_SYSTEM,
+            &mut sysmem_params(0x1000),
+        ),
+        0
+    );
+    for (parent, handle) in [(subdevice, surface), (alias_subdevice, alias)] {
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                client,
+                parent,
+                handle,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut surface_params(backing),
+            ),
+            0
+        );
+    }
+    assert_eq!(node.classes.find(client, alias).unwrap().gpu_id, alias_gpu);
+    assert_eq!(
+        node.classes
+            .insert_gsp_placeholder(client, channel, device, 0xc76f),
+        status::OK
+    );
+    let mut bind = [0; 40];
+    bind[0..4].copy_from_slice(&channel.to_le_bytes());
+    bind[4..8].copy_from_slice(&1u32.to_le_bytes());
+    bind[8..12].copy_from_slice(&12u32.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            surface,
+            0x00da_0002,
+            0,
+            &mut bind
+        ),
+        0
+    );
+
+    let event = alloc_os_event_for(&mut node, &mut os, &mut eng, who, client, 90);
+    let mut waiter = [0; 32];
+    waiter[8..16].copy_from_slice(&5u64.to_le_bytes());
+    waiter[16..24].copy_from_slice(&6u64.to_le_bytes());
+    waiter[24..32].copy_from_slice(&event.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            alias,
+            0x00da_0003,
+            0,
+            &mut waiter
+        ),
+        0
+    );
+    let memory::Backing::System { pages, .. } =
+        node.classes.memory.find(client, backing).unwrap().backing
+    else {
+        panic!("expected system memory");
+    };
+    assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 5);
+    os.write_u64(pages, 0, 5);
+    node.semsurf_event_callback(&mut os, gpu, 1);
+    assert_eq!(os.read_u64(pages, 0), 6);
+    assert_eq!(os.posted_event_files, vec![who.owner]);
+    assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    let semsurf_id = node.classes.find(client, alias).unwrap().instance;
+    let rec = node.classes.find_semsurf(semsurf_id).unwrap();
+    for wait_val in [10, 11] {
+        node.classes
+            .pin_semsurf_atomic_backing(&rec, 0, &mut os)
+            .unwrap();
+        assert!(node.classes.add_semsurf_waiter(SemSurfWaiter {
+            semsurf_id,
+            gpu: alias_gpu,
+            client,
+            handle: alias,
+            index: 0,
+            wait_val,
+            new_val: wait_val + 1,
+            notify_handle: 1,
+            callback_fn: 1,
+            callback_arg: wait_val,
+            os_record: 0,
+            atomic_pinned: true,
+            order: 0,
+        }));
+    }
+    node.classes
+        .update_semsurf_threshold_or_defer(&rec, 0, &mut os);
+    os.write_u64(pages, 0, 10);
+    let mut fired = [FiredSemWaiter::default(); 2];
+    assert_eq!(
+        node.classes.poll_semsurf_waiters_with_callback_capacity(
+            Some(gpu),
+            &mut os,
+            &mut fired,
+            |id| if id == alias_gpu { 0 } else { 2 },
+        ),
+        0
+    );
+    assert_eq!(os.read_u64(pages, 0), 10);
+    assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 10);
+
+    for wait_val in [10, 11] {
+        assert_eq!(
+            node.classes.poll_semsurf_waiters_with_callback_capacity(
+                Some(gpu),
+                &mut os,
+                &mut fired,
+                |id| if id == alias_gpu { 1 } else { 2 },
+            ),
+            1
+        );
+        assert_eq!(fired[0].gpu, alias_gpu);
+        assert_eq!(fired[0].callback_arg, wait_val);
+        assert_eq!(os.read_u64(pages, 0), wait_val + 1);
+    }
+    assert!(!node.classes.has_pending_semsurf_work());
+    assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
 }
 
 #[test]

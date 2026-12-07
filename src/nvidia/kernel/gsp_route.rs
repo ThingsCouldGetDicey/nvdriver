@@ -42,6 +42,7 @@ unsafe extern "C" {
         dmas_out: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
+    fn nv_rs_rmapi_engine_events_later();
     #[cfg(not(test))]
     fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
@@ -2885,11 +2886,10 @@ pub(crate) fn post(
                     }
                     unsafe { nv_rs_rmapi_engine_events_now() };
                 } else if still_waiting {
-                    unsafe extern "C" {
-                        fn nv_rs_rmapi_engine_events_later();
-                    }
                     unsafe { nv_rs_rmapi_engine_events_later() };
                 }
+            } else if cmd == 0x00da_0005 && st == 0 && node.classes.has_pending_semsurf_thresholds() {
+                unsafe { nv_rs_rmapi_engine_events_later() };
             } else if cmd == 0x00da_0002 && st == 0 && params.len() >= 8 && rd(params, 4) > 0 {
                 // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (0x00da_0002): arm non-stall engine
                 // interrupts on the channel's GA10x GPU when notifyIndices are bound.
@@ -4109,7 +4109,11 @@ fn exec_mm_op(
                     wait_val,
                     &mut crate::rmapi_node::memory_os::KernelOs,
                 ) {
-                    return Err(st.0);
+                    if !matches!(st.0, ST_BUSY_RETRY | ST_NO_MEMORY) {
+                        return Err(st.0);
+                    }
+                    crate::ga10x_events::arm(g);
+                    return Ok(false);
                 }
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                 cur = match node.classes.read_semsurf_value(
@@ -6301,26 +6305,18 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
 fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (bool, bool) {
     let mut fired_any = false;
     let mut mm_pending = false;
+    let mut queued_remote_callback = false;
     for _pass in 0..8 {
         let (mm_sig, pend) = pump_all_mem_mappers(node, gpu_filter);
         mm_pending = pend;
         let mut pass_fired = false;
         loop {
-            let mut min_free = 8usize;
-            ga10x::each_active(|g| {
-                if gpu_filter.is_none_or(|id| id == g.gpu_id) {
-                    min_free = min_free.min(g.ev.kcb_free_slots());
-                }
-            });
-            if min_free == 0 {
-                break;
-            }
             let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
-            let cap = min_free.min(batch.len());
-            let n = node.classes.poll_semsurf_waiters(
+            let n = node.classes.poll_semsurf_waiters_with_callback_capacity(
                 gpu_filter,
                 &mut crate::rmapi_node::memory_os::KernelOs,
-                &mut batch[..cap],
+                &mut batch,
+                |gpu| ga10x::get(gpu).map_or(0, |g| g.ev.kcb_free_slots()),
             );
             if n == 0 {
                 break;
@@ -6341,12 +6337,13 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
                             ev_data: [0, 0],
                             ev_data_words: 0,
                         });
+                        queued_remote_callback |= gpu_filter.is_some_and(|gpu| gpu != f.gpu);
                     }
                 } else if f.os_file != 0 {
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
             }
-            if n < cap {
+            if n < batch.len() {
                 break;
             }
         }
@@ -6357,7 +6354,10 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
     if mm_pending {
         mm_pending = rearm_mem_mapper_thresholds(node);
     }
-    (fired_any, node.classes.has_semsurf_waiters() || mm_pending)
+    if queued_remote_callback {
+        unsafe { nv_rs_rmapi_engine_events_later() };
+    }
+    (fired_any, node.classes.has_pending_semsurf_work() || mm_pending)
 }
 
 #[inline(never)]
@@ -6388,7 +6388,7 @@ fn rearm_mem_mapper_thresholds(node: &mut Node) -> bool {
                         op.virt_off,
                         &mut crate::rmapi_node::memory_os::KernelOs,
                     ) {
-                        if st.0 != ST_BUSY_RETRY {
+                        if !matches!(st.0, ST_BUSY_RETRY | ST_NO_MEMORY) {
                             fail_mem_mapper(i, st.0);
                             pending |= publish_mem_mapper_failure(node, i);
                             continue;
@@ -6431,9 +6431,6 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         out_slice,
     ) as u32;
     if still_waiting {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_engine_events_later();
-        }
         unsafe { nv_rs_rmapi_engine_events_later() };
     }
     count
@@ -6488,9 +6485,6 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
         let node = &mut *(node as *mut Node);
         let (_, still_waiting) = poll_semsurf_waiters_and_queue(node, Some(gpu));
         if still_waiting {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
             nv_rs_rmapi_engine_events_later();
         }
         let events = &node.classes.events;
