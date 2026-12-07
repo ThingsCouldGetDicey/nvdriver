@@ -76,7 +76,7 @@ class SimulationTests(unittest.TestCase):
                             self.assertEqual(result["phase"], "ROLLBACK_REQUIRED")
                             # Supply a separate synthetic observation of old
                             # restoration, never invoke an automatic action.
-                            self.assertEqual(reconcile_simulation(j, Fixture(simulation_id=fixture.simulation_id))["phase"], "ROLLED_BACK")
+                            self.assertEqual(reconcile_simulation(j, Fixture(simulation_id=fixture.simulation_id, transaction_id=fixture.transaction_id))["phase"], "ROLLED_BACK")
 
     def test_unrelated_fixture_cannot_close_transaction(self):
         fixture = Fixture()
@@ -92,6 +92,38 @@ class SimulationTests(unittest.TestCase):
             observed = replace(fixture, generation="old", clients_quiesced=False,
                                references_released=False, session_restored=True)
             self.assertEqual(reconcile_simulation(j, observed)["phase"], "ROLLED_BACK")
+
+    def test_fixture_exclusively_claimed_across_journals(self):
+        from concurrent.futures import ThreadPoolExecutor
+        fixture = Fixture()
+        def attempt(i):
+            path = self.root / f'claim-{i}.db'
+            try:
+                with create_simulation(path, *self.args, fixture=fixture) as j:
+                    return path, j.generation_binding()
+            except ValueError:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims = [x for x in pool.map(attempt, range(2)) if x is not None]
+        self.assertEqual(len(claims), 1)
+        path, binding = claims[0]
+        self.assertEqual(binding['transaction_id'], fixture.transaction_id)
+        with Journal(path) as j:
+            self.assertEqual(run_simulation(j, fixture, *self.args)['phase'], 'COMMITTED')
+        with self.assertRaisesRegex(ValueError, 'claimed'):
+            create_simulation(self.root/'later.db', *self.args, fixture=fixture)
+
+    def test_v4_readable_but_not_exclusively_bound(self):
+        from live_upgrade_simulation import generation_binding
+        fixture=Fixture()
+        env=Environment('linux','test','test','simulation','simulation','simulation','simulation','simulation')
+        binding=generation_binding(*self.args)
+        binding.update(session_sha256=fixture.inventory.fingerprint(),simulation_id=fixture.simulation_id)
+        with Journal(self.path,create=True,environment=env,preflight=Preflight(),binding=binding) as j:
+            self.assertEqual(j.generation_binding(),binding)
+            with self.assertRaisesRegex(ValueError,'transaction'):
+                reconcile_simulation(j,fixture)
+            self.assertEqual(j.snapshot()[0],0)
 
     def test_digest_only_observation_cannot_verify_any_session(self):
         fixture = Fixture()
@@ -121,9 +153,9 @@ class SimulationTests(unittest.TestCase):
             self.assertIs(j.snapshot()[1].phase, P.ACTIVE)
             self.assertIn("session_sha256", j.generation_binding())
         with Journal(self.path) as j:
-            damaged = Fixture(inventory=fixture.inventory, simulation_id=fixture.simulation_id)
+            damaged = Fixture(inventory=fixture.inventory, simulation_id=fixture.simulation_id, transaction_id=fixture.transaction_id)
             self.assertEqual(reconcile_simulation(j, damaged)["phase"], "ROLLBACK_REQUIRED")
-            self.assertEqual(reconcile_simulation(j, Fixture(simulation_id=fixture.simulation_id))["phase"], "ROLLED_BACK")
+            self.assertEqual(reconcile_simulation(j, Fixture(simulation_id=fixture.simulation_id, transaction_id=fixture.transaction_id))["phase"], "ROLLED_BACK")
 
     def test_unverified_rendering_cannot_commit(self):
         fixture = Fixture()
@@ -137,7 +169,7 @@ class SimulationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "missing evidence"):
                     run_simulation(j, fixture, *self.args)
             self.assertIs(j.snapshot()[1].phase, P.ACTIVE)
-            self.assertEqual(reconcile_simulation(j, Fixture(functional_probe_passed=False, simulation_id=fixture.simulation_id))["phase"],
+            self.assertEqual(reconcile_simulation(j, Fixture(functional_probe_passed=False, simulation_id=fixture.simulation_id, transaction_id=fixture.transaction_id))["phase"],
                              "ROLLBACK_REQUIRED")
 
     def test_pid_reuse_at_start_rejected_without_transition(self):
