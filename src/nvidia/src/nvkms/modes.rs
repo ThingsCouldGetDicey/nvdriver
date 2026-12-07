@@ -637,6 +637,25 @@ pub fn validate_mode_index_from_edid(
     if !edid_base_block_valid(edid) {
         return fallback(mode_index, out);
     }
+    let ext_blocks = (edid[126] as usize).min((edid.len() / 128).saturating_sub(1));
+    // Four base DTDs, eight standard timings and three established timings
+    // offer at most fifteen modes, even if the dedup table fills. The five
+    // fallback modes also fit that bound. On a zero/one-extension EDID we
+    // can reject impossible large indices without enumerating or hashing
+    // modes. Count bytes conservatively, including data-block headers and
+    // invalid SVDs; malformed checksums can only reduce the actual count.
+    if mode_index >= 15 && ext_blocks <= 1 {
+        let mut upper = 15u32;
+        if ext_blocks == 1 && edid[128] == 0x02 {
+            let start = u32::from(edid[130]).min(127);
+            if start >= 4 {
+                upper += (start - 4) + (127 - start) / 18;
+            }
+        }
+        if mode_index >= upper {
+            return 1;
+        }
+    }
     let mut sel = ModeSelector::new(mode_index);
     {
         let w_mm = (edid[21] as u32) * 10;
@@ -655,7 +674,6 @@ pub fn validate_mode_index_from_edid(
         }
 
         // 2. CEA-861 extension block DTDs (tag 0x02 at 128-byte boundaries).
-        let ext_blocks = (edid[126] as usize).min((edid.len() / 128).saturating_sub(1));
         let mut ext = 0usize;
         while ext < ext_blocks {
             let base = 128 * (ext + 1);
@@ -834,6 +852,37 @@ mod tests {
         let mut name = [0u8; 32];
         let nlen = extract_edid_monitor_name(&VIRTUAL_EDID, &mut name);
         assert_eq!(&name[..nlen], b"NVDRIVER DP");
+    }
+
+    #[test]
+    fn impossible_indices_leave_output_untouched() {
+        let sentinel = NvkmsModeTiming {
+            pixel_clock_khz: 17,
+            ..Default::default()
+        };
+        for index in [15, 63, u32::MAX] {
+            let mut out = sentinel;
+            assert_eq!(
+                validate_mode_index_from_edid(&VIRTUAL_EDID, index, &mut out),
+                1
+            );
+            assert_eq!(out.pixel_clock_khz, 17);
+        }
+        let mut edid = [0u8; 256];
+        edid[..128].copy_from_slice(&VIRTUAL_EDID);
+        edid[126] = 1;
+        edid[127] = edid[127].wrapping_sub(1);
+        edid[128] = 2;
+        // Each possible DTD start byte, including malformed/truncated data.
+        for start in 0..=255u8 {
+            edid[130] = start;
+            edid[255] = 0;
+            edid[255] =
+                0u8.wrapping_sub(edid[128..255].iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+            let mut out = sentinel;
+            assert_eq!(validate_mode_index_from_edid(&edid, u32::MAX, &mut out), 1);
+            assert_eq!(out.pixel_clock_khz, 17);
+        }
     }
 
     #[test]
