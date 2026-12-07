@@ -100,6 +100,27 @@ pub(crate) struct PendingKernelCb {
 
 const KERNEL_CB_RING: usize = 512;
 
+pub(crate) struct KernelCbReservation<'a>(&'a Events);
+
+impl KernelCbReservation<'_> {
+    pub(crate) fn commit(self, cb: PendingKernelCb) {
+        let events = self.0;
+        core::mem::forget(self);
+        events.lock_kcb();
+        events.kcb_reserved.fetch_sub(1, Ordering::Relaxed);
+        events.push_kcb_locked(cb);
+        events.unlock_kcb();
+    }
+}
+
+impl Drop for KernelCbReservation<'_> {
+    fn drop(&mut self) {
+        self.0.lock_kcb();
+        self.0.kcb_reserved.fetch_sub(1, Ordering::Relaxed);
+        self.0.unlock_kcb();
+    }
+}
+
 fn rd(pci: *mut c_void, a: u32) -> u32 {
     let mut v = u32::MAX;
     unsafe { nv_rs_pci_read32_irq(pci, u64::from(a), &mut v) };
@@ -173,6 +194,7 @@ pub(crate) struct Events {
     kcb_ring: [core::cell::UnsafeCell<PendingKernelCb>; KERNEL_CB_RING],
     kcb_head: AtomicU32,
     kcb_tail: AtomicU32,
+    kcb_reserved: AtomicU32,
     kcb_lock: AtomicBool,
     kcb_draining: AtomicBool,
     kcb_stopped: AtomicBool,
@@ -360,36 +382,45 @@ impl Events {
         self.kcb_lock.store(false, Ordering::Release);
     }
 
-    /// Remaining free slots in the deferred `0x78`/`0x7e` kernel callback ring.
-    pub(crate) fn kcb_free_slots(&self) -> usize {
-        if self.kcb_stopped.load(Ordering::Acquire) {
-            return 0;
-        }
-        let tail = self.kcb_tail.load(Ordering::Acquire);
-        let head = self.kcb_head.load(Ordering::Acquire);
-        let used = tail.wrapping_sub(head) as usize;
-        KERNEL_CB_RING.saturating_sub(used)
+    pub(crate) fn accepts_kernel_cbs(&self) -> bool {
+        !self.kcb_stopped.load(Ordering::Acquire)
     }
 
-    /// Queues a `0x78`/`0x7e` kernel callback from GSP `EVENT_POST_EVENT` for post-lock delivery.
-    pub(crate) fn queue_kernel_cb(&self, cb: PendingKernelCb) -> bool {
-        self.lock_kcb();
-        if self.kcb_stopped.load(Ordering::Acquire) {
-            self.unlock_kcb();
-            return false;
-        }
+    fn kcb_has_capacity_locked(&self) -> bool {
         let tail = self.kcb_tail.load(Ordering::Relaxed);
         let head = self.kcb_head.load(Ordering::Relaxed);
-        if tail.wrapping_sub(head) >= KERNEL_CB_RING as u32 {
-            self.unlock_kcb();
-            return false;
-        }
+        let reserved = self.kcb_reserved.load(Ordering::Relaxed);
+        self.accepts_kernel_cbs() && tail.wrapping_sub(head) + reserved < KERNEL_CB_RING as u32
+    }
+
+    fn push_kcb_locked(&self, cb: PendingKernelCb) {
+        let tail = self.kcb_tail.load(Ordering::Relaxed);
         unsafe {
             *self.kcb_ring[(tail as usize) % KERNEL_CB_RING].get() = cb;
         }
         self.kcb_tail.store(tail.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Reserves capacity without holding the ring lock across RM waiter updates.
+    /// The caller holds the RM node lock through commit or drop, which serializes GPU teardown.
+    pub(crate) fn reserve_kernel_cb(&self) -> Option<KernelCbReservation<'_>> {
+        self.lock_kcb();
+        let available = self.kcb_has_capacity_locked();
+        if available {
+            self.kcb_reserved.fetch_add(1, Ordering::Relaxed);
+        }
         self.unlock_kcb();
-        true
+        available.then(|| KernelCbReservation(self))
+    }
+
+    pub(crate) fn queue_kernel_cb(&self, cb: PendingKernelCb) -> bool {
+        self.lock_kcb();
+        let available = self.kcb_has_capacity_locked();
+        if available {
+            self.push_kcb_locked(cb);
+        }
+        self.unlock_kcb();
+        available
     }
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
@@ -1107,6 +1138,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     }; KERNEL_CB_RING],
     kcb_head: AtomicU32::new(0),
     kcb_tail: AtomicU32::new(0),
+    kcb_reserved: AtomicU32::new(0),
     kcb_lock: AtomicBool::new(false),
     kcb_draining: AtomicBool::new(false),
     kcb_stopped: AtomicBool::new(false),
@@ -1120,6 +1152,51 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     unhandled_gsp: AtomicU32::new(0),
     unhandled_disp: AtomicU32::new(0),
 });
+#[cfg(feature = "host")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_test_kernel_callback_reservation() {
+    static FIXTURE: GspEventsTable = GspEventsTable([GSP_EVENT_EMPTY; MAX_GSP_EVENT_SLOTS]);
+    let events = || unsafe { &*FIXTURE.0[0].get() };
+    let ring = events();
+
+    for _ in 0..KERNEL_CB_RING - 2 {
+        assert!(ring.queue_kernel_cb(PendingKernelCb::default()));
+    }
+    let reservation = ring.reserve_kernel_cb().unwrap();
+    std::thread::spawn(move || {
+        let ring = events();
+        assert!(ring.queue_kernel_cb(PendingKernelCb::default()));
+        assert!(!ring.queue_kernel_cb(PendingKernelCb::default()));
+    })
+    .join()
+    .unwrap();
+    assert!(ring.reserve_kernel_cb().is_none());
+
+    extern "C" fn count(arg: *mut c_void) {
+        unsafe { &*arg.cast::<AtomicU32>() }.fetch_add(1, Ordering::Relaxed);
+    }
+    let delivered = AtomicU32::new(0);
+    reservation.commit(PendingKernelCb {
+        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+        callback_fn: count as *const () as u64,
+        callback_arg: (&raw const delivered) as u64,
+        ..PendingKernelCb::default()
+    });
+    assert!(!ring.queue_kernel_cb(PendingKernelCb::default()));
+    ring.dispatch_kernel_cbs();
+    ring.dispatch_kernel_cbs();
+    assert_eq!(delivered.load(Ordering::Relaxed), 1);
+
+    for _ in 0..KERNEL_CB_RING - 1 {
+        assert!(ring.queue_kernel_cb(PendingKernelCb::default()));
+    }
+    let reservation = ring.reserve_kernel_cb().unwrap();
+    assert!(!ring.queue_kernel_cb(PendingKernelCb::default()));
+    drop(reservation);
+    assert!(ring.queue_kernel_cb(PendingKernelCb::default()));
+    ring.dispatch_kernel_cbs();
+}
+
 const GSP_SLOT_FREE: u32 = 0;
 const GSP_SLOT_INIT: u32 = 1;
 const GSP_SLOT_ACTIVE: u32 = 2;

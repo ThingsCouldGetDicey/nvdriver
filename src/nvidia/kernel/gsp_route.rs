@@ -42,7 +42,7 @@ unsafe extern "C" {
         dmas_out: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
-    fn nv_rs_rmapi_engine_events_later();
+    pub(crate) fn nv_rs_rmapi_engine_events_later();
     #[cfg(not(test))]
     fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
@@ -2888,8 +2888,6 @@ pub(crate) fn post(
                 } else if still_waiting {
                     unsafe { nv_rs_rmapi_engine_events_later() };
                 }
-            } else if cmd == 0x00da_0005 && st == 0 && node.classes.has_pending_semsurf_thresholds() {
-                unsafe { nv_rs_rmapi_engine_events_later() };
             } else if cmd == 0x00da_0002 && st == 0 && params.len() >= 8 && rd(params, 4) > 0 {
                 // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (0x00da_0002): arm non-stall engine
                 // interrupts on the channel's GA10x GPU when notifyIndices are bound.
@@ -6311,34 +6309,39 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
         mm_pending = pend;
         let mut pass_fired = false;
         loop {
-            let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
-            let n = node.classes.poll_semsurf_waiters_with_callback_capacity(
-                gpu_filter,
-                &mut crate::rmapi_node::memory_os::KernelOs,
-                &mut batch,
-                |gpu| ga10x::get(gpu).map_or(0, |g| g.ev.kcb_free_slots()),
-            );
+            let mut batch = [const { core::mem::MaybeUninit::uninit() }; 8];
+            let n = node
+                .classes
+                .poll_semsurf_waiters_with_callback_reservations(
+                    gpu_filter,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
+                    batch.len(),
+                    |gpu| ga10x::callback_events(gpu).and_then(|ev| ev.reserve_kernel_cb()),
+                    |i, fired, reservation| {
+                        batch[i].write((fired, reservation));
+                    },
+                );
             if n == 0 {
                 break;
             }
             fired_any = true;
             pass_fired = true;
-            for f in &batch[..n] {
-                if f.callback_fn != 0 {
-                    if let Some(g) = ga10x::get(f.gpu) {
-                        let _ = g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
-                            client: f.client,
-                            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                            h_event: f.handle,
-                            data: 0,
-                            status: 0,
-                            callback_fn: f.callback_fn,
-                            callback_arg: f.callback_arg,
-                            ev_data: [0, 0],
-                            ev_data_words: 0,
-                        });
-                        queued_remote_callback |= gpu_filter.is_some_and(|gpu| gpu != f.gpu);
-                    }
+            for completion in &batch[..n] {
+                // SAFETY: the poll initializes the first `n` entries, each read exactly once.
+                let (f, reservation) = unsafe { completion.assume_init_read() };
+                if let Some(slot) = reservation {
+                    slot.commit(crate::ga10x_events::PendingKernelCb {
+                        client: f.client,
+                        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+                        h_event: f.handle,
+                        data: 0,
+                        status: 0,
+                        callback_fn: f.callback_fn,
+                        callback_arg: f.callback_arg,
+                        ev_data: [0, 0],
+                        ev_data_words: 0,
+                    });
+                    queued_remote_callback |= gpu_filter.is_some_and(|gpu| gpu != f.gpu);
                 } else if f.os_file != 0 {
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
@@ -6357,7 +6360,10 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
     if queued_remote_callback {
         unsafe { nv_rs_rmapi_engine_events_later() };
     }
-    (fired_any, node.classes.has_pending_semsurf_work() || mm_pending)
+    (
+        fired_any,
+        node.classes.has_pending_semsurf_work() || mm_pending,
+    )
 }
 
 #[inline(never)]

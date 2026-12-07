@@ -7090,6 +7090,9 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
             }
             Ok(prev)
         }
+        fn supports_semsurf_callbacks(&self, gpu: u32) -> bool {
+            gpu == 0x0100
+        }
         fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
             if addr == 0xffff_8880_0000_5550 {
                 Some((0xffff_ffff_c002_1110, 0xffff_8880_cafe_babe))

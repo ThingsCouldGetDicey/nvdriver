@@ -5066,6 +5066,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         NvStatus(0x7b) // NV_ERR_ALREADY_SIGNALLED
                     };
                 }
+                if callback_fn != 0 && !os.supports_semsurf_callbacks(rec.gpu) {
+                    return status::NOT_SUPPORTED;
+                }
                 let atomic_pinned = new_val > wait_val;
                 if atomic_pinned {
                     if let Err(st) = self.classes.pin_semsurf_atomic_backing(&rec, index, os) {

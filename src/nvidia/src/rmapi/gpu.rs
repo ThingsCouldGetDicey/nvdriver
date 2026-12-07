@@ -4772,6 +4772,7 @@ pub struct SemaphoreChannelBinding {
     pub client: u32,
     pub sem_surf: u32,
     semsurf_id: u32,
+    payload_backing_tok: memory::OsToken,
     pub channel: u32,
     pub gpu_id: u32,
     pub num_indices: u8,
@@ -5958,6 +5959,7 @@ pub struct SemSurfEntry {
     pub gpu: u32,
     pub sem_pin: u32,
     pub max_pin: u32,
+    payload_backing_tok: memory::OsToken,
     pub same_as_sem: bool,
     pub is_64bit: bool,
     pub monitored_fence: bool,
@@ -6295,8 +6297,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     #[inline(never)]
     fn semsurf_waiter_matches_gpu(
-        memory: &memory::Table<A>,
-        surfaces: &[Option<SemSurfEntry>],
         bindings: &[Option<SemaphoreChannelBinding>],
         waiter: &SemSurfWaiter,
         surface: &SemSurfEntry,
@@ -6306,9 +6306,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             || bindings.iter().flatten().any(|binding| {
                 binding.gpu_id == gpu
                     && binding.num_indices != 0
-                    && Self::find_semsurf_in(surfaces, binding.semsurf_id).is_some_and(|bound| {
-                        Self::semsurf_shares_backing_in(memory, surface, &bound)
-                    })
+                    && (surface.id == binding.semsurf_id
+                        || (surface.payload_backing_tok != 0
+                            && surface.payload_backing_tok == binding.payload_backing_tok))
             })
     }
 
@@ -6621,6 +6621,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             if let Err(st) = self.update_semsurf_threshold(&target, index, os) {
                 if is_transient_semsurf_status(st) {
                     self.record_pending_semsurf_threshold(target.id, index);
+                    os.schedule_semsurf_threshold_repair();
                 }
             }
         }
@@ -7799,17 +7800,25 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os: &mut dyn OsMemory,
         out: &mut [FiredSemWaiter],
     ) -> usize {
-        self.poll_semsurf_waiters_with_callback_capacity(gpu_filter, os, out, |_| usize::MAX)
+        self.poll_semsurf_waiters_with_callback_reservations(
+            gpu_filter,
+            os,
+            out.len(),
+            |_| Some(()),
+            |i, fired, _| out[i] = fired,
+        )
     }
 
-    /// Polls waiters with the number of free callback slots available on each destination GPU.
+    /// Reserves delivery for a satisfied callback waiter before applying its update.
+    /// A reservation is dropped on update failure or transferred with the completion.
     #[inline(never)]
-    pub fn poll_semsurf_waiters_with_callback_capacity(
+    pub fn poll_semsurf_waiters_with_callback_reservations<R>(
         &mut self,
         gpu_filter: Option<u32>,
         os: &mut dyn OsMemory,
-        out: &mut [FiredSemWaiter],
-        callback_capacity: impl Fn(u32) -> usize,
+        capacity: usize,
+        mut reserve_callback: impl FnMut(u32) -> Option<R>,
+        mut emit: impl FnMut(usize, FiredSemWaiter, Option<R>),
     ) -> usize {
         self.flush_pending_semsurf_thresholds(os);
         let mut emitted = 0usize;
@@ -7820,7 +7829,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let mut dirty_slots = [(0u32, 0u64); 16];
             let mut dirty_count = 0usize;
             for slot in self.semsurf_waiters.iter_mut() {
-                if emitted >= out.len() {
+                if emitted >= capacity {
                     break;
                 }
                 let Some(w) = *slot else {
@@ -7831,25 +7840,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     continue;
                 };
                 if gpu_filter.is_some_and(|gpu| {
-                    !Self::semsurf_waiter_matches_gpu(
-                        &self.memory,
-                        &self.semsurfs,
-                        &self.sem_chan_binds,
-                        &w,
-                        &rec,
-                        gpu,
-                    )
+                    !Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &w, &rec, gpu)
                 }) {
                     continue;
-                }
-                if w.callback_fn != 0 {
-                    let queued = out[..emitted]
-                        .iter()
-                        .filter(|f| f.callback_fn != 0 && f.gpu == w.gpu)
-                        .count();
-                    if queued >= callback_capacity(w.gpu) {
-                        continue;
-                    }
                 }
                 let mut retire_uncompletable = false;
                 let cur = match Self::read_semsurf_value_in_mut(
@@ -7884,6 +7877,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     dirty_overflow = true;
                     break;
                 }
+                let reservation = if !retire_uncompletable && w.callback_fn != 0 {
+                    let Some(slot) = reserve_callback(w.gpu) else {
+                        continue;
+                    };
+                    Some(slot)
+                } else {
+                    None
+                };
                 if !retire_uncompletable && w.new_val != 0 && w.new_val > cur {
                     match Self::raise_semsurf_value_in(
                         &self.memory,
@@ -7932,14 +7933,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     0
                 };
                 if !retire_uncompletable && (w.callback_fn != 0 || os_file != 0) {
-                    out[emitted] = FiredSemWaiter {
-                        gpu: w.gpu,
-                        client: w.client,
-                        handle: w.handle,
-                        callback_fn: w.callback_fn,
-                        callback_arg: w.callback_arg,
-                        os_file,
-                    };
+                    emit(
+                        emitted,
+                        FiredSemWaiter {
+                            gpu: w.gpu,
+                            client: w.client,
+                            handle: w.handle,
+                            callback_fn: w.callback_fn,
+                            callback_arg: w.callback_arg,
+                            os_file,
+                        },
+                        reservation,
+                    );
                     emitted += 1;
                 }
             }
@@ -7948,7 +7953,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     self.update_semsurf_threshold_or_defer(&rec, idx, os);
                 }
             }
-            if emitted >= out.len() {
+            if emitted >= capacity {
                 break;
             }
             if dirty_overflow {
@@ -8002,14 +8007,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 };
                 if gpu_filter.is_some_and(|gpu| {
                     gpu != 0
-                        && !Self::semsurf_waiter_matches_gpu(
-                            &self.memory,
-                            &self.semsurfs,
-                            &self.sem_chan_binds,
-                            &w,
-                            &rec,
-                            gpu,
-                        )
+                        && !Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &w, &rec, gpu)
                 }) || filter_surface.is_some_and(|surface| {
                     !Self::semsurf_shares_backing_in(&self.memory, &rec, &surface)
                 }) {
@@ -11037,7 +11035,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(surface) = self
             .classes
             .find(object.client, object.handle)
-            .filter(|s| self.classes.find_semsurf(s.instance).is_some())
+            .and_then(|s| self.classes.find_semsurf(s.instance))
         else {
             return status::OBJECT_NOT_FOUND;
         };
@@ -11088,7 +11086,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 *slot = Some(SemaphoreChannelBinding {
                     client: object.client,
                     sem_surf: object.handle,
-                    semsurf_id: surface.instance,
+                    semsurf_id: surface.id,
+                    payload_backing_tok: surface.payload_backing_tok,
                     channel: h_channel,
                     gpu_id,
                     num_indices: unique_len as u8,
@@ -11490,9 +11489,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let Some(sem_mem) = self.classes.memory.find(object.client, h_sem) else {
                 return status::OBJECT_NOT_FOUND;
             };
-            if !matches!(sem_mem.backing, Backing::System { shared: false, .. }) {
+            let Backing::System {
+                pages,
+                shared: false,
+                ..
+            } = sem_mem.backing
+            else {
                 return status::INVALID_ARGUMENT;
-            }
+            };
             let caps = self.gpus.facts_mut(gpu_id).map_or(0, |g| g.semsurf_caps());
             let monitored_fence = (caps & 1) != 0;
             let is_64bit = (caps & 2) != 0;
@@ -11518,10 +11522,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             // semsurfConstruct_IMPL takes only memory whose NVOS32_ATTR_LOCATION is PCI; the RUSD object is built
             // with attr 0 (gpushareddataConstruct_IMPL -> memConstructCommon), so a semaphore surface is never made
             // on the GPU's RUSD buffer (GSP-RM writes it; the kernel side would write semaphore values into it)
-            if let memory::Backing::System { pages, .. } = sem_mem.backing {
-                if self.classes.rusd.is_buffer(sem_mem.gpu, pages) {
-                    return status::INVALID_PARAMETER;
-                }
+            if self.classes.rusd.is_buffer(sem_mem.gpu, pages) {
+                return status::INVALID_PARAMETER;
             }
             // the same for a separate max-submitted memory, which semsurfConstruct_IMPL maps and checks for
             // NVOS32_ATTR_LOCATION_PCI only without 64-bit semaphores (the kernel side writes max values into it)
@@ -11638,6 +11640,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gpu: gpu_id,
                 sem_pin: sem_pin_h,
                 max_pin: max_pin_h,
+                payload_backing_tok: pages,
                 same_as_sem,
                 is_64bit,
                 monitored_fence,

@@ -6626,11 +6626,15 @@ fn round14_semsurf_pending_threshold_survives_alias_free_and_slab_oom() {
     struct BusyWriteOs<'a> {
         inner: &'a mut TestOs,
         busy_writes_left: usize,
+        repair_wakes: usize,
     }
     impl OsMemory for BusyWriteOs<'_> {
         forward_page_memory!();
         forward_memory!(kernel_read_u64, kernel_read_u64_status);
         typed_reads_from_u64!(u32);
+        fn schedule_semsurf_threshold_repair(&mut self) {
+            self.repair_wakes += 1;
+        }
         fn kernel_write(&mut self, g: u32, p: OsToken, o: u64, b: &[u8]) -> NvStatus {
             if self.busy_writes_left > 0 {
                 self.busy_writes_left -= 1;
@@ -6724,35 +6728,13 @@ fn round14_semsurf_pending_threshold_survives_alias_free_and_slab_oom() {
     }
     assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 20);
 
-    // (a) Unregister A's waiter and free surface A while threshold writes return BUSY_RETRY:
-    //     deferred threshold refresh must survive freeing A because alias B survives.
     {
         let mut bos = BusyWriteOs {
             inner: &mut os,
             busy_writes_left: 64,
+            repair_wakes: 0,
         };
-        let mut unreg_top = [0u8; 32];
-        unreg_top[0..4].copy_from_slice(&cl.to_le_bytes());
-        unreg_top[4..8].copy_from_slice(&h_ss_a.to_le_bytes());
-        unreg_top[8..12].copy_from_slice(&0x00da_0005u32.to_le_bytes());
-        unreg_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
-        unreg_top[24..28].copy_from_slice(&24u32.to_le_bytes());
-        let mut unreg_p = [0u8; 24];
-        unreg_p[8..16].copy_from_slice(&20u64.to_le_bytes());
-        assert_eq!(
-            run_escape(
-                &mut node,
-                &mut bos,
-                &mut eng,
-                who,
-                escape::RM_CONTROL,
-                &mut unreg_top,
-                &mut unreg_p,
-            ),
-            0
-        );
-        assert!(node.classes.has_pending_semsurf_thresholds());
-
+        assert!(!node.classes.has_pending_semsurf_thresholds());
         let mut free_top = [0u8; 16];
         free_top[0..4].copy_from_slice(&cl.to_le_bytes());
         free_top[4..8].copy_from_slice(&sub.to_le_bytes());
@@ -6773,6 +6755,7 @@ fn round14_semsurf_pending_threshold_survives_alias_free_and_slab_oom() {
             node.classes.has_pending_semsurf_thresholds(),
             "freeing surface A must preserve deferred threshold refresh for surviving alias B"
         );
+        assert_eq!(bos.repair_wakes, 1);
     }
     assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 20);
 
@@ -6793,6 +6776,7 @@ fn round14_semsurf_pending_threshold_survives_alias_free_and_slab_oom() {
         let mut bos = BusyWriteOs {
             inner: &mut os,
             busy_writes_left: 1024,
+            repair_wakes: 0,
         };
         let mut unreg_top = [0u8; 32];
         unreg_top[0..4].copy_from_slice(&cl.to_le_bytes());
@@ -9054,7 +9038,7 @@ fn surface_params(backing: u32) -> [u8; 16] {
 }
 
 #[test]
-fn semsurf_gpu_completion_services_alias_waiters_with_destination_capacity() {
+fn semsurf_gpu_completion_services_alias_waiters_with_destination_reservations() {
     let (gpu, alias_gpu) = (0x1117, 0x1118);
     let mut node = Box::new(Node::new());
     for (minor, id) in [(0, gpu), (1, alias_gpu)] {
@@ -9182,25 +9166,39 @@ fn semsurf_gpu_completion_services_alias_waiters_with_destination_capacity() {
     os.write_u64(pages, 0, 10);
     let mut fired = [FiredSemWaiter::default(); 2];
     assert_eq!(
-        node.classes.poll_semsurf_waiters_with_callback_capacity(
-            Some(gpu),
-            &mut os,
-            &mut fired,
-            |id| if id == alias_gpu { 0 } else { 2 },
-        ),
+        node.classes
+            .poll_semsurf_waiters_with_callback_reservations(
+                Some(gpu),
+                &mut os,
+                fired.len(),
+                |id| {
+                    assert_eq!(id, alias_gpu);
+                    None::<()>
+                },
+                |_, _, _| panic!("completion without a reservation"),
+            ),
         0
     );
     assert_eq!(os.read_u64(pages, 0), 10);
     assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 10);
 
     for wait_val in [10, 11] {
+        let mut available = Some(());
         assert_eq!(
-            node.classes.poll_semsurf_waiters_with_callback_capacity(
-                Some(gpu),
-                &mut os,
-                &mut fired,
-                |id| if id == alias_gpu { 1 } else { 2 },
-            ),
+            node.classes
+                .poll_semsurf_waiters_with_callback_reservations(
+                    Some(gpu),
+                    &mut os,
+                    fired.len(),
+                    |id| {
+                        assert_eq!(id, alias_gpu);
+                        available.take()
+                    },
+                    |i, completion, reservation| {
+                        assert_eq!(reservation, Some(()));
+                        fired[i] = completion;
+                    },
+                ),
             1
         );
         assert_eq!(fired[0].gpu, alias_gpu);
@@ -9209,6 +9207,99 @@ fn semsurf_gpu_completion_services_alias_waiters_with_destination_capacity() {
     }
     assert!(!node.classes.has_pending_semsurf_work());
     assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+}
+
+#[test]
+fn native_semsurf_rejects_deferred_callback_before_pinning() {
+    struct NativeOs<'a> {
+        inner: &'a mut TestOs,
+    }
+    impl OsMemory for NativeOs<'_> {
+        forward_page_memory!();
+        forward_memory!(
+            kernel_read_u64,
+            kernel_read_u64_status,
+            kernel_read_u32_status
+        );
+        fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
+            (addr == 1).then_some((2, 3))
+        }
+        fn pin_atomic_backing(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: u64,
+        ) -> Result<(), NvStatus> {
+            panic!("unsupported callback took an atomic pin")
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = Caller {
+        owner: super::server::KERNEL_MODESET_OWNER,
+        ..caller(0, true, 1)
+    };
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let client = root(&mut node, &who);
+    let (device, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    let backing = 0x3f81;
+    let surface = 0x4f81;
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            device,
+            backing,
+            memory::CLASS_SYSTEM,
+            &mut sysmem_params(0x1000),
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            subdevice,
+            surface,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut surface_params(backing),
+        ),
+        0
+    );
+
+    let mut top = [0; 32];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&surface.to_le_bytes());
+    top[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    top[24..28].copy_from_slice(&32u32.to_le_bytes());
+    let mut wait = [0; 32];
+    wait[8..16].copy_from_slice(&10u64.to_le_bytes());
+    wait[16..24].copy_from_slice(&11u64.to_le_bytes());
+    wait[24..32].copy_from_slice(&1u64.to_le_bytes());
+    assert_eq!(
+        run_escape(
+            &mut node,
+            &mut NativeOs { inner: &mut os },
+            &mut eng,
+            who,
+            escape::RM_CONTROL,
+            &mut top,
+            &mut wait,
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(!node.classes.has_pending_semsurf_work());
 }
 
 #[test]
