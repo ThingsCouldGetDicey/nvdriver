@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import platform
 import statistics
+import math
+import random
 import subprocess
 import tempfile
 
@@ -39,6 +41,19 @@ fn main() {
 
 def sha(data): return hashlib.sha256(data).hexdigest()
 
+def summarize_side(pairs,name):
+ samples=[pair[name] for pair in pairs]
+ if not samples or any(not x or any(not math.isfinite(y) or y<=0 for y in x) for x in samples):
+  raise ValueError('invalid timing samples')
+ flat=sorted(y for x in samples for y in x)
+ return {'median_ns':statistics.median(statistics.median(x) for x in samples),'p99_batch_mean_ns':flat[(99*len(flat)+99)//100-1]}
+def summarize_pairs(pairs):
+ if len(pairs)<2:raise ValueError('need two or more process pairs')
+ for name in ('baseline','candidate'):summarize_side(pairs,name)
+ ratios=[math.log(statistics.median(p['baseline']))-math.log(statistics.median(p['candidate'])) for p in pairs]
+ rng=random.Random(20261207);draws=sorted(statistics.median(rng.choices(ratios,k=len(ratios))) for _ in range(10000))
+ return {'pairs':len(pairs),'paired_speedup':math.exp(statistics.median(ratios)),'ci95':[math.exp(draws[249]),math.exp(draws[9749])],'method':'pointwise percentile bootstrap of paired process medians; conditional on recorded runs; p99 is batch means, not operation latency'}
+
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument('base'); p.add_argument('--pairs',type=int,default=9); args=p.parse_args()
     base=subprocess.check_output(['git','rev-parse',args.base],cwd=ROOT,text=True).strip()
@@ -59,7 +74,8 @@ def main():
                     pairs.append(row)
                 summary={}
                 for name in bins:
-                    xs=sorted(x for pair in pairs for x in pair[name]); summary[name]={'median_ns':statistics.median(xs),'p99_batch_mean_ns':xs[(99*len(xs)+99)//100-1]}
+                    summary[name]=summarize_side(pairs,name)
+                summary['paired']=summarize_pairs(pairs)
                 cases.append({'records':n,'mode':mode,'pairs':pairs,'summary':summary})
     print(json.dumps({'base':base,'candidate_head':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),'baseline_sha256':sha(old),'candidate_sha256':sha(new),'script_sha256':sha(Path(__file__).read_bytes()),'flags':FLAGS,'cpu':cpu,'host':platform.platform(),'rustc':subprocess.check_output(['rustc','--version','--verbose'],text=True),'cases':cases},indent=2))
 
