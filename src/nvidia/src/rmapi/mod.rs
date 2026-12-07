@@ -12,6 +12,7 @@
 //!
 //! No userspace pointer is dereferenced here: the OS adapter copies the escape block and
 //! the parameter block in and out.
+pub mod abi;
 pub mod alloc_registry;
 pub mod cache;
 pub mod channel;
@@ -37,6 +38,7 @@ pub mod node;
 pub mod nvml_ctrl;
 pub mod pid_info;
 pub mod providers;
+pub mod r620_translate;
 pub mod server;
 pub mod slab;
 pub mod status;
@@ -47,6 +49,8 @@ pub mod vaspace;
 mod channel_oracle_tests;
 #[cfg(test)]
 mod channel_tests;
+#[cfg(test)]
+mod fuzz_tests;
 #[cfg(test)]
 mod gpu_tests;
 #[cfg(test)]

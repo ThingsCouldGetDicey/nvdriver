@@ -130,7 +130,7 @@ def main():
         ["git", "rev-parse", args.base_ref], cwd=ROOT, text=True
     ).strip()
     base_server = subprocess.check_output(["git", "show", f"{base}:{SERVER}"], cwd=ROOT)
-    if b"METHODS.iter().find(|method| method.id == cmd)" not in base_server:
+    if not any(pattern in base_server for pattern in (b"METHODS.iter().find(|method| method.id == cmd)", b"t.methods.iter().find(|method| method.id == cmd)")):
         parser.error("baseline does not use the linear fallback under test")
     table = (ROOT / TABLE).read_bytes()
     if table != subprocess.check_output(["git", "show", f"{base}:{TABLE}"], cwd=ROOT):
