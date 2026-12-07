@@ -100,12 +100,19 @@ fn write_words(vm: &mut SmallVm, role: Role, words: &[u32]) -> Result<(), Error>
     // The VM is unpublished. Batch contiguous words without changing their
     // little-endian representation or the write/sync failure boundary of
     // the enclosing preparation. Limit the temporary to one cache line.
-    let mut bytes = [core::hint::black_box(0u8); 64];
+    let mut encoded = [core::hint::black_box(0u32); 16];
     for (index, chunk) in words.chunks(16).enumerate() {
-        for (dst, word) in bytes.chunks_exact_mut(4).zip(chunk) {
-            dst.copy_from_slice(&word.to_le_bytes());
+        for (i, word) in chunk.iter().enumerate() {
+            // SAFETY: i < chunk.len() <= encoded.len(), and the stack array
+            // is aligned and initialized. Volatile word stores prohibit LLVM
+            // from lowering this loop to a forbidden external memcpy.
+            unsafe { core::ptr::write_volatile(encoded.as_mut_ptr().add(i), word.to_le()) };
         }
-        vm.write_buffer(role, (index * 64) as u64, &bytes[..chunk.len() * 4])?;
+        // SAFETY: the initialized u32 array has no padding; expose only the
+        // bytes written above. Its storage outlives the synchronous write.
+        let bytes =
+            unsafe { core::slice::from_raw_parts(encoded.as_ptr().cast::<u8>(), chunk.len() * 4) };
+        vm.write_buffer(role, (index * 64) as u64, bytes)?;
     }
     Ok(())
 }
