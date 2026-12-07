@@ -21,13 +21,17 @@ fn main(){
 }
 '''
 def sha(x):return hashlib.sha256(x).hexdigest()
+def validate_oracle(proof):
+ if proof['baseline'] != proof['candidate'] or len(proof['baseline'].splitlines()) != 32768:
+  raise ValueError('differential oracle output mismatch or incomplete coverage')
+
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT);new=(ROOT/SRC).read_bytes();fixture=re.search(r'const VIRTUAL_EDID: \[u8; 128\] = (\[.*?\]);',old.decode(),re.S).group(1);cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
  with tempfile.TemporaryDirectory() as tmp:
   bins={};proof={}
   for name,src in [('baseline',old),('candidate',new)]:
    d=Path(tmp)/name;d.mkdir();(d/'modes.rs').write_bytes(src);(d/'bench.rs').write_text(HARNESS.replace('BASE_BYTES',fixture));b=d/'bench';subprocess.run(['rustc',*FLAGS,'-A','dead_code',str(d/'bench.rs'),'-o',str(b)],check=True);bins[name]=b;proof[name]=subprocess.check_output([str(b),'verify'])
-  assert proof['baseline']==proof['candidate'];assert len(proof['baseline'].splitlines())==32768
+  validate_oracle(proof)
   for ext,index in [(256,0),(256,4),(256,5),(0,0),(0,3),(0,63),(1,0),(1,7),(1,63),(8,0),(8,7),(8,63)]:
    pairs=[]
    for i in range(a.pairs):
