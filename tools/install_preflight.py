@@ -53,33 +53,57 @@ def directory_entries(path):
         return [], "unavailable"
 
 
+def parse_kernel_flags(data):
+    config = {}
+    invalid = set()
+    seen = set()
+    for line in data.splitlines():
+        if line.startswith("CONFIG_") and "=" in line:
+            key, value = line.split("=", 1)
+        elif line.startswith("# CONFIG_") and line.endswith(" is not set"):
+            key, value = line[2:-11], "n"
+        else:
+            continue
+        if key not in KERNEL_FLAGS:
+            continue
+        # The reported flags are booleans. Never disclose an arbitrary
+        # assignment or silently trust a duplicate definition.
+        if key in seen or value not in ("y", "n"):
+            invalid.add(key)
+            config.pop(key, None)
+        elif key not in invalid:
+            config[key] = value
+        seen.add(key)
+    return config, invalid
+
+
 def kernel_config(output):
+    configs = {}
+    invalid = set()
+    conflicts = set()
     for name in (".config", "include/config/auto.conf"):
         data = read_text(output / name)
         if data is not None:
-            config = {}
-            invalid = set()
-            seen = set()
-            for line in data.splitlines():
-                if line.startswith("CONFIG_") and "=" in line:
-                    key, value = line.split("=", 1)
-                elif line.startswith("# CONFIG_") and line.endswith(" is not set"):
-                    key, value = line[2:-11], "n"
-                else:
-                    continue
-                if key not in KERNEL_FLAGS:
-                    continue
-                # The reported flags are booleans. Never disclose an arbitrary
-                # assignment or silently trust a duplicate definition.
-                if key in seen or value not in ("y", "n"):
-                    invalid.add(key)
-                    config.pop(key, None)
-                elif key not in invalid:
-                    config[key] = value
-                seen.add(key)
-            return config, name, sorted(invalid)
-    return {}, None, []
-
+            configs[name], bad = parse_kernel_flags(data)
+            invalid.update(bad)
+    if not configs:
+        return {}, None, [], []
+    source = next(iter(configs))
+    config = dict(configs[source])
+    if len(configs) == 2:
+        desired, prepared = configs[".config"], configs["include/config/auto.conf"]
+        for flag in KERNEL_FLAGS:
+            if flag in invalid:
+                continue
+            # auto.conf omits disabled boolean flags. Treat a missing enabled
+            # flag as a mismatch, not evidence that the kernel supports it.
+            if ((flag in desired and flag in prepared and desired[flag] != prepared[flag])
+                    or (desired.get(flag) == "y" and flag not in prepared)
+                    or (prepared.get(flag) == "y" and flag not in desired)):
+                conflicts.add(flag)
+    for flag in invalid | conflicts:
+        config.pop(flag, None)
+    return config, source, sorted(invalid), sorted(conflicts)
 
 def secure_boot(sys_root):
     path = sys_root / "firmware/efi/efivars" / f"SecureBoot-{EFI_GLOBAL}"
@@ -228,7 +252,7 @@ def collect(release, output, sys_root=Path("/sys"),
         "Makefile", ".config", "include/config/auto.conf",
         "include/generated/autoconf.h", "include/config/kernel.release", "Module.symvers",
     )}
-    config, config_source, invalid_flags = kernel_config(output) if output is not None else ({}, None, [])
+    config, config_source, invalid_flags, conflicting_flags = kernel_config(output) if output is not None else ({}, None, [], [])
     configured_release = read_text(output / "include/config/kernel.release") if output is not None else None
     tools = {name: bool(which(name)) for name in TOOLS}
     # Match the project's build/inspection fallbacks without executing tools.
@@ -240,6 +264,8 @@ def collect(release, output, sys_root=Path("/sys"),
     overrides = {"rustc": rust_state == "present"}
     missing = []
     warnings = []
+    for flag in conflicting_flags:
+        warnings.append(f"Kernel flag {flag} differs between source and prepared configuration; unverified")
     for flag in invalid_flags:
         warnings.append(f"Kernel flag {flag} malformed or duplicated; unverified")
     if output is None:
@@ -297,7 +323,7 @@ def collect(release, output, sys_root=Path("/sys"),
         "schema": 1, "running_kernel": platform.release(), "target_kernel": release,
         "host_architecture": platform.machine(),
         "kernel_build": {"files": files, "configured_release": configured_release,
-                         "config_source": config_source, "invalid_flags": invalid_flags,
+                         "config_source": config_source, "invalid_flags": invalid_flags, "conflicting_flags": conflicting_flags,
                          "flags": {flag: config.get(flag) for flag in KERNEL_FLAGS}},
         "commands_on_path": tools, "command_fallbacks": fallback_tools,
         "command_overrides": overrides,
