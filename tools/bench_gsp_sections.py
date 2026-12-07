@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Build and compare actual pinned arena implementations, with a mock backend."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import statistics
+import shutil
 import subprocess
 import tempfile
 
@@ -34,10 +35,29 @@ def stage_harness(root,data):
  with example.open('xb') as f:f.write(data)
  return example
 
-def registered_worktree(path):
+def registered_paths():
  raw=subprocess.check_output(['git','worktree','list','--porcelain','-z'],cwd=ROOT)
- target=os.fsencode(str(path.resolve()))
- return b'worktree '+target in raw.split(b'\0')
+ return [Path(os.fsdecode(field[len(b'worktree '):])).resolve() for field in raw.split(b'\0') if field.startswith(b'worktree ')]
+
+def registered_worktree(path):
+ return path.resolve() in registered_paths()
+
+@contextmanager
+def private_workspace():
+ d=Path(tempfile.mkdtemp(prefix='nvdriver-gsp-bench-')).resolve()
+ try:
+  yield d
+ finally:
+  # Do not let Python erase a checkout Git refused to remove. A failed
+  # registration query is also insufficient evidence that deletion is safe.
+  try:
+   retained=[p for p in registered_paths() if p==d or p.is_relative_to(d)]
+  except (OSError,subprocess.CalledProcessError) as exc:
+   raise RuntimeError(f'Cannot verify Git cleanup; workspace retained at {d}') from exc
+  if retained:
+   raise RuntimeError(f'Git cleanup incomplete; workspace retained at {d}; registrations: {retained}')
+  shutil.rmtree(d)
+
 
 def private_worktree(stack,path,revision):
  if path.exists() or path.is_symlink() or registered_worktree(path):
@@ -59,8 +79,8 @@ def main():
  harness=git_blob(head,'tools/bench_gsp_sections.rs')
  script=git_blob(head,'tools/bench_gsp_sections.py')
  if script!=Path(__file__).read_bytes():raise ValueError('benchmark script differs from pinned HEAD')
- with tempfile.TemporaryDirectory(prefix='nvdriver-gsp-bench-') as tmp:
-  d=Path(tmp);bins={};compilers={};source_hashes={};binary_hashes={}
+ with private_workspace() as d:
+  bins={};compilers={};source_hashes={};binary_hashes={}
   with ExitStack() as stack:
    for name,revision in [('baseline',base),('candidate',head)]:
     src=private_worktree(stack,d/(name+'-source'),revision)
@@ -71,7 +91,6 @@ def main():
     try:
      subprocess.run(['cargo','build','-p','nv-rs-core','--release','--example','bench_gsp_sections','--target-dir',str(target)],cwd=src,check=True,stdout=subprocess.DEVNULL)
      b=d/name if name!='baseline' else d/'baseline-bin'
-     import shutil
      shutil.copy2(target/'release/examples/bench_gsp_sections',b);bins[name]=b
      binary_hashes[name]=sha(b.read_bytes())
      if staged_source_hash(src,revision)!=source_hashes[name] or example.read_bytes()!=harness:

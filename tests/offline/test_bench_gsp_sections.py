@@ -52,3 +52,30 @@ class ReviewRegressionTests(unittest.TestCase):
      self.assertEqual(mod.private_worktree(stack,owned,'HEAD'),owned)
      with self.assertRaises(RuntimeError):mod.private_worktree(stack,other,'HEAD')
     self.assertFalse(owned.exists());self.assertEqual((other/'keep').read_text(),'keep')
+
+ def test_locked_worktree_is_preserved_with_local_changes(self):
+  with tempfile.TemporaryDirectory() as t:
+   root=Path(t)/'repo';root.mkdir()
+   subprocess.run(['git','init','-q',str(root)],check=True)
+   subprocess.run(['git','-C',str(root),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','fixture'],check=True)
+   with patch.object(mod,'ROOT',root), patch.object(mod.tempfile,'tempdir',t):
+    with self.assertRaises(RuntimeError):
+     with mod.private_workspace() as d:
+      with ExitStack() as stack:
+       owned=mod.private_worktree(stack,d/'source','HEAD')
+       (owned/'local-change').write_text('must survive')
+       subprocess.run(['git','-C',str(root),'worktree','lock',str(owned)],check=True)
+    self.assertTrue(mod.registered_worktree(owned))
+    self.assertEqual((owned/'local-change').read_text(),'must survive')
+    subprocess.run(['git','-C',str(root),'worktree','unlock',str(owned)],check=True)
+    subprocess.run(['git','-C',str(root),'worktree','remove','--force',str(owned)],check=True)
+
+ def test_private_workspace_cleanup_after_success(self):
+  with tempfile.TemporaryDirectory() as t:
+   root=Path(t)/'repo';root.mkdir()
+   subprocess.run(['git','init','-q',str(root)],check=True)
+   subprocess.run(['git','-C',str(root),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','fixture'],check=True)
+   with patch.object(mod,'ROOT',root), patch.object(mod.tempfile,'tempdir',t):
+    with mod.private_workspace() as d:
+     with ExitStack() as stack:mod.private_worktree(stack,d/'source','HEAD')
+    self.assertFalse(d.exists())
