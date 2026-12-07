@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Generate an offline, exact-module symbol plan and optional bpftrace program.
+
+Does not attach probes, elevate privileges, or load modules. Requires a
+separately authorized test environment for live tracing. Inclusive timings
+include scheduling/waits and overlap; never sum them as total driver cost.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+
+TARGETS = {
+    'rmapi_ioctl': r'nv_rs_rmapi_ioctl',
+    'rmapi_lock_wrapper': r'nv_rs_rmapi_node_lock',
+    'gsp_rpc': r'_R[A-Za-z0-9_]*Ga10xGsp[0-9]+rpc',
+    'gsp_rpc_staged': r'_R[A-Za-z0-9_]*Ga10xGsp[0-9]+rpc_inplace_staged',
+    'uvm_dma_translate': r'nv_rs_uvm_cpu_to_dma',
+    'uvm_dma_find': r'nv_rs_uvm_dma_find',
+    'uvm_fault_service': r'nv_rs_uvm_service_replayable_faults',
+}
+
+
+def resolve(nm_output):
+    symbols = []
+    for line in nm_output.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[1] in ('t', 'T') and re.fullmatch(r'[A-Za-z0-9_]+', fields[2]):
+            symbols.append(fields[2])
+    targets, missing, ambiguous = {}, [], {}
+    for name, pattern in TARGETS.items():
+        matches = [s for s in symbols if re.fullmatch(pattern, s)]
+        if len(matches) == 1:
+            targets[name] = matches[0]
+        elif not matches:
+            missing.append(name)
+        else:
+            ambiguous[name] = matches
+    return {'targets': targets, 'missing': missing, 'ambiguous': ambiguous}
+
+
+def program(plan, seconds):
+    if type(seconds) is not int or not 1 <= seconds <= 120:
+        raise ValueError('duration must be 1..120 seconds')
+    if not plan['targets']:
+        raise ValueError('no exact targets')
+    blocks = ['// bpftrace 0.24 syntax; run only on a dedicated authorized test GPU.\n// Inclusive wall time; nested calls counted separately, not double timed.']
+    for label, symbol in plan['targets'].items():
+        if label not in TARGETS or not re.fullmatch(TARGETS[label], symbol):
+            raise ValueError('unexpected probe target')
+        blocks.append(f'''kprobe:nvidia_rs:{symbol}
+{{
+    @entered["{label}"] = count();
+    if (@depth_{label}[tid] == 0) {{ @start_{label}[tid] = nsecs; }}
+    else {{ @nested["{label}"] = count(); }}
+    @depth_{label}[tid] = @depth_{label}[tid] + 1;
+}}
+kretprobe:nvidia_rs:{symbol}
+{{
+    @returned["{label}"] = count();
+    if (@depth_{label}[tid] == 0) {{ @unmatched["{label}"] = count(); }}
+    else {{
+        @depth_{label}[tid] = @depth_{label}[tid] - 1;
+        if (@depth_{label}[tid] == 0) {{
+            $delta = nsecs - @start_{label}[tid];
+            @wall_ns["{label}"] = hist($delta);
+            @total_wall_ns["{label}"] = sum($delta);
+            @completed_outer["{label}"] = count();
+            delete(@start_{label}, tid);
+            delete(@depth_{label}, tid);
+        }}
+    }}
+}}''')
+    blocks.append(f'interval:s:{seconds} {{ exit(); }}')
+    # Do not print thread identifiers or in-progress timestamps.
+    blocks.append('END {\n' + '\n'.join(f'    clear(@start_{label}); clear(@depth_{label});' for label in plan['targets']) + '\n}')
+    return '\n\n'.join(blocks) + '\n'
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('module', type=Path)
+    p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--seconds', type=int, default=30)
+    a = p.parse_args()
+    if a.module.name != 'nvidia_rs.ko':
+        p.error('expected an uncompressed nvidia_rs.ko')
+    raw = subprocess.check_output(['nm', '--defined-only', str(a.module)], text=True)
+    plan = resolve(raw)
+    script = program(plan, a.seconds)
+    a.out.mkdir(parents=True, exist_ok=False)
+    (a.out / 'hotpaths.bt').write_text(script)
+    plan.update(schema=1, module_sha256=hashlib.sha256(a.module.read_bytes()).hexdigest(),
+                script_sha256=hashlib.sha256(script.encode()).hexdigest(), duration_s=a.seconds,
+                scope='Offline symbol plan only; check exact loaded module identity, probe availability and losses on a dedicated test host. Wrapper lock timing excludes direct mutex callers. UVM lookup is not DMA engine time. RPC latency includes firmware waits; overlapping inclusive spans cannot be summed.')
+    (a.out / 'plan.json').write_text(json.dumps(plan, indent=2)+'\n')
+    print(json.dumps(plan, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
