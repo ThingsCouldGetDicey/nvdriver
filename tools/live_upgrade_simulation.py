@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, fields
 import hashlib
 from live_upgrade_artifacts import verify_manifest
 from live_upgrade_journal import Journal, encode, TERMINAL
-from live_upgrade_resources import Client, Resource, Inventory, continuity_blockers
+from live_upgrade_resources import Client, Resource, Inventory, validated_fingerprint
 from live_upgrade_transaction import Environment, Evidence, Event as E, Phase as P, Preflight
 
 
@@ -24,7 +24,7 @@ def create_simulation(path, old_root, old, new_root, new, kernel, *, fixture=Non
     if type(fixture) is not Fixture or not fixture.evidence().old_identity_and_session_restored:
         raise ValueError("intact simulation fixture required")
     binding = generation_binding(old_root, old, new_root, new, kernel)
-    binding["session_sha256"] = fixture.inventory.fingerprint()
+    binding["session_sha256"] = validated_fingerprint(fixture.inventory)
     # Explicit simulation-only labels. No host discovery values feed these
     # synthetic preflight flags or a production adapter.
     env = Environment("linux", kernel, kernel, "simulation", "simulation",
@@ -58,17 +58,14 @@ class Fixture:
     def evidence(self, expected_sha256=None):
         # The default is only useful for checking an initial synthetic fixture.
         # All transition/rollback evidence uses the persistent bound baseline.
-        if expected_sha256 is None:
-            try:
-                expected_sha256 = self.inventory.fingerprint()
-            except (AttributeError, TypeError, ValueError):
-                return Evidence()
-        continuity = not continuity_blockers(self.inventory, expected_sha256,
-                                             functional_probe_passed=self.functional_probe_passed)
         try:
-            inventory_matches = self.inventory.fingerprint() == expected_sha256
+            observed = validated_fingerprint(self.inventory)
         except (AttributeError, TypeError, ValueError):
-            inventory_matches = False
+            return Evidence()
+        if expected_sha256 is None:
+            expected_sha256 = observed
+        inventory_matches = observed == expected_sha256
+        continuity = inventory_matches and self.functional_probe_passed is True
         return Evidence(clients_quiesced=self.clients_quiesced and inventory_matches,
                         old_references_released=self.references_released and inventory_matches,
                         old_driver_detached=self.generation == "detached",

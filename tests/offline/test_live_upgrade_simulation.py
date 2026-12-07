@@ -76,6 +76,20 @@ class SimulationTests(unittest.TestCase):
                             # restoration, never invoke an automatic action.
                             self.assertEqual(reconcile_simulation(j, Fixture())["phase"], "ROLLED_BACK")
 
+    def test_digest_only_observation_cannot_verify_any_session(self):
+        fixture = Fixture()
+        expected = fixture.inventory.fingerprint()
+        class DigestOnly:
+            def fingerprint(self):
+                return expected
+        fixture.inventory = DigestOnly()
+        self.assertFalse(fixture.evidence(expected).old_identity_and_session_restored)
+        fixture.clients_quiesced = fixture.references_released = True
+        self.assertFalse(fixture.evidence(expected).clients_quiesced)
+        self.assertFalse(fixture.evidence(expected).old_references_released)
+        with self.assertRaisesRegex(ValueError, "intact simulation fixture"):
+            create_simulation(self.path, *self.args, fixture=Fixture(inventory=DigestOnly()))
+
     def test_resource_loss_cannot_commit_or_claim_rollback(self):
         fixture = Fixture()
         original = Fixture.effect

@@ -111,13 +111,24 @@ class Inventory:
                                          allow_nan=False).encode()).hexdigest()
 
 
+def validated_fingerprint(inventory):
+    """Require the actual structured snapshot, not an adapter's digest method.
+
+    This is data validation inside a cooperative process, not authentication
+    of the adapter or protection against arbitrary Python code execution.
+    """
+    if type(inventory) is not Inventory:
+        raise ValueError("structured resource inventory required")
+    return inventory.fingerprint()
+
+
 def continuity_blockers(inventory, expected_sha256, *, functional_probe_passed):
     """Compare exact logical set and require independent functional evidence."""
     blockers = []
     if not isinstance(expected_sha256, str) or not SHA256.fullmatch(expected_sha256):
         blockers.append("baseline_identity_missing")
     try:
-        observed = inventory.fingerprint()
+        observed = validated_fingerprint(inventory)
     except (AttributeError, TypeError, ValueError):
         blockers.append("resource_inventory_invalid_or_incomplete")
     else:

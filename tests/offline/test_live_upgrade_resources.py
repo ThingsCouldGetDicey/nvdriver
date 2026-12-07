@@ -60,6 +60,13 @@ class ResourceContinuityTests(unittest.TestCase):
             with self.subTest(inv=inv):
                 self.assertIn("resource_inventory_invalid_or_incomplete", self.blockers(inv))
 
+    def test_non_inventory_cannot_supply_its_own_digest(self):
+        expected = self.expected
+        class DigestOnly:
+            def fingerprint(self):
+                return expected
+        self.assertIn("resource_inventory_invalid_or_incomplete", self.blockers(DigestOnly()))
+
     def test_matching_digests_not_sufficient_for_functional_continuity(self):
         for probe in (False, None, 1):
             with self.subTest(probe=probe):
