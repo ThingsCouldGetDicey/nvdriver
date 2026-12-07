@@ -43,7 +43,58 @@ def resolve(nm_output):
             missing.append(name)
         else:
             ambiguous[name] = matches
-    return {'targets': targets, 'missing': missing, 'ambiguous': ambiguous}
+    # Keep hold pairing separate from inclusive function durations. All three
+    # wrappers must be resolved uniquely; direct mutex callers are invisible.
+    lock_group = {}
+    for key, symbol in (('lock', 'nv_rs_rmapi_node_lock'),
+                        ('trylock', 'nv_rs_rmapi_node_trylock'),
+                        ('unlock', 'nv_rs_rmapi_node_unlock')):
+        if symbols.count(symbol) == 1:
+            lock_group[key] = symbol
+    return {'targets': targets, 'missing': missing, 'ambiguous': ambiguous,
+            'lock_hold_available': len(lock_group) == 3,
+            'lock_hold_targets': lock_group}
+
+
+def lock_hold_program(plan):
+    group = plan.get('lock_hold_targets', {})
+    expected = {'lock': 'nv_rs_rmapi_node_lock', 'trylock': 'nv_rs_rmapi_node_trylock',
+                'unlock': 'nv_rs_rmapi_node_unlock'}
+    if not plan.get('lock_hold_available', False):
+        return []
+    if group != expected or plan['targets'].get('rmapi_lock_wrapper') != expected['lock']:
+        raise ValueError('unexpected lock-hold probe target')
+    # Start at a successful return, stop before unlock. Never interpret a
+    # failed trylock as ownership. Unexpected acquisition or release counts
+    # invalidate complete pairing; no cross-thread or nested inference.
+    acquire = """@wrapper_acquired = count();
+    if (@wrapper_held_since[tid(init)] != 0) {
+        @wrapper_duplicate_acquire = count();
+    } else {
+        @wrapper_held_since[tid(init)] = nsecs;
+    }"""
+    return [f"""kretprobe:nvidia_rs:{group['lock']}
+{{
+    {acquire}
+}}
+kretprobe:nvidia_rs:{group['trylock']}
+{{
+    @wrapper_try_returned = count();
+    if (retval != 0) {{
+        {acquire}
+    }} else {{ @wrapper_try_failed = count(); }}
+}}
+kprobe:nvidia_rs:{group['unlock']}
+{{
+    @wrapper_released = count();
+    if (@wrapper_held_since[tid(init)] != 0) {{
+        $held = nsecs - @wrapper_held_since[tid(init)];
+        @wrapper_hold_ns = hist($held);
+        @wrapper_hold_total_ns = sum($held);
+        @wrapper_hold_completed = count();
+        delete(@wrapper_held_since, tid(init));
+    }} else {{ @wrapper_unmatched_unlock = count(); }}
+}}"""]
 
 
 def program(plan, seconds):
@@ -78,9 +129,13 @@ kretprobe:nvidia_rs:{symbol}
         }}
     }}
 }}''')
+    blocks.extend(lock_hold_program(plan))
     blocks.append(f'interval:s:{seconds} {{ exit(); }}')
     # Do not print thread identifiers or in-progress timestamps.
-    blocks.append('END {\n' + '\n'.join(f'    clear(@start_{label}); clear(@depth_{label});' for label in plan['targets']) + '\n}')
+    cleanup = [f'    clear(@start_{label}); clear(@depth_{label});' for label in plan['targets']]
+    if plan.get('lock_hold_available'):
+        cleanup.append('    clear(@wrapper_held_since);')
+    blocks.append('END {\n' + '\n'.join(cleanup) + '\n}')
     return '\n\n'.join(blocks) + '\n'
 
 
@@ -146,7 +201,7 @@ def main():
     script = program(plan, a.seconds)
     plan.update(schema=1, module_sha256=digest,
                 script_sha256=hashlib.sha256(script.encode()).hexdigest(), duration_s=a.seconds,
-                scope='Offline symbol plan only; check exact loaded module identity, probe availability and losses on a dedicated test host. Wrapper lock timing excludes direct mutex callers. UVM lookup is not DMA engine time. RPC latency includes firmware waits; overlapping inclusive spans cannot be summed.')
+                scope='Offline symbol plan only; check exact loaded module identity, probe availability and losses on a dedicated test host. Wrapper lock wait and optional successful-acquisition-to-unlock timing exclude direct mutex callers. UVM lookup is not DMA engine time. RPC latency includes firmware waits; overlapping inclusive spans cannot be summed.')
     publish_plan(a.out, plan, script)
     print(json.dumps(plan, indent=2))
     return 0

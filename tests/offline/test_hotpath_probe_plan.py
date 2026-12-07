@@ -89,3 +89,26 @@ class ProbePlanTests(unittest.TestCase):
             self.assertEqual((out/'INCOMPLETE').read_text(),'second run')
             self.assertFalse((out/'hotpaths.bt').exists())
             self.assertTrue((moved/'INCOMPLETE').exists())
+
+    def test_lock_hold_requires_complete_unambiguous_wrapper_group(self):
+        raw = '0001 T nv_rs_rmapi_node_lock\n0002 T nv_rs_rmapi_node_trylock\n0003 T nv_rs_rmapi_node_unlock\n'
+        plan = p.resolve(raw)
+        self.assertTrue(plan['lock_hold_available'])
+        script = p.program(plan, 30)
+        self.assertIn('kretprobe:nvidia_rs:nv_rs_rmapi_node_trylock', script)
+        self.assertIn('if (retval != 0)', script)
+        self.assertIn('kprobe:nvidia_rs:nv_rs_rmapi_node_unlock', script)
+        self.assertIn('@wrapper_hold_ns = hist', script)
+        self.assertIn('@wrapper_unmatched_unlock', script)
+        self.assertIn('@wrapper_duplicate_acquire', script)
+        self.assertIn('clear(@wrapper_held_since)', script)
+        for bad in (raw.replace('0003 T nv_rs_rmapi_node_unlock\n',''),raw+'0004 t nv_rs_rmapi_node_trylock\n'):
+            partial = p.resolve(bad)
+            self.assertFalse(partial['lock_hold_available'])
+            self.assertNotIn('@wrapper_hold_ns', p.program(partial, 30))
+
+    def test_lock_group_rejects_modified_symbol(self):
+        plan = p.resolve('0001 T nv_rs_rmapi_node_lock\n0002 T nv_rs_rmapi_node_trylock\n0003 T nv_rs_rmapi_node_unlock')
+        plan['lock_hold_targets']['unlock'] = '*'
+        with self.assertRaises(ValueError):
+            p.program(plan, 30)
