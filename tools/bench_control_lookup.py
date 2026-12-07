@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import statistics
 import subprocess
 import tempfile
@@ -115,6 +116,22 @@ def cpu_model():
     return platform.processor() or "unavailable"
 
 
+def linear_baseline(source):
+    # Deliberately recognize only the known source layouts, not an arbitrary
+    # Rust implementation. A GMC linear arm does not establish an R580 baseline.
+    modern = re.findall(rb"^pub fn control_info_in\([^\n]*\{\n(.*?)^\}", source, re.M | re.S)
+    legacy = re.findall(rb"^pub fn control_info\([^\n]*\{\n(.*?)^\}", source, re.M | re.S)
+    functions = modern if b"pub fn control_info_in(" in source else legacy
+    if len(functions) != 1:
+        return False
+    body = functions[0]
+    if b"first_by_id" in body or b"match abi" in body:
+        return False
+    table = rb"t\.methods" if modern else rb"METHODS"
+    pattern = rb"^    if let Some\(method\) = " + table + rb"\.iter\(\)\.find\(\|method\| method\.id == cmd\) \{\n        return Some\(method\);\n    \}"
+    return len(re.findall(pattern, body, re.M)) == 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base_ref", help="Commit with the original linear fallback")
@@ -130,7 +147,7 @@ def main():
         ["git", "rev-parse", args.base_ref], cwd=ROOT, text=True
     ).strip()
     base_server = subprocess.check_output(["git", "show", f"{base}:{SERVER}"], cwd=ROOT)
-    if not any(pattern in base_server for pattern in (b"METHODS.iter().find(|method| method.id == cmd)", b"t.methods.iter().find(|method| method.id == cmd)")):
+    if not linear_baseline(base_server):
         parser.error("baseline does not use the linear fallback under test")
     table = (ROOT / TABLE).read_bytes()
     if table != subprocess.check_output(["git", "show", f"{base}:{TABLE}"], cwd=ROOT):
