@@ -235,6 +235,10 @@ impl OsMemory for ThresholdWriteFault<'_> {
     forward_page_memory!();
     forward_memory!(kernel_read, kernel_read_u64_status, kernel_read_u32_status);
 
+    fn schedule_semsurf_work(&mut self) {
+        self.inner.schedule_semsurf_work();
+    }
+
     fn kernel_write(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         let fail = match self.offsets {
             WriteOffsets::Exact(failed_offset) => offset == failed_offset,
@@ -5981,6 +5985,9 @@ fn sem_surf_round8_typed_status_reads_and_mapper_signal_no_memory_retry() {
     impl OsMemory for TypedOnlyOs<'_> {
         forward_page_memory!();
         forward_memory!(kernel_cmpxchg_u32);
+        fn schedule_semsurf_work(&mut self) {
+            self.inner.schedule_semsurf_work();
+        }
         fn kernel_read(&mut self, _: u32, _: OsToken, _: u64, _: &mut [u8]) -> NvStatus {
             panic!("byte-oriented kernel_read must not be called for semaphore reads");
         }
@@ -6318,6 +6325,35 @@ fn sem_surf_round8_typed_status_reads_and_mapper_signal_no_memory_retry() {
         );
     });
 
+    let wakes_before = os.semsurf_work_wakes;
+    let mut blocked = TypedOnlyOs {
+        inner: &mut os,
+        read_status_override: None,
+        fail_write_tok: Some((tok_sem, status::NO_MEMORY)),
+        observe_max_on_fail: None,
+        observed_max_at_fail: None,
+        cmpxchg_u64_override: Some(status::NO_MEMORY),
+        u64_reads: 0,
+        u32_reads: 0,
+        ops: Vec::new(),
+    };
+    assert_eq!(
+        node.classes
+            .write_semsurf_value(&rec_split, 2, 0x2_0000_0088, &mut blocked),
+        Err(status::NO_MEMORY)
+    );
+    assert_eq!(blocked.inner.semsurf_work_wakes, wakes_before + 1);
+    assert!(!node.classes.has_semsurf_waiters());
+    assert!(node.classes.has_pending_semsurf_work());
+    node.classes.drain_pending_semsurf_rollbacks(&mut blocked);
+    assert!(node.classes.has_pending_semsurf_work());
+    node.classes.drain_pending_semsurf_rollbacks(&mut os);
+    assert!(!node.classes.has_pending_semsurf_work());
+    assert_eq!(
+        os.read_u64(tok_max, slot2_off + SEMSURF_MAX_SUBMITTED_OFF),
+        0x1_0000_0077
+    );
+
     // 5) If both payload write AND rollback CAS fail permanently (e.g. `NOT_SUPPORTED`),
     //    `write_semsurf_value` must poison the slot so subsequent reads fail closed.
     let slot3_off = 3 * SEMSURF_STRIDE;
@@ -6632,7 +6668,7 @@ fn round14_semsurf_pending_threshold_survives_alias_free_and_slab_oom() {
         forward_page_memory!();
         forward_memory!(kernel_read_u64, kernel_read_u64_status);
         typed_reads_from_u64!(u32);
-        fn schedule_semsurf_threshold_repair(&mut self) {
+        fn schedule_semsurf_work(&mut self) {
             self.repair_wakes += 1;
         }
         fn kernel_write(&mut self, g: u32, p: OsToken, o: u64, b: &[u8]) -> NvStatus {
@@ -8500,7 +8536,8 @@ fn round19_semsurf_construct_failure_arms_range_rescan_without_per_slot_queue() 
         );
     }
     let h_ss = 0x4f60u32;
-    {
+    for insert_fails in [true, false] {
+        node.classes.fail_entry_insert = insert_fails;
         let mut fos = ThresholdWriteFault {
             inner: &mut os,
             fail_token: tok,
@@ -8521,8 +8558,13 @@ fn round19_semsurf_construct_failure_arms_range_rescan_without_per_slot_queue() 
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p,
             ),
-            0
+            if insert_fails {
+                status::INSUFFICIENT_RESOURCES.0
+            } else {
+                0
+            }
         );
+        assert_eq!(fos.inner.semsurf_work_wakes, usize::from(!insert_fails));
     }
     // Direct writes for slots 0..10 succeeded; slots 10..128 are deferred via range rescan
     // with ZERO per-slot entries in `pending_semsurf_thresholds`.
@@ -8541,9 +8583,8 @@ fn round19_semsurf_construct_failure_arms_range_rescan_without_per_slot_queue() 
         "bulk construction failures must not populate per-slot retry queue"
     );
 
-    // Register a waiter on slot 20 (value 42) before the deferred rescan runs, then overwrite
-    // slot 20 with a sentinel so recovery must recompute and write the live minimum (42)
-    // instead of blindly initializing slot 20 to u64::MAX.
+    os.write_u64(tok, slot20_off, 0x2222_0020);
+    let log_flush = os.write_log.len();
     {
         let mut top = [0u8; 32];
         top[0..4].copy_from_slice(&cl.to_le_bytes());
@@ -8567,12 +8608,6 @@ fn round19_semsurf_construct_failure_arms_range_rescan_without_per_slot_queue() 
             0
         );
     }
-    os.write_u64(tok, slot20_off, 0x2222_0020);
-
-    // Recovery flush starts at slot 10 (skipping already-initialized slots 0..10), recomputes
-    // slot 20's threshold as 42, initializes all other slots 10..128 to u64::MAX, and drains.
-    let log_flush = os.write_log.len();
-    node.classes.flush_pending_semsurf_thresholds(&mut os);
     assert!(!node.classes.has_pending_semsurf_thresholds());
     for slot in 0..10u64 {
         assert!(
@@ -8586,6 +8621,21 @@ fn round19_semsurf_construct_failure_arms_range_rescan_without_per_slot_queue() 
         let expected = if slot == 20 { 42 } else { u64::MAX };
         assert_eq!(os.read_u64(tok, offset), expected, "slot {slot}");
     }
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            sub,
+            h_ss + 1,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut surface_params(h_mem),
+        ),
+        0
+    );
+    assert_eq!(os.semsurf_work_wakes, 1);
 }
 
 #[test]
@@ -9037,6 +9087,160 @@ fn surface_params(backing: u32) -> [u8; 16] {
     params
 }
 
+fn monitored_surface(
+    node: &mut Node,
+    os: &mut TestOs,
+    eng: &mut TestEngine,
+    who: Caller,
+) -> (u32, u32, OsToken) {
+    node.gpus.add(ga106(0, 0x111c)).unwrap();
+    node.gpu_open(0).unwrap();
+    let client = root(node, &who);
+    let (device, subdevice) = subdevice_on(node, &who, client, 0);
+    let (backing, surface) = (0x3f01, 0x4f01);
+    assert_eq!(
+        alloc_with(
+            node,
+            os,
+            eng,
+            who,
+            client,
+            device,
+            backing,
+            memory::CLASS_SYSTEM,
+            &mut sysmem_params(0x1000),
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_with(
+            node,
+            os,
+            eng,
+            who,
+            client,
+            subdevice,
+            surface,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut surface_params(backing),
+        ),
+        0
+    );
+    let memory::Backing::System { pages, .. } =
+        node.classes.memory.find(client, backing).unwrap().backing
+    else {
+        panic!("expected system backing");
+    };
+    (client, surface, pages)
+}
+
+#[test]
+fn register_waiter_services_release_during_threshold_write() {
+    let mut node = Box::new(Node::new());
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let who = caller(321, false, 1);
+    let (client, surface, pages) = monitored_surface(&mut node, &mut os, &mut eng, who);
+    let fd = 21u32;
+    alloc_os_event_for(&mut node, &mut os, &mut eng, who, client, fd);
+
+    let mut params = [0; 32];
+    params[8..16].copy_from_slice(&30u64.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            surface,
+            0x00da_0003,
+            0,
+            &mut params
+        ),
+        0
+    );
+
+    os.release_before_threshold_write = Some((pages, SEMSURF_MONITORED_FENCE_OFF, 10));
+    params[8..16].copy_from_slice(&10u64.to_le_bytes());
+    params[24..32].copy_from_slice(&u64::from(fd).to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            surface,
+            0x00da_0003,
+            0,
+            &mut params
+        ),
+        0
+    );
+    assert_eq!(os.signaled_events, [u64::from(fd)]);
+    assert_eq!(os.read_u64(pages, 0), 10);
+    assert!(node.classes.has_semsurf_waiters());
+    assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 30);
+}
+
+#[test]
+fn register_waiter_removes_exact_registration_on_permanent_threshold_error() {
+    let mut node = Box::new(Node::new());
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let who = caller(321, false, 1);
+    let (client, surface, pages) = monitored_surface(&mut node, &mut os, &mut eng, who);
+    let mut params = [0; 32];
+    params[8..16].copy_from_slice(&20u64.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            surface,
+            0x00da_0003,
+            0,
+            &mut params
+        ),
+        0
+    );
+
+    os.fail_kernel_write = true;
+    params[16..24].copy_from_slice(&30u64.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            surface,
+            0x00da_0003,
+            0,
+            &mut params
+        ),
+        status::INVALID_STATE.0
+    );
+    assert_eq!(os.atomic_pins, [pages]);
+    assert_eq!(os.atomic_unpins, [pages]);
+    assert!(node.classes.has_semsurf_waiters());
+    assert!(!node.classes.has_pending_semsurf_thresholds());
+    assert_eq!(os.semsurf_work_wakes, 0);
+
+    os.fail_kernel_write = false;
+    os.write_u64(pages, 0, 20);
+    assert_eq!(
+        node.classes
+            .poll_semsurf_waiters(None, &mut os, &mut [FiredSemWaiter::default()]),
+        0
+    );
+    assert!(!node.classes.has_semsurf_waiters());
+    assert_eq!(os.read_u64(pages, 0), 20);
+}
+
 #[test]
 fn semsurf_gpu_completion_services_alias_waiters_with_destination_reservations() {
     let (gpu, alias_gpu) = (0x1117, 0x1118);
@@ -9145,24 +9349,28 @@ fn semsurf_gpu_completion_services_alias_waiters_with_destination_reservations()
         node.classes
             .pin_semsurf_atomic_backing(&rec, 0, &mut os)
             .unwrap();
-        assert!(node.classes.add_semsurf_waiter(SemSurfWaiter {
-            semsurf_id,
-            gpu: alias_gpu,
-            client,
-            handle: alias,
-            index: 0,
-            wait_val,
-            new_val: wait_val + 1,
-            notify_handle: 1,
-            callback_fn: 1,
-            callback_arg: wait_val,
-            os_record: 0,
-            atomic_pinned: true,
-            order: 0,
-        }));
+        assert!(node
+            .classes
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id,
+                gpu: alias_gpu,
+                client,
+                handle: alias,
+                index: 0,
+                wait_val,
+                new_val: wait_val + 1,
+                notify_handle: 1,
+                callback_fn: 1,
+                callback_arg: wait_val,
+                os_record: 0,
+                atomic_pinned: true,
+                order: 0,
+            })
+            .is_some());
     }
     node.classes
-        .update_semsurf_threshold_or_defer(&rec, 0, &mut os);
+        .update_semsurf_threshold_or_defer(&rec, 0, &mut os)
+        .unwrap();
     os.write_u64(pages, 0, 10);
     let mut fired = [FiredSemWaiter::default(); 2];
     assert_eq!(

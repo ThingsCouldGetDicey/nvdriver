@@ -11013,6 +11013,8 @@ pub(in crate::rmapi) mod pr10_tests {
         pub(in crate::rmapi) atomic_unpins: Vec<OsToken>,
         pub(in crate::rmapi) write_calls: usize,
         pub(in crate::rmapi) write_log: Vec<(OsToken, u64)>,
+        pub(in crate::rmapi) semsurf_work_wakes: usize,
+        pub(in crate::rmapi) release_before_threshold_write: Option<(OsToken, u64, u64)>,
         pub(in crate::rmapi) race_before_cmpxchg_u64: Option<(OsToken, u64, u64)>,
         pub(in crate::rmapi) race_before_cmpxchg_u32: Option<(OsToken, u64, u32)>,
         pub(in crate::rmapi) race_after_max_read: Option<(OsToken, u64, u64, OsToken, u64, u32)>,
@@ -11152,6 +11154,16 @@ pub(in crate::rmapi) mod pr10_tests {
             offset: u64,
             bytes: &[u8],
         ) -> nv_rs_abi::NvStatus {
+            if let Some((tok, threshold_off, value)) = self.release_before_threshold_write {
+                if (pages, offset) == (tok, threshold_off) {
+                    self.release_before_threshold_write = None;
+                    self.write_u64(
+                        pages,
+                        offset - crate::rmapi::gpu::SEMSURF_MONITORED_FENCE_OFF,
+                        value,
+                    );
+                }
+            }
             if self.fail_kernel_write {
                 return status::INVALID_STATE;
             }
@@ -11357,6 +11369,9 @@ pub(in crate::rmapi) mod pr10_tests {
         }
         fn signal_event(&mut self, notif_handle: u64) {
             self.signaled_events.push(notif_handle);
+        }
+        fn schedule_semsurf_work(&mut self) {
+            self.semsurf_work_wakes += 1;
         }
         fn post_os_event_file(&mut self, file: u64) {
             self.posted_event_files.push(file);

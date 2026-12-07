@@ -5097,14 +5097,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     atomic_pinned,
                     order: 0,
                 };
-                if !self.classes.add_semsurf_waiter(waiter) {
+                let Some(waiter_idx) = self.classes.add_semsurf_waiter(waiter) else {
                     if atomic_pinned {
                         self.classes.unpin_semsurf_atomic_backing(&rec, os);
                     }
                     return status::NO_MEMORY;
+                };
+                if let Err(st) = self
+                    .classes
+                    .update_semsurf_threshold_or_defer(&rec, index, os)
+                {
+                    self.classes.remove_semsurf_waiter_at(waiter_idx, os);
+                    return st;
                 }
-                self.classes
-                    .update_semsurf_threshold_or_defer(&rec, index, os);
+                if !caller.is_kernel() {
+                    self.classes
+                        .service_user_semsurf_waiters(Some(rec.id), Some(index), None, os);
+                }
                 status::OK
             }
             // NV_SEMAPHORE_SURFACE_CTRL_CMD_SET_VALUE (16 B):
@@ -5152,7 +5161,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     notify_handle,
                     os,
                 ) {
-                    self.classes
+                    let _ = self
+                        .classes
                         .update_semsurf_threshold_or_defer(&rec, index, os);
                     status::OK
                 } else {

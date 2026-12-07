@@ -5169,6 +5169,7 @@ pub(crate) enum SplitSlotFailureKind {
 /// so releasing only a payload backing cannot clear poison while `maxSubmitted` is retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SplitSlotFailure {
+    max_gpu: u32,
     max_pages: memory::OsToken,
     slot_off: u64,
     kind: SplitSlotFailureKind,
@@ -5193,18 +5194,25 @@ fn find_split_failure(
 /// - Permanent failure or unexpected intermediate value: promotes the entry to permanent `Poisoned`
 ///   and returns `Err(status::INVALID_STATE)`.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn try_complete_pending_split_rollback<A: RmAlloc>(
     failures: &mut Slab<SplitSlotFailure, 0, A>,
     idx: usize,
     in_flight: &InFlightSplitGuard,
     os: &mut dyn OsMemory,
-    max_gpu: u32,
-    max_pages: memory::OsToken,
-    slot_off: u64,
-    orig_max: u64,
-    provisional_max: u64,
 ) -> Result<(), NvStatus> {
+    let Some(SplitSlotFailure {
+        max_gpu,
+        max_pages,
+        slot_off,
+        kind:
+            SplitSlotFailureKind::PendingRollback {
+                orig_max,
+                provisional_max,
+            },
+    }) = failures[idx]
+    else {
+        return Ok(());
+    };
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     match os.kernel_cmpxchg_u64(max_gpu, max_pages, max_off, provisional_max, orig_max) {
         Ok(prev) if prev >= provisional_max || prev <= orig_max => {
@@ -5217,6 +5225,7 @@ fn try_complete_pending_split_rollback<A: RmAlloc>(
         Err(st) if is_transient_semsurf_status(st) => Err(st),
         Ok(_) | Err(_) => {
             failures[idx] = Some(SplitSlotFailure {
+                max_gpu,
                 max_pages,
                 slot_off,
                 kind: SplitSlotFailureKind::Poisoned,
@@ -5275,24 +5284,10 @@ fn try_reserve_split_failure<A: RmAlloc>(
             if entry.max_pages != max_pages {
                 continue;
             }
-            let SplitSlotFailureKind::PendingRollback {
-                orig_max,
-                provisional_max,
-            } = entry.kind
-            else {
+            if !matches!(entry.kind, SplitSlotFailureKind::PendingRollback { .. }) {
                 continue;
-            };
-            match try_complete_pending_split_rollback(
-                failures,
-                idx,
-                in_flight,
-                os,
-                max_gpu,
-                max_pages,
-                entry.slot_off,
-                orig_max,
-                provisional_max,
-            ) {
+            }
+            match try_complete_pending_split_rollback(failures, idx, in_flight, os) {
                 Ok(()) => reclaimed += 1,
                 Err(st) if is_transient_semsurf_status(st) => {
                     still_pending = true;
@@ -5311,6 +5306,7 @@ fn try_reserve_split_failure<A: RmAlloc>(
     }
     failures
         .insert(SplitSlotFailure {
+            max_gpu,
             max_pages,
             slot_off,
             kind: SplitSlotFailureKind::Reserved,
@@ -5326,7 +5322,6 @@ fn recover_pending_split_rollback<A: RmAlloc>(
     failures: &mut Slab<SplitSlotFailure, 0, A>,
     in_flight: &InFlightSplitGuard,
     os: &mut dyn OsMemory,
-    max_gpu: u32,
     max_pages: memory::OsToken,
     slot_off: u64,
 ) -> Result<(), NvStatus> {
@@ -5345,20 +5340,9 @@ fn recover_pending_split_rollback<A: RmAlloc>(
     match kind {
         SplitSlotFailureKind::Reserved => Ok(()),
         SplitSlotFailureKind::Poisoned => Err(status::INVALID_STATE),
-        SplitSlotFailureKind::PendingRollback {
-            orig_max,
-            provisional_max,
-        } => try_complete_pending_split_rollback(
-            failures,
-            idx,
-            in_flight,
-            os,
-            max_gpu,
-            max_pages,
-            slot_off,
-            orig_max,
-            provisional_max,
-        ),
+        SplitSlotFailureKind::PendingRollback { .. } => {
+            try_complete_pending_split_rollback(failures, idx, in_flight, os)
+        }
     }
 }
 
@@ -5465,6 +5449,7 @@ fn rollback_split_max<A: RmAlloc>(
         // reads/updates complete it cleanly once the transient condition clears, without poisoning.
         Err(st) if is_transient_semsurf_status(st) => {
             guard.commit_pending_rollback(orig_max, desired);
+            os.schedule_semsurf_work();
             Err(st)
         }
         // Permanent rollback CAS failure or unexpected intermediate value in `(orig_max, desired)`:
@@ -5558,7 +5543,7 @@ fn atomic_raise_split_32<A: RmAlloc>(
 ) -> Result<bool, NvStatus> {
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     let desired_lo = desired as u32;
-    recover_pending_split_rollback(failures, in_flight, os, max_gpu, max_pages, slot_off)?;
+    recover_pending_split_rollback(failures, in_flight, os, max_pages, slot_off)?;
     let mut checked_atomic = false;
     for _ in 0..64 {
         let (cur_max, sem_lo) = match read_split_consistent(
@@ -5741,9 +5726,7 @@ fn atomic_set_monotonic_split_32<A: RmAlloc>(
 ) -> NvStatus {
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     let desired_lo = desired as u32;
-    if let Err(st) =
-        recover_pending_split_rollback(failures, in_flight, os, max_gpu, max_pages, slot_off)
-    {
+    if let Err(st) = recover_pending_split_rollback(failures, in_flight, os, max_pages, slot_off) {
         return st;
     }
     let mut checked_atomic = false;
@@ -6213,7 +6196,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
                 if let Some(alias) = surviving_monitored {
                     for &idx in &dirty[..dirty_count] {
-                        self.update_semsurf_threshold_or_defer(&alias, idx, os);
+                        let _ = self.update_semsurf_threshold_or_defer(&alias, idx, os);
                     }
                 }
                 if !more {
@@ -6312,7 +6295,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             })
     }
 
-    pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> bool {
+    pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
         let has_threshold = self.find_semsurf(waiter.semsurf_id).is_some_and(|surface| {
             Self::monitored_threshold_surface(&self.memory, &self.semsurfs, &surface).is_some()
         });
@@ -6322,12 +6305,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .pending_semsurf_thresholds
                 .reserve_extra(live.saturating_add(1))
             {
-                return false;
+                return None;
             }
         }
         waiter.order = self.next_waiter_order;
         self.next_waiter_order += 1;
-        self.semsurf_waiters.insert(waiter).is_some()
+        self.semsurf_waiters.insert(waiter)
     }
 
     pub fn has_pending_semsurf_thresholds(&self) -> bool {
@@ -6608,22 +6591,25 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.flush_semsurf_threshold_rescan(os);
     }
 
-    /// Updates `monitoredFenceThreshold` for `(rec, index)` and defers it for retry if the write
-    /// fails transiently (`BUSY_RETRY` or `NO_MEMORY`).
+    /// Updates the threshold, scheduling transient failures and returning permanent failures.
     #[inline(never)]
     pub fn update_semsurf_threshold_or_defer(
         &mut self,
         rec: &SemSurfEntry,
         index: u64,
         os: &mut dyn OsMemory,
-    ) {
-        if let Some(target) = Self::monitored_threshold_surface(&self.memory, &self.semsurfs, rec) {
-            if let Err(st) = self.update_semsurf_threshold(&target, index, os) {
-                if is_transient_semsurf_status(st) {
-                    self.record_pending_semsurf_threshold(target.id, index);
-                    os.schedule_semsurf_threshold_repair();
-                }
+    ) -> Result<(), NvStatus> {
+        let Some(target) = Self::monitored_threshold_surface(&self.memory, &self.semsurfs, rec)
+        else {
+            return Ok(());
+        };
+        match self.update_semsurf_threshold(&target, index, os) {
+            Err(st) if is_transient_semsurf_status(st) => {
+                self.record_pending_semsurf_threshold(target.id, index);
+                os.schedule_semsurf_work();
+                Ok(())
             }
+            result => result,
         }
     }
 
@@ -6652,15 +6638,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
         if let Some((_, idx)) = first {
-            if let Some(w) = self.semsurf_waiters[idx].take() {
-                if w.atomic_pinned {
-                    if let Some(rec) = self.find_semsurf(semsurf_id) {
-                        self.unpin_semsurf_atomic_backing(&rec, os);
-                    }
-                }
-            }
+            self.remove_semsurf_waiter_at(idx, os);
         }
         first.is_some()
+    }
+
+    pub fn remove_semsurf_waiter_at(&mut self, idx: usize, os: &mut dyn OsMemory) {
+        let waiter = self.semsurf_waiters[idx].take().unwrap();
+        if waiter.atomic_pinned {
+            if let Some(rec) = self.find_semsurf(waiter.semsurf_id) {
+                self.unpin_semsurf_atomic_backing(&rec, os);
+            }
+        }
     }
 
     pub fn has_semsurf_waiters(&self) -> bool {
@@ -6668,7 +6657,28 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn has_pending_semsurf_work(&self) -> bool {
-        self.has_semsurf_waiters() || self.has_pending_semsurf_thresholds()
+        self.has_semsurf_waiters()
+            || self.has_pending_semsurf_thresholds()
+            || self.has_pending_semsurf_rollback()
+    }
+
+    fn has_pending_semsurf_rollback(&self) -> bool {
+        self.split_failures
+            .iter()
+            .flatten()
+            .any(|entry| matches!(entry.kind, SplitSlotFailureKind::PendingRollback { .. }))
+    }
+
+    #[inline(never)]
+    pub fn drain_pending_semsurf_rollbacks(&mut self, os: &mut dyn OsMemory) {
+        for idx in 0..self.split_failures.len() {
+            let _ = try_complete_pending_split_rollback(
+                &mut self.split_failures,
+                idx,
+                &self.in_flight_split,
+                os,
+            );
+        }
     }
 
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
@@ -6724,7 +6734,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             if let Some(rec) = monitored {
                 for &idx in &dirty[..dirty_count] {
-                    self.update_semsurf_threshold_or_defer(&rec, idx, os);
+                    let _ = self.update_semsurf_threshold_or_defer(&rec, idx, os);
                 }
             }
             if !more {
@@ -6795,7 +6805,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             for &(target_id, idx) in &dirty[..dirty_count] {
                 if let Some(rec) = self.find_semsurf(target_id) {
-                    self.update_semsurf_threshold_or_defer(&rec, idx, os);
+                    let _ = self.update_semsurf_threshold_or_defer(&rec, idx, os);
                 }
             }
             if !more {
@@ -7178,7 +7188,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             (max_mem.gpu, pages)
         };
-        recover_pending_split_rollback(failures, in_flight, os, max_gpu, max_pages, off)?;
+        recover_pending_split_rollback(failures, in_flight, os, max_pages, off)?;
         match read_split_consistent(
             in_flight,
             |mp, slot_off| find_split_failure(failures.as_slice(), mp, slot_off),
@@ -7271,7 +7281,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             (max_mem.gpu, pages)
         };
-        recover_pending_split_rollback(failures, in_flight, os, max_gpu, max_pages, off)?;
+        recover_pending_split_rollback(failures, in_flight, os, max_pages, off)?;
         let max_off = off + SEMSURF_MAX_SUBMITTED_OFF;
         let max_sub = Self::os_read_u64_mut(os, max_gpu, max_pages, max_off).map_err(|st| {
             if is_transient_semsurf_status(st) {
@@ -7950,7 +7960,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             for &(sid, idx) in &dirty_slots[..dirty_count] {
                 if let Some(rec) = self.find_semsurf(sid) {
-                    self.update_semsurf_threshold_or_defer(&rec, idx, os);
+                    let _ = self.update_semsurf_threshold_or_defer(&rec, idx, os);
                 }
             }
             if emitted >= capacity {
@@ -8106,7 +8116,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             for &(sid, idx) in &dirty_slots[..dirty_count] {
                 if let Some(rec) = self.find_semsurf(sid) {
-                    self.update_semsurf_threshold_or_defer(&rec, idx, os);
+                    let _ = self.update_semsurf_threshold_or_defer(&rec, idx, os);
                 }
             }
             if !progressed && !dirty_overflow {
@@ -11485,6 +11495,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let mut semsurf_id = 0u32;
         let mut pinned_sem: Option<memory::Object> = None;
         let mut pinned_max: Option<memory::Object> = None;
+        let mut threshold_rescan_armed = false;
         if h_sem != 0 {
             let Some(sem_mem) = self.classes.memory.find(object.client, h_sem) else {
                 return status::OBJECT_NOT_FOUND;
@@ -11736,6 +11747,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     if let Some(failed_slot) = first_failed_slot {
                         self.classes
                             .arm_semsurf_threshold_rescan_from(pages, failed_slot);
+                        threshold_rescan_armed = true;
                     }
                 }
             }
@@ -11772,6 +11784,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             if semsurf_id != 0 {
                 self.classes.release_semsurf_ref(semsurf_id, self.os);
             }
+        } else if threshold_rescan_armed {
+            self.os.schedule_semsurf_work();
         }
         st
     }
@@ -14843,12 +14857,12 @@ mod waiter_tests {
         };
         let mut os = super::memory::NoOs;
         let mut classes: GpuClasses<0> = GpuClasses::new();
-        assert!(classes.add_semsurf_waiter(waiter(7, 8)));
-        assert!(classes.add_semsurf_waiter(waiter(10, 11)));
+        assert!(classes.add_semsurf_waiter(waiter(7, 8)).is_some());
+        assert!(classes.add_semsurf_waiter(waiter(10, 11)).is_some());
         assert!(classes.remove_semsurf_waiter(2, 1, 0, 7, 0, &mut os));
-        assert!(classes.add_semsurf_waiter(waiter(20, 21)));
+        assert!(classes.add_semsurf_waiter(waiter(20, 21)).is_some());
         // Takes the slot before the other one with the same key.
-        assert!(classes.add_semsurf_waiter(waiter(10, 12)));
+        assert!(classes.add_semsurf_waiter(waiter(10, 12)).is_some());
         assert_eq!(classes.semsurf_waiters[0].map(|w| w.new_val), Some(12));
 
         assert!(classes.remove_semsurf_waiter(2, 1, 0, 10, 0, &mut os));

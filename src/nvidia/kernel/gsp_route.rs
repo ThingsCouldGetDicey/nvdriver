@@ -4092,11 +4092,11 @@ fn exec_mm_op(
                 &mut crate::rmapi_node::memory_os::KernelOs,
             ) {
                 Ok(v) => v,
-                Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                Err(st) if matches!(st.0, ST_BUSY_RETRY | ST_NO_MEMORY) => {
                     crate::ga10x_events::arm(g);
                     return Ok(false);
                 }
-                Err(_) => 0,
+                Err(st) => return Err(st.0),
             };
             if cur < wait_val {
                 // Lower Ampere+ monitoredFenceThreshold (+0x10) so the GPU immediately raises
@@ -4120,15 +4120,15 @@ fn exec_mm_op(
                     &mut crate::rmapi_node::memory_os::KernelOs,
                 ) {
                     Ok(v) => v,
-                    Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                    Err(st) if matches!(st.0, ST_BUSY_RETRY | ST_NO_MEMORY) => {
                         crate::ga10x_events::arm(g);
                         return Ok(false);
                     }
-                    Err(_) => 0,
+                    Err(st) => return Err(st.0),
                 };
             }
             if cur >= wait_val {
-                node.classes.update_semsurf_threshold_or_defer(
+                let _ = node.classes.update_semsurf_threshold_or_defer(
                     &rec,
                     sem_idx,
                     &mut crate::rmapi_node::memory_os::KernelOs,
@@ -4156,8 +4156,8 @@ fn exec_mm_op(
                 sig_val,
                 &mut crate::rmapi_node::memory_os::KernelOs,
             ) {
-                return Err(if st == nv_rs_core::rmapi::status::BUSY_RETRY {
-                    ST_BUSY_RETRY
+                return Err(if matches!(st.0, ST_BUSY_RETRY | ST_NO_MEMORY) {
+                    st.0
                 } else {
                     ST_INVALID_STATE
                 });
@@ -4201,11 +4201,8 @@ fn drain_mem_mapper(idx: usize, mut exec: impl FnMut(MemMapperNode) -> Result<bo
             Ok(true) => {
                 let _ = mm_pop(idx);
             }
-            Ok(false) | Err(ST_BUSY_RETRY) => {
-                // Unsatisfied SEMAPHORE_WAIT or transient pending-DMA-unmap BUSY_RETRY:
-                // keep the operation queued for retry without latching a terminal failure.
-                break;
-            }
+            Ok(false) | Err(ST_BUSY_RETRY) => break,
+            Err(ST_NO_MEMORY) if op.op_type == 4 => break,
             Err(st) => {
                 // Latch the failure and abort remaining queued ops (including any following
                 // SEMAPHORE_SIGNAL) so waiters are never released past a failed MAP.
@@ -6301,6 +6298,8 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
 /// and posting any satisfied userspace OS-event FDs. Returns `(fired_any, still_waiting)`.
 #[inline(never)]
 fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (bool, bool) {
+    node.classes
+        .drain_pending_semsurf_rollbacks(&mut crate::rmapi_node::memory_os::KernelOs);
     let mut fired_any = false;
     let mut mm_pending = false;
     let mut queued_remote_callback = false;
@@ -7755,6 +7754,31 @@ mod tests {
         );
 
         let idx = 0;
+        for op_type in [1, 4] {
+            mem_mappers()[idx] = MemMapper {
+                max_queue_size: 2,
+                ..EMPTY_MEM_MAPPER
+            };
+            for op_type in [op_type, 4] {
+                assert!(mm_push(
+                    idx,
+                    MemMapperNode {
+                        op_type,
+                        ..EMPTY_MM_NODE
+                    }
+                ));
+            }
+            let retry = op_type == 4;
+            assert_eq!(drain_mem_mapper(idx, |_| Err(ST_NO_MEMORY)), retry);
+            assert_eq!(mem_mappers()[idx].notification_pending, !retry);
+            if retry {
+                assert_eq!(mem_mappers()[idx].q_len, 2);
+                assert!(!drain_mem_mapper(idx, |_| Ok(true)));
+            } else {
+                assert_eq!(mem_mappers()[idx].failed_status, ST_NO_MEMORY);
+            }
+            assert_eq!(mem_mappers()[idx].q_len, 0);
+        }
         for (op_type, operand) in [(1, 2), (1, 3), (2, 2), (3, 4), (4, 4)] {
             let (mut h_virt, mut h_phys, mut h_semsurf) = (2, 3, 4);
             for (handle, class) in [
