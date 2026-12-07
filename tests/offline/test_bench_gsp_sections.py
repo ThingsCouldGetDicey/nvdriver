@@ -27,7 +27,7 @@ class ReviewRegressionTests(unittest.TestCase):
    with self.assertRaises(RuntimeError):mod.stage_harness(root,b'changed harness')
    self.assertEqual(example.read_bytes(),data)
 
- def test_failed_checkout_hook_leaves_no_registration(self):
+ def test_failed_checkout_hook_retains_uncertain_registration(self):
   with tempfile.TemporaryDirectory() as t:
    root=Path(t)/'repo';root.mkdir()
    subprocess.run(['git','init','-q',str(root)],check=True)
@@ -35,11 +35,12 @@ class ReviewRegressionTests(unittest.TestCase):
    hook=root/'.git/hooks/post-checkout';hook.write_text('#!/bin/sh\nexit 19\n');hook.chmod(0o755)
    owned=Path(t)/'owned'
    with patch.object(mod,'ROOT',root):
-    with self.assertRaises(subprocess.CalledProcessError), ExitStack() as stack:
+    with self.assertRaisesRegex(RuntimeError,'retain for recovery'), ExitStack() as stack:
      mod.private_worktree(stack,owned,'HEAD')
    listing=subprocess.check_output(['git','-C',str(root),'worktree','list','--porcelain'],text=True)
-   self.assertNotIn(str(owned),listing)
-   self.assertFalse(owned.exists())
+   self.assertIn(str(owned),listing)
+   self.assertTrue(owned.exists())
+   subprocess.run(['git','-C',str(root),'worktree','remove','--force',str(owned)],check=True)
 
  def test_success_cleanup_and_existing_path_refusal(self):
   with tempfile.TemporaryDirectory() as t:
@@ -79,3 +80,21 @@ class ReviewRegressionTests(unittest.TestCase):
     with mod.private_workspace() as d:
      with ExitStack() as stack:mod.private_worktree(stack,d/'source','HEAD')
     self.assertFalse(d.exists())
+
+ def test_replaced_registration_is_not_force_removed(self):
+  with tempfile.TemporaryDirectory() as t:
+   root=Path(t)/'repo';root.mkdir()
+   subprocess.run(['git','init','-q',str(root)],check=True)
+   subprocess.run(['git','-C',str(root),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','fixture'],check=True)
+   with patch.object(mod,'ROOT',root), patch.object(mod.tempfile,'tempdir',t):
+    with self.assertRaises(RuntimeError):
+     with mod.private_workspace() as d:
+      with ExitStack() as stack:
+       owned=mod.private_worktree(stack,d/'source','HEAD');moved=Path(t)/'moved'
+       subprocess.run(['git','-C',str(root),'worktree','move',str(owned),str(moved)],check=True)
+       subprocess.run(['git','-C',str(root),'worktree','add','--detach',str(owned),'HEAD'],check=True)
+       (owned/'foreign-change').write_text('must survive')
+    self.assertTrue(mod.registered_worktree(owned))
+    self.assertTrue(mod.registered_worktree(moved))
+    self.assertEqual((owned/'foreign-change').read_text(),'must survive')
+    for path in (owned,moved):subprocess.run(['git','-C',str(root),'worktree','remove','--force',str(path)],check=True)

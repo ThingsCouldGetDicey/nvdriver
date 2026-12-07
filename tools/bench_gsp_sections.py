@@ -59,18 +59,35 @@ def private_workspace():
   shutil.rmtree(d)
 
 
+def worktree_identity(path):
+ # The checkout inode and Git administrative directory jointly distinguish
+ # a replacement registration at the same path from the owned checkout.
+ if path.is_symlink() or not registered_worktree(path):
+  raise RuntimeError(f'worktree registration missing or rebound: {path}')
+ checkout=path.stat();gitfile=path/'.git';link=gitfile.stat()
+ gitdir=Path(subprocess.check_output(['git','-C',str(path),'rev-parse','--absolute-git-dir'],text=True).strip()).resolve(strict=True)
+ admin=gitdir.stat()
+ return (checkout.st_dev,checkout.st_ino,link.st_dev,link.st_ino,gitfile.read_bytes(),str(gitdir),admin.st_dev,admin.st_ino)
+
+
+def remove_owned_worktree(path,identity):
+ if worktree_identity(path)!=identity:
+  raise RuntimeError(f'worktree identity changed; retain {path}')
+ subprocess.run(['git','worktree','remove','--force',str(path)],cwd=ROOT,check=True)
+
+
 def private_worktree(stack,path,revision):
  if path.exists() or path.is_symlink() or registered_worktree(path):
   raise RuntimeError('private worktree path already exists')
  try:
   subprocess.run(['git','worktree','add','--detach',str(path),revision],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
  except BaseException:
-  # post-checkout can fail after Git has registered this exact unique path.
-  # Never prune or remove other worktrees to reconcile failed setup.
+  # A failed checkout hook may already have registered this unique private
+  # path. Without a recorded creation identity retain it for recovery.
   if registered_worktree(path):
-   subprocess.run(['git','worktree','remove','--force',str(path)],cwd=ROOT,check=True)
+   raise RuntimeError(f'failed checkout registered {path}; retain for recovery')
   raise
- stack.callback(subprocess.run,['git','worktree','remove','--force',str(path)],cwd=ROOT,check=True)
+ stack.callback(remove_owned_worktree,path,worktree_identity(path))
  return path
 
 
