@@ -18,10 +18,11 @@ def sha(x):return hashlib.sha256(x).hexdigest()
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip();cpu=min(os.sched_getaffinity(0));cases=[]
  with tempfile.TemporaryDirectory(prefix='nvdriver-mmu-bench-') as tmp:
-  d=Path(tmp);old=d/'baseline';target=d/'target';bins={}
+  d=Path(tmp);old=d/'baseline';bins={}
   subprocess.run(['git','worktree','add','--detach',str(old),base],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
   try:
    for name,src in [('baseline',old),('candidate',ROOT)]:
+    target=d/f'target-{name}'
     example=src/'src/nvidia/examples/bench_mmu_arena_zero.rs';example.parent.mkdir(exist_ok=True)
     if example.exists():raise RuntimeError('benchmark example path already exists')
     example.write_bytes(HARNESS.read_bytes())
