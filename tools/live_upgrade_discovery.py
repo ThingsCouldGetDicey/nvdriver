@@ -16,7 +16,8 @@ PACKAGES = ("pacman", "apt-get", "dnf", "zypper", "nixos-rebuild",
             "rpm-ostree", "bootc", "xbps-install", "apk", "emerge")
 MODULES = ("nvidia", "nvidia_modeset", "nvidia_drm", "nvidia_uvm",
            "nvidia_peermem", "nvidia_rs", "nvidia_rs_modeset",
-           "nvidia_rs_drm", "nvidia_rs_modeset_bridge", "nvidia_rs_peermem")
+           "nvidia_rs_drm", "nvidia_rs_modeset_bridge", "nvidia_rs_uvm_bridge",
+           "nvidia_rs_peermem")
 DRM = re.compile(r"(?:card\d+|renderD\d+)\Z")
 GPU_FD = re.compile(r"^/dev/(?:dri/|nvidia(?:-rs|[-0-9]|ctl|$))")
 

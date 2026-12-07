@@ -54,8 +54,9 @@ activation, not ordinary installation. Kernel upgrades are a separate problem.
    client processes and unsaved-state fixtures. Commit only after validation.
 5. **Recovery:** durable intent journal before each externally visible
    action, independent observation after interruption, no blind replay.
-   Restore the old generation and session if feasible; report
-   RECOVERY_REQUIRED when rollback cannot be proved. The reference model
+   Restore the old generation and session if feasible. Unverified rollback
+   remains ROLLBACK_REQUIRED; a recorded RECOVERY_FAILED event enters
+   the terminal RECOVERY_REQUIRED phase. The reference model
    is now backed by an optional persistent journal; no live executor exists.
 
 ## Qualification
@@ -79,7 +80,8 @@ the active production GPU or bypass AGENTS.md hardware rules.
 
 - `tools/live_upgrade_transaction.py`: strict transition and evidence gates.
 - `tools/live_upgrade_journal.py`: exclusive journal creation, SQLite rollback
-  journal and FULL synchronous commit, expected-revision checks, ordered
+  journal and EXTRA synchronous commit (including rollback-journal unlink
+  directory sync in DELETE mode), expected-revision checks, ordered
   history validation, and recovery classification. Reopen does not replay
   external operations. A nonterminal phase after interruption requires
   independent observation. The SQLite journal is not a global GPU transaction
@@ -94,7 +96,8 @@ the active production GPU or bypass AGENTS.md hardware rules.
 
 - `tools/live_upgrade_discovery.py`: read-only Linux discovery of distribution,
   package-command presence, session hints, init, lockdown, NVIDIA module
-  holders/refcounts, PCI display/accelerator ownership and IOMMU group hints,
+  holders/refcounts, NVIDIA-only PCI display/accelerator ownership and
+  IOMMU group hints (not a complete hybrid-system PCI inventory),
   DRM node and connector ownership, and candidate GPU/DMA-BUF descriptors.
   Match known character-device major/minor identities for visible descriptors
   at alternate paths using metadata only (no GPU opens or ioctls). Missing
@@ -130,8 +133,11 @@ the active production GPU or bypass AGENTS.md hardware rules.
   These hashes are integrity labels, not signed evidence. The synthetic
   fixture can model a Wayland connection, display state, GPU context,
   buffer and unsaved application state, but cannot recover actual objects.
-  A real adapter needs an independently observed inventory and functional
-  probe, as well as the outstanding real activation and recovery gates.
+  A real adapter must independently establish inventory completeness; the
+  model trusts the supplied completeness flag and compares relative to the
+  supplied baseline. A matching digest does not prove that all clients and
+  resources were observed. Independent functional probes and the outstanding
+  real activation and recovery gates are also required.
 
 Run discovery without privilege escalation, module access or service changes:
 

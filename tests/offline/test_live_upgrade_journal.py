@@ -30,6 +30,15 @@ class JournalTests(unittest.TestCase):
     def create(self, checks=CHECKS):
         return Journal(self.path, create=True, environment=ENV, preflight=checks)
 
+    def test_delete_journal_uses_extra_sync_on_create_and_reopen(self):
+        with self.create() as j:
+            self.assertEqual(j.db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+            self.assertEqual(j.db.execute("PRAGMA synchronous").fetchone()[0], 3)
+            j.append(0, E.BEGIN_QUIESCE, ALL)
+        with Journal(self.path) as j:
+            self.assertEqual(j.db.execute("PRAGMA synchronous").fetchone()[0], 3)
+            self.assertEqual(j.snapshot()[0], 1)
+
     def test_each_boundary_persisted_and_recovery_requires_observation(self):
         with self.create() as j:
             self.assertEqual(j.recovery_status()["action"], "staged_no_effect")

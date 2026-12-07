@@ -44,7 +44,7 @@ def validate_binding(binding):
 
 
 class Journal:
-    """One local SQLite file per transaction, rollback journal + synchronous FULL.
+    """One local SQLite file per transaction, rollback journal + synchronous EXTRA.
 
     Each append is serialized using BEGIN IMMEDIATE and checks the expected
     revision. Never automatically replay external effects after interruption.
@@ -68,9 +68,11 @@ class Journal:
         self.db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True,
                                   isolation_level=None, timeout=0)
         try:
-            self.db.execute("PRAGMA synchronous=FULL")
+            self.db.execute("PRAGMA synchronous=EXTRA")
             if self.db.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
                 raise ValueError("unsupported journal mode")
+            if self.db.execute("PRAGMA synchronous").fetchone()[0] != 3:
+                raise ValueError("SQLite EXTRA synchronous mode unavailable")
             if create:
                 self.db.execute("BEGIN IMMEDIATE")
                 self.db.execute("CREATE TABLE header (id INTEGER PRIMARY KEY CHECK(id=1), "
