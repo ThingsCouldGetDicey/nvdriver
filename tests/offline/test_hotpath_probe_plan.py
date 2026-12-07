@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 import unittest
 import hashlib
+import json
 import tempfile
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('probe',Path(__file__).resolve().parents[2]/'tools/hotpath_probe_plan.py')
@@ -52,3 +53,24 @@ class ProbePlanTests(unittest.TestCase):
                 symbols,digest=p.module_snapshot(module)
             self.assertEqual(symbols,'0001 T nv_rs_rmapi_ioctl')
             self.assertEqual(digest,hashlib.sha256(b'old module').hexdigest())
+
+    def test_complete_plan_and_no_clobber(self):
+        with tempfile.TemporaryDirectory() as t:
+            out=Path(t)/'output';script='probe\n';plan={'script_sha256':hashlib.sha256(script.encode()).hexdigest()}
+            p.publish_plan(out,plan,script)
+            self.assertEqual(json.loads((out/'plan.json').read_text()),plan)
+            self.assertEqual((out/'hotpaths.bt').read_text(),script)
+            self.assertFalse((out/'INCOMPLETE').exists())
+            with self.assertRaises(FileExistsError):p.publish_plan(out,plan,script)
+
+    def test_interruption_before_script_publication_is_marked(self):
+        with tempfile.TemporaryDirectory() as t:
+            out=Path(t)/'output';script='probe\n';plan={'script_sha256':hashlib.sha256(script.encode()).hexdigest()}
+            real=p.os.link
+            def fail_script(src,dst):
+                if Path(dst).name=='hotpaths.bt':raise OSError('interrupted')
+                real(src,dst)
+            with patch.object(p.os,'link',side_effect=fail_script):
+                with self.assertRaises(OSError):p.publish_plan(out,plan,script)
+            self.assertTrue((out/'INCOMPLETE').exists())
+            self.assertFalse((out/'hotpaths.bt').exists())

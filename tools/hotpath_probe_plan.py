@@ -9,6 +9,7 @@ include scheduling/waits and overlap; never sum them as total driver cost.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -93,6 +94,36 @@ def module_snapshot(module):
         return raw, digest
 
 
+def publish_plan(out, plan, script):
+    if plan['script_sha256'] != hashlib.sha256(script.encode()).hexdigest():
+        raise ValueError('script digest mismatch')
+    # Reserve the destination exclusively. A durable incomplete marker remains
+    # until both fully serialized artifacts have been published; publish the
+    # manifest first, so a failed run cannot expose a script without a plan.
+    out.mkdir(parents=True, exist_ok=False)
+    marker = out / 'INCOMPLETE'
+    with marker.open('x') as f:
+        f.write('Incomplete; do not run any probe from this directory.\n')
+        f.flush()
+        os.fsync(f.fileno())
+    with tempfile.TemporaryDirectory(prefix='.staging-', dir=out) as tmp:
+        staged = Path(tmp)
+        for name, data in (('plan.json', json.dumps(plan, indent=2)+'\n'), ('hotpaths.bt', script)):
+            with (staged/name).open('x') as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        os.link(staged/'plan.json', out/'plan.json')
+        os.link(staged/'hotpaths.bt', out/'hotpaths.bt')
+    dfd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+        marker.unlink()
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('module', type=Path)
@@ -104,12 +135,10 @@ def main():
     raw, digest = module_snapshot(a.module)
     plan = resolve(raw)
     script = program(plan, a.seconds)
-    a.out.mkdir(parents=True, exist_ok=False)
-    (a.out / 'hotpaths.bt').write_text(script)
     plan.update(schema=1, module_sha256=digest,
                 script_sha256=hashlib.sha256(script.encode()).hexdigest(), duration_s=a.seconds,
                 scope='Offline symbol plan only; check exact loaded module identity, probe availability and losses on a dedicated test host. Wrapper lock timing excludes direct mutex callers. UVM lookup is not DMA engine time. RPC latency includes firmware waits; overlapping inclusive spans cannot be summed.')
-    (a.out / 'plan.json').write_text(json.dumps(plan, indent=2)+'\n')
+    publish_plan(a.out, plan, script)
     print(json.dumps(plan, indent=2))
     return 0
 
