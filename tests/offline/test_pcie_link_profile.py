@@ -95,6 +95,17 @@ class LinkProfileTest(unittest.TestCase):
         self.assertEqual(sample["monotonic_start_s"], 100.1)
         self.assertEqual(sample["monotonic_end_s"], 100.12)
 
+    def test_clock_domain_hash_and_missing_identity(self):
+        import hashlib
+        boot = self.root / "boot_id"
+        boot.write_text("ephemeral-fixture\n")
+        report = probe.profile(self.gpu.name, 1, .25, self.root, boot_id_path=boot)
+        self.assertEqual(report["boot_id_sha256"], hashlib.sha256(b"ephemeral-fixture").hexdigest())
+        self.assertNotIn("ephemeral-fixture", str(report))
+        boot.unlink()
+        report = probe.profile(self.gpu.name, 1, .25, self.root, boot_id_path=boot)
+        self.assertIsNone(report["boot_id_sha256"])
+
     def test_invalid_input(self):
         for name in ("../01:00.0", "01:00.0", "0000:01:00.8"):
             with self.assertRaises(ValueError):

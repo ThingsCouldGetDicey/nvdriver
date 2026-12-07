@@ -3,6 +3,7 @@
 """Sample PCIe link state without changing it. Run beside a transfer benchmark."""
 import argparse
 import datetime
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -67,12 +68,15 @@ def sample_link(path):
 
 
 def profile(bdf, count, interval, sysfs=Path("/sys"), *, clock=time.monotonic,
-            sleep=time.sleep):
+            sleep=time.sleep, boot_id_path=Path("/proc/sys/kernel/random/boot_id")):
     if count < 1 or not math.isfinite(interval) or interval <= 0:
         raise ValueError("samples and interval must be positive; interval must be finite")
     paths = pci_path(sysfs, bdf)
     if not paths or paths[0].name.lower() != bdf.lower():
         raise ValueError("PCI endpoint identity could not be resolved")
+    # Ephemeral per-boot clock domain, not a persistent host identifier.
+    boot_id = read_attr(boot_id_path)
+    boot_hash = hashlib.sha256(boot_id.encode("ascii")).hexdigest() if boot_id else None
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
     t0 = clock()
     samples = []
@@ -92,7 +96,8 @@ def profile(bdf, count, interval, sysfs=Path("/sys"), *, clock=time.monotonic,
                         "all_path_links_known": len(known) == len(observed),
                         "links": links})
     return {
-        "schema": 2, "started_utc": started, "clock": "time.monotonic (same host only)", "endpoint": bdf.lower(),
+        "schema": 2, "started_utc": started, "clock": "time.monotonic (same host only)",
+        "boot_id_sha256": boot_hash, "endpoint": bdf.lower(),
         "interval_s": interval, "samples": samples,
         "scope": "Read-only sysfs observations; link rates are encoded upper bounds, "
                  "not measured DMA bandwidth. Unknown, inaccessible, or unsupported "
