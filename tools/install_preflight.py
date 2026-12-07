@@ -141,7 +141,7 @@ def firmware_inventory(firmware_root):
             entries, state = directory_entries(version)
             visibility[version.relative_to(firmware_root).as_posix()] = state
             for entry in entries:
-                if family == "nvidia" and entry.name == "gsp":
+                if family == "nvidia" and entry.name in ("gsp", "sec2"):
                     # linux-firmware chipset layout, e.g.
                     # nvidia/ga102/gsp/gsp-535.113.01.bin. Also inventory
                     # the boot microcode emitted by extract_gsp_boot_ucode.py.
@@ -299,7 +299,7 @@ def collect(release, output, sys_root=Path("/sys"),
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kernel-release", default=os.environ.get("KERNEL_UNAME") or platform.release())
+    parser.add_argument("--kernel-release", default=os.environ.get("KERNEL_UNAME", platform.release()))
     parser.add_argument("--kernel-output",
                         help="Prepared kernel build tree; defaults to Makefile-style environment or /lib/modules/<release>/build")
     args = parser.parse_args(argv)

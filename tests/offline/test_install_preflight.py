@@ -195,6 +195,24 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual({f["file"] for f in report["files"]}, expected)
         self.assertEqual(report["visibility"]["nvidia/gb202/gsp"], "visible")
 
+    def test_sec2_firmware_layout_preserves_filters(self):
+        expected = {"nvidia/ad102/sec2/scrubber-580.bin", "nvidia/ad102/sec2/scrubber-620.bin.zst"}
+        for name in expected | {"nvidia/ad102/sec2/unrelated.bin", "nvidia/ad102/sec2/README", "nvidia/ad102/sec2/scrubber-invalid.txt"}:
+            self.put(self.fw, name)
+        report = self.report()["firmware"]
+        self.assertEqual({f["file"] for f in report["files"]}, expected)
+        self.assertEqual(report["visibility"]["nvidia/ad102/sec2"], "visible")
+
+    def test_kernel_uname_explicit_empty_is_not_replaced(self):
+        for value, expected in [(None, "6.12-running"), ("", ""), ("6.12-target", "6.12-target")]:
+            env = {} if value is None else {"KERNEL_UNAME": value}
+            with mock.patch.dict(preflight.os.environ, env, clear=True), \
+                    mock.patch.object(preflight.platform, "release", return_value="6.12-running"), \
+                    mock.patch.object(preflight, "collect", return_value={}) as collect, \
+                    mock.patch("builtins.print"):
+                preflight.main([])
+            collect.assert_called_once_with(expected, Path(f"/lib/modules/{expected}/build"))
+
     def test_kernel_release_fields_are_reported_verbatim(self):
         self.prepared()
         self.put(self.build, "include/config/kernel.release", "6.12-fixture-buildhost")
