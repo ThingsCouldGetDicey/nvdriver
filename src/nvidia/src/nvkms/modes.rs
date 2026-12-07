@@ -573,7 +573,6 @@ struct ModeSelector {
     seen_lo: [u32; 48],
     seen_hi: [u32; 48],
     seen_len: usize,
-    matched: Option<NvkmsModeTiming>,
 }
 
 impl ModeSelector {
@@ -587,18 +586,17 @@ impl ModeSelector {
             seen_lo: [core::hint::black_box(0u32); 48],
             seen_hi: [core::hint::black_box(0u32); 48],
             seen_len: 0,
-            matched: None,
         }
     }
 
-    fn offer(&mut self, mode: NvkmsModeTiming) {
+    fn offer(&mut self, mode: NvkmsModeTiming, out: &mut NvkmsModeTiming) -> bool {
         let key = mode_timing_hash(&mode);
         let lo = key as u32;
         let hi = (key >> 32) as u32;
         let mut i = 0;
         while i < self.seen_len {
             if self.seen_lo[i] == lo && self.seen_hi[i] == hi {
-                return;
+                return false;
             }
             i += 1;
         }
@@ -607,10 +605,12 @@ impl ModeSelector {
             self.seen_hi[self.seen_len] = hi;
             self.seen_len += 1;
         }
-        if self.count == self.target_index {
-            self.matched = Some(mode);
-        }
+        let selected = self.count == self.target_index;
         self.count += 1;
+        if selected {
+            *out = mode;
+        }
+        selected
     }
 }
 
@@ -625,9 +625,20 @@ pub fn validate_mode_index_from_edid(
     mode_index: u32,
     out: &mut NvkmsModeTiming,
 ) -> i32 {
+    // The fallback list is fixed and its five timings are distinct.
+    fn fallback(index: u32, out: &mut NvkmsModeTiming) -> i32 {
+        if let Some(mode) = FALLBACK_MODES.get(index as usize) {
+            *out = *mode;
+            0
+        } else {
+            1
+        }
+    }
+    if !edid_base_block_valid(edid) {
+        return fallback(mode_index, out);
+    }
     let mut sel = ModeSelector::new(mode_index);
-
-    if edid_base_block_valid(edid) {
+    {
         let w_mm = (edid[21] as u32) * 10;
         let h_mm = (edid[22] as u32) * 10;
 
@@ -636,7 +647,9 @@ pub fn validate_mode_index_from_edid(
         while slot < 4 {
             let off = 54 + slot * 18;
             if let Some(m) = parse_dtd(&edid[off..off + 18], w_mm, h_mm, slot == 0) {
-                sel.offer(m);
+                if sel.offer(m, out) {
+                    return 0;
+                }
             }
             slot += 1;
         }
@@ -671,7 +684,9 @@ pub fn validate_mode_index_from_edid(
                             // CTA-861-G: 1..=64 mask bit 7 (native flag); 129..=192 also mask bit 7.
                             let vic = if (svd & 0x7f) <= 64 { svd & 0x7f } else { svd };
                             if let Some(m) = cta_vic_timing(vic, w_mm, h_mm) {
-                                sel.offer(m);
+                                if sel.offer(m, out) {
+                                    return 0;
+                                }
                             }
                             j += 1;
                         }
@@ -682,7 +697,9 @@ pub fn validate_mode_index_from_edid(
                 let mut dtd_off = dtd_start;
                 while dtd_off >= 4 && dtd_off + 18 <= 127 {
                     if let Some(m) = parse_dtd(&blk[dtd_off..dtd_off + 18], w_mm, h_mm, false) {
-                        sel.offer(m);
+                        if sel.offer(m, out) {
+                            return 0;
+                        }
                     }
                     dtd_off += 18;
                 }
@@ -705,7 +722,9 @@ pub fn validate_mode_index_from_edid(
                 };
                 let refresh = ((b1 & 0x3f) as u32) + 60;
                 if let Some(m) = synthesize_standard_timing(h, v, refresh, w_mm, h_mm) {
-                    sel.offer(m);
+                    if sel.offer(m, out) {
+                        return 0;
+                    }
                 }
             }
             st += 1;
@@ -713,30 +732,26 @@ pub fn validate_mode_index_from_edid(
 
         // 4. Established Timings (bytes 35..37).
         if (edid[36] & 0x08) != 0 {
-            sel.offer(FALLBACK_MODES[2]); // 1024x768@60
+            if sel.offer(FALLBACK_MODES[2], out) {
+                return 0;
+            } // 1024x768@60
         }
         if (edid[35] & 0x01) != 0 {
-            sel.offer(FALLBACK_MODES[3]); // 800x600@60
+            if sel.offer(FALLBACK_MODES[3], out) {
+                return 0;
+            } // 800x600@60
         }
         if (edid[35] & 0x20) != 0 {
-            sel.offer(FALLBACK_MODES[4]); // 640x480@60
+            if sel.offer(FALLBACK_MODES[4], out) {
+                return 0;
+            } // 640x480@60
         }
     }
 
     if sel.count == 0 {
-        let mut i = 0;
-        while i < FALLBACK_MODES.len() {
-            sel.offer(FALLBACK_MODES[i]);
-            i += 1;
-        }
+        return fallback(mode_index, out);
     }
-
-    if let Some(mode) = sel.matched {
-        *out = mode;
-        0
-    } else {
-        1
-    }
+    1
 }
 
 /// Extracts monitor name string (EDID descriptor tag `0xfc`) into `out_name`.
@@ -890,11 +905,12 @@ mod tests {
         let mut m62 = m60;
         m62.pixel_clock_khz = 153_450;
         m62.refresh_mhz = compute_refresh_mhz(m62.pixel_clock_khz, m62.htotal, m62.vtotal);
-        sel.offer(m60);
-        sel.offer(m60); // exact duplicate -> suppressed
-        sel.offer(m62); // distinct 62Hz -> preserved at index 1
+        let mut selected = NvkmsModeTiming::default();
+        assert!(!sel.offer(m60, &mut selected));
+        assert!(!sel.offer(m60, &mut selected)); // exact duplicate -> suppressed
+        assert!(sel.offer(m62, &mut selected)); // distinct 62Hz -> preserved at index 1
         assert_eq!(sel.count, 2);
-        assert_eq!(sel.matched.unwrap().pixel_clock_khz, 153_450);
+        assert_eq!(selected.pixel_clock_khz, 153_450);
 
         // 2. Interlaced 1080i DTD (540 field lines) normalizes to 1080 frame lines.
         let dtd_1080i: [u8; 18] = [
