@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import shutil
+import tempfile
 
 TARGETS = {
     'rmapi_ioctl': r'nv_rs_rmapi_ioctl',
@@ -54,23 +56,23 @@ def program(plan, seconds):
         blocks.append(f'''kprobe:nvidia_rs:{symbol}
 {{
     @entered["{label}"] = count();
-    if (@depth_{label}[tid] == 0) {{ @start_{label}[tid] = nsecs; }}
+    if (@depth_{label}[tid(init)] == 0) {{ @start_{label}[tid(init)] = nsecs; }}
     else {{ @nested["{label}"] = count(); }}
-    @depth_{label}[tid] = @depth_{label}[tid] + 1;
+    @depth_{label}[tid(init)] = @depth_{label}[tid(init)] + 1;
 }}
 kretprobe:nvidia_rs:{symbol}
 {{
     @returned["{label}"] = count();
-    if (@depth_{label}[tid] == 0) {{ @unmatched["{label}"] = count(); }}
+    if (@depth_{label}[tid(init)] == 0) {{ @unmatched["{label}"] = count(); }}
     else {{
-        @depth_{label}[tid] = @depth_{label}[tid] - 1;
-        if (@depth_{label}[tid] == 0) {{
-            $delta = nsecs - @start_{label}[tid];
+        @depth_{label}[tid(init)] = @depth_{label}[tid(init)] - 1;
+        if (@depth_{label}[tid(init)] == 0) {{
+            $delta = nsecs - @start_{label}[tid(init)];
             @wall_ns["{label}"] = hist($delta);
             @total_wall_ns["{label}"] = sum($delta);
             @completed_outer["{label}"] = count();
-            delete(@start_{label}, tid);
-            delete(@depth_{label}, tid);
+            delete(@start_{label}, tid(init));
+            delete(@depth_{label}, tid(init));
         }}
     }}
 }}''')
@@ -78,6 +80,17 @@ kretprobe:nvidia_rs:{symbol}
     # Do not print thread identifiers or in-progress timestamps.
     blocks.append('END {\n' + '\n'.join(f'    clear(@start_{label}); clear(@depth_{label});' for label in plan['targets']) + '\n}')
     return '\n\n'.join(blocks) + '\n'
+
+
+def module_snapshot(module):
+    # Bind symbol extraction to the exact same private bytes as the digest.
+    # A replacement of the original path cannot change either observation.
+    with tempfile.TemporaryDirectory(prefix='nvdriver-probe-plan-') as tmp:
+        snapshot = Path(tmp) / 'nvidia_rs.ko'
+        shutil.copyfile(module, snapshot)
+        digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+        raw = subprocess.check_output(['nm', '--defined-only', str(snapshot)], text=True)
+        return raw, digest
 
 
 def main():
@@ -88,12 +101,12 @@ def main():
     a = p.parse_args()
     if a.module.name != 'nvidia_rs.ko':
         p.error('expected an uncompressed nvidia_rs.ko')
-    raw = subprocess.check_output(['nm', '--defined-only', str(a.module)], text=True)
+    raw, digest = module_snapshot(a.module)
     plan = resolve(raw)
     script = program(plan, a.seconds)
     a.out.mkdir(parents=True, exist_ok=False)
     (a.out / 'hotpaths.bt').write_text(script)
-    plan.update(schema=1, module_sha256=hashlib.sha256(a.module.read_bytes()).hexdigest(),
+    plan.update(schema=1, module_sha256=digest,
                 script_sha256=hashlib.sha256(script.encode()).hexdigest(), duration_s=a.seconds,
                 scope='Offline symbol plan only; check exact loaded module identity, probe availability and losses on a dedicated test host. Wrapper lock timing excludes direct mutex callers. UVM lookup is not DMA engine time. RPC latency includes firmware waits; overlapping inclusive spans cannot be summed.')
     (a.out / 'plan.json').write_text(json.dumps(plan, indent=2)+'\n')

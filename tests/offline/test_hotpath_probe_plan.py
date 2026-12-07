@@ -1,6 +1,9 @@
 import importlib.util
 from pathlib import Path
 import unittest
+import hashlib
+import tempfile
+from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('probe',Path(__file__).resolve().parents[2]/'tools/hotpath_probe_plan.py')
 p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
 
@@ -27,3 +30,25 @@ class ProbePlanTests(unittest.TestCase):
             with self.assertRaises(ValueError):p.program(plan,n)
         plan['targets']['rmapi_ioctl']='*'
         with self.assertRaises(ValueError):p.program(plan,30)
+
+    def test_namespace_independent_thread_keys(self):
+        script=p.program(p.resolve('0001 T nv_rs_rmapi_ioctl'),30)
+        self.assertIn('@depth_rmapi_ioctl[tid(init)]',script)
+        self.assertIn('delete(@start_rmapi_ioctl, tid(init))',script)
+        self.assertNotIn('[tid]',script)
+        self.assertNotIn(', tid)',script)
+
+    def test_hash_and_symbols_use_same_private_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module=Path(tmp)/'nvidia_rs.ko'
+            module.write_bytes(b'old module')
+            def nm(args, **kwargs):
+                snapshot=Path(args[-1])
+                self.assertNotEqual(snapshot,module)
+                self.assertEqual(snapshot.read_bytes(),b'old module')
+                module.write_bytes(b'new module')
+                return '0001 T nv_rs_rmapi_ioctl'
+            with patch.object(p.subprocess,'check_output',side_effect=nm):
+                symbols,digest=p.module_snapshot(module)
+            self.assertEqual(symbols,'0001 T nv_rs_rmapi_ioctl')
+            self.assertEqual(digest,hashlib.sha256(b'old module').hexdigest())
