@@ -5,6 +5,7 @@ The journal's evidence is synthetic; it is never permission to activate a GPU.
 """
 from dataclasses import dataclass, field, fields
 import hashlib
+import uuid
 from live_upgrade_artifacts import verify_manifest
 from live_upgrade_journal import Journal, encode, TERMINAL
 from live_upgrade_resources import Client, Resource, Inventory, validated_fingerprint
@@ -19,12 +20,12 @@ def generation_binding(old_root, old, new_root, new, kernel):
             "kernel_release": kernel}
 
 
-def create_simulation(path, old_root, old, new_root, new, kernel, *, fixture=None):
-    fixture = Fixture() if fixture is None else fixture
+def create_simulation(path, old_root, old, new_root, new, kernel, *, fixture):
     if type(fixture) is not Fixture or not fixture.evidence().old_identity_and_session_restored:
         raise ValueError("intact simulation fixture required")
     binding = generation_binding(old_root, old, new_root, new, kernel)
     binding["session_sha256"] = validated_fingerprint(fixture.inventory)
+    binding["simulation_id"] = fixture.simulation_id
     # Explicit simulation-only labels. No host discovery values feed these
     # synthetic preflight flags or a production adapter.
     env = Environment("linux", kernel, kernel, "simulation", "simulation",
@@ -54,6 +55,7 @@ class Fixture:
     session_restored: bool = True
     inventory: Inventory = field(default_factory=sample_inventory)
     functional_probe_passed: bool = True
+    simulation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def evidence(self, expected_sha256=None):
         # The default is only useful for checking an initial synthetic fixture.
@@ -108,10 +110,12 @@ def run_simulation(journal, fixture, old_root, old, new_root, new, kernel,
     binding = journal.generation_binding()
     if binding is None or "session_sha256" not in binding:
         raise ValueError("generation binding mismatch: session-bound simulation required")
+    if binding.get("simulation_id") is None or fixture.simulation_id != binding["simulation_id"]:
+        raise ValueError("simulation instance binding mismatch")
     expected = binding["session_sha256"]
     if not fixture.evidence(expected).old_identity_and_session_restored:
         raise ValueError("fixture must start from intact bound old generation")
-    generations = {k: v for k, v in binding.items() if k != "session_sha256"}
+    generations = {k: v for k, v in binding.items() if k not in ("session_sha256", "simulation_id")}
     if generation_binding(old_root, old, new_root, new, kernel) != generations:
         raise ValueError("generation binding mismatch")
     for seq, event in enumerate(CHAIN):
@@ -142,6 +146,8 @@ def reconcile_simulation(journal, fixture):
     binding = journal.generation_binding()
     if binding is None or "session_sha256" not in binding:
         raise ValueError("bound simulation journal required")
+    if binding.get("simulation_id") is None or fixture.simulation_id != binding["simulation_id"]:
+        raise ValueError("simulation instance binding mismatch")
     expected = binding["session_sha256"]
     revision, state = journal.snapshot()
     if state.phase in TERMINAL:

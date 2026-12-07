@@ -196,3 +196,5 @@ session is not session-preserving migration.
 
 No proprietary driver logic, private ABI assumptions or performance claims.
 The contribution does not change existing driver execution or installer code.
+
+Version-4 simulation journals bind a caller-provided fixture’s unique simulation ID as well as the generation and inventory digests. A different default fixture cannot close an interrupted transaction. An independent synthetic observation must identify the same simulation instance; the ID is a correlation label, not authentication or physical proof. Versions 1–3 remain readable but cannot drive instance-bound simulation transitions or reconciliation.
