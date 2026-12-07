@@ -143,7 +143,13 @@ def compare(manifest):
         if not values:
             blockers.append(f"{key}: no completed pairs")
             continue
-        med = statistics.median(values)
+        ordered = sorted(values)
+        mid = len(ordered) // 2
+        # All ratios are finite and positive. Difference-first averaging
+        # avoids overflowing when the two middle ratios are near float max.
+        med = ordered[mid] if len(ordered) % 2 else (
+            ordered[mid - 1] + (ordered[mid] - ordered[mid - 1]) / 2
+        )
         # A ratio below 1 means worse in either direction. Report all adverse
         # pairs and require a majority improvement for a positive claim.
         threshold = 1 - tolerance / 100
@@ -169,9 +175,10 @@ def main():
     args = parser.parse_args()
     try:
         result = compare(json.loads(args.manifest.read_text()))
+        serialized = json.dumps(result, indent=2, allow_nan=False)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
-    print(json.dumps(result, indent=2, allow_nan=False))
+    print(serialized)
     return 0 if result["passes_declared_checks"] else 1
 
 

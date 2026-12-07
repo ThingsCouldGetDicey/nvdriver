@@ -92,6 +92,22 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "revision mismatch"):
             p.compare(f)
 
+    def test_even_count_median_remains_serializable(self):
+        import json
+        f = fixture()
+        extra = copy.deepcopy(f["pairs"][-1])
+        extra.update(id="5", order="candidate-first")
+        extra["stock"]["artifact_sha256"] = f"{10:064x}"
+        extra["candidate"]["artifact_sha256"] = f"{11:064x}"
+        f["pairs"].append(extra)
+        f["required_metrics"] = ["throughput"]
+        for pair in f["pairs"]:
+            pair["stock"]["metrics"] = {"throughput": 1.0}
+            pair["candidate"]["metrics"] = {"throughput": 1e308}
+        out = p.compare(f)
+        self.assertEqual(out["metrics"]["throughput"]["median_ratio"], 1e308)
+        json.dumps(out, allow_nan=False)
+
     def test_general_workload(self):
         f = fixture()
         f["required_metrics"] = ["throughput", "energy_j"]

@@ -1,6 +1,6 @@
 # Matched performance evidence
 
-`tools/compare_performance_evidence.py manifest.json` evaluates **caller-provided** captures; it does not run a GPU benchmark, verify artifact contents, attest hardware identity, or establish whole-driver superiority. Keep raw capture files and their SHA256 digests outside the comparison manifest. Use actual same-GPU stock and candidate captures. A simulator cannot establish physical performance.
+`python3 tools/compare_performance_evidence.py manifest.json` evaluates **caller-provided** captures; it does not run a GPU benchmark, verify artifact contents, attest hardware identity, or establish whole-driver superiority. Keep raw capture files outside the comparison manifest, and include each file's SHA256 digest in its capture object's `artifact_sha256` field. Use actual same-GPU stock and candidate captures. A simulator cannot establish physical performance.
 
 ## Capture contract (schema 1)
 
