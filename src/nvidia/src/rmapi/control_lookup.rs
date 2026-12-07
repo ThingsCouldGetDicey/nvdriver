@@ -45,8 +45,14 @@ static BY_ID: [u16; SLOTS] = index_by_id();
 #[inline]
 pub(super) fn first_by_id(cmd: u32) -> Option<&'static ControlMethod> {
     // Preserve the cheapest early-hit path of the old linear search.
-    if let Some(method) = METHODS.iter().take(8).find(|method| method.id == cmd) {
-        return Some(method);
+    // Keep the first eight entries on a predictable, compact loop.
+    let mut i = 0;
+    while i < N.min(8) {
+        let method = &METHODS[i];
+        if method.id == cmd {
+            return Some(method);
+        }
+        i += 1;
     }
     let mut pos = bucket(cmd);
     // The immutable table is never full, so an absent key always finds an empty slot.
