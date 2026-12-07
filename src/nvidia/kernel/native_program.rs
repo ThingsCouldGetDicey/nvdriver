@@ -97,21 +97,33 @@ fn qmd(vm: &mut SmallVm, binding: Validated, payload: NonZeroU32) -> Result<(), 
     write_words(vm, Role::Qmd, &words)
 }
 fn write_words(vm: &mut SmallVm, role: Role, words: &[u32]) -> Result<(), Error> {
-    // The VM is unpublished. Batch contiguous words without changing their
-    // little-endian representation or the write/sync failure boundary of
-    // the enclosing preparation. Limit the temporary to one cache line.
+    // These are initialized CPU words in an unpublished VM. On little-endian
+    // targets their bytes already have the required representation: borrow
+    // them directly instead of generating an unnecessary serialization copy.
+    // Retain the previous bounded write sizes and ordering on every target.
+    #[cfg(target_endian = "big")]
     let mut encoded = [core::hint::black_box(0u32); 16];
     for (index, chunk) in words.chunks(16).enumerate() {
-        for (i, word) in chunk.iter().enumerate() {
-            // SAFETY: i < chunk.len() <= encoded.len(), and the stack array
-            // is aligned and initialized. Volatile word stores prohibit LLVM
-            // from lowering this loop to a forbidden external memcpy.
-            unsafe { core::ptr::write_volatile(encoded.as_mut_ptr().add(i), word.to_le()) };
-        }
-        // SAFETY: the initialized u32 array has no padding; expose only the
-        // bytes written above. Its storage outlives the synchronous write.
-        let bytes =
-            unsafe { core::slice::from_raw_parts(encoded.as_ptr().cast::<u8>(), chunk.len() * 4) };
+        #[cfg(target_endian = "little")]
+        let source = chunk;
+        #[cfg(target_endian = "big")]
+        let source = {
+            for (i, word) in chunk.iter().enumerate() {
+                // SAFETY: i < chunk.len() <= encoded.len(). Volatile stores
+                // prevent lowering the conversion into external memcpy.
+                unsafe { core::ptr::write_volatile(encoded.as_mut_ptr().add(i), word.to_le()) };
+            }
+            &encoded[..chunk.len()]
+        };
+        // SAFETY: initialized u32 values contain no padding. The shared byte
+        // view borrows the same storage, with exactly four bytes per word;
+        // write_buffer reads it synchronously and does not retain the pointer.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                source.as_ptr().cast::<u8>(),
+                core::mem::size_of_val(source),
+            )
+        };
         vm.write_buffer(role, (index * 64) as u64, bytes)?;
     }
     Ok(())
