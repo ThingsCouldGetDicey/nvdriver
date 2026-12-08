@@ -14,7 +14,9 @@ class ReviewRegressionTests(unittest.TestCase):
   # not inherit developer hooks, signing, or injected configuration.
   env=patch.dict(os.environ,{'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_COUNT':'0'})
   env.start();self.addCleanup(env.stop)
-  os.environ.pop('GIT_CONFIG_PARAMETERS',None)
+  for name in subprocess.check_output(['git','rev-parse','--local-env-vars'],text=True).splitlines():
+   os.environ.pop(name,None)
+  os.environ['GIT_CONFIG_COUNT']='0'
 
  def init_fixture(self,root):
   root.mkdir()
