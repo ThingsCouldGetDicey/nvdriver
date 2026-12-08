@@ -10984,18 +10984,24 @@ pub(in crate::rmapi) mod pr10_tests {
     };
     use alloc::vec;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(in crate::rmapi) enum TestOp {
-        UnmapSpace(u32, u64, u64, u64, u64),
-        FreePages(OsToken),
+    mod mem_mapper_tests {
+        include!("mem_mapper_tests.rs");
     }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum DmaCleanupEvent {
+        Unmap(u32, u64, u64, u64, u64),
+        Free(OsToken),
+    }
+
+    type DmaCleanupLog = std::rc::Rc<std::cell::RefCell<Vec<DmaCleanupEvent>>>;
 
     #[derive(Default)]
     pub(in crate::rmapi) struct TestOs {
+        dma_cleanup_log: Option<DmaCleanupLog>,
         next_token: u64,
         pub(in crate::rmapi) pages: Vec<(OsToken, Vec<u8>)>,
         pub(in crate::rmapi) freed_pages: Vec<OsToken>,
-        pub(in crate::rmapi) op_log: Option<std::rc::Rc<std::cell::RefCell<Vec<TestOp>>>>,
         pub(in crate::rmapi) retained_shared: Vec<OsToken>,
         pub(in crate::rmapi) released_shared: Vec<OsToken>,
         pub(in crate::rmapi) user_maps: Vec<(OsToken, u32)>,
@@ -11062,8 +11068,8 @@ pub(in crate::rmapi) mod pr10_tests {
         fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
             self.pages.retain(|(token, _)| *token != pages);
             self.freed_pages.push(pages);
-            if let Some(log) = &self.op_log {
-                log.borrow_mut().push(TestOp::FreePages(pages));
+            if let Some(log) = &self.dma_cleanup_log {
+                log.borrow_mut().push(DmaCleanupEvent::Free(pages));
             }
         }
         fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), nv_rs_abi::NvStatus> {
@@ -11386,6 +11392,7 @@ pub(in crate::rmapi) mod pr10_tests {
 
     #[derive(Default)]
     pub(in crate::rmapi) struct TestEngine {
+        dma_cleanup_log: Option<DmaCleanupLog>,
         vram_maps: Vec<(u32, u64, u64, u64, u8, bool, bool)>,
         sysmem_maps: Vec<(u32, u64, u64, u64, u8, bool, bool)>,
         unmaps: Vec<(u32, u64, u64, u64)>,
@@ -11408,10 +11415,10 @@ pub(in crate::rmapi) mod pr10_tests {
         allow_channel_alloc: bool,
         defer_dma_commit: bool,
         retired_space_ids: Vec<u64>,
+        confirmed_retired_spaces: Vec<(u32, u64, u64)>,
         pub(in crate::rmapi) unmap_space_ids: Vec<(u32, u64, u64, u64, u64)>,
         unmap_sparse_log: Vec<(u32, u64, u64, u64, bool)>,
         map_sparse_log: Vec<bool>,
-        pub(in crate::rmapi) op_log: Option<std::rc::Rc<std::cell::RefCell<Vec<TestOp>>>>,
         pub(in crate::rmapi) semsurf_notify_regs: Vec<(u32, u32)>,
         pub(in crate::rmapi) semsurf_notify_unregs: Vec<(u32, u32)>,
         pub(in crate::rmapi) fail_semsurf_notify_on: Option<u32>,
@@ -11747,14 +11754,14 @@ pub(in crate::rmapi) mod pr10_tests {
             }
             let st = self.unmap_space(gpu, pdb_phys, va, size);
             if st == status::OK {
+                if let Some(log) = &self.dma_cleanup_log {
+                    log.borrow_mut()
+                        .push(DmaCleanupEvent::Unmap(gpu, pdb_phys, space_id, va, size));
+                }
                 self.unmap_space_ids
                     .push((gpu, pdb_phys, space_id, va, size));
                 self.unmap_sparse_log
                     .push((gpu, pdb_phys, va, size, restore_sparse));
-                if let Some(log) = &self.op_log {
-                    log.borrow_mut()
-                        .push(TestOp::UnmapSpace(gpu, pdb_phys, space_id, va, size));
-                }
             }
             st
         }
@@ -11788,6 +11795,10 @@ pub(in crate::rmapi) mod pr10_tests {
         }
         fn space_active(&self, _: u32, _: u64, space_id: u64) -> bool {
             self.space_active && !(space_id != 0 && self.retired_space_ids.contains(&space_id))
+        }
+        fn space_retired(&self, gpu: u32, pdb_phys: u64, space_id: u64) -> bool {
+            self.confirmed_retired_spaces
+                .contains(&(gpu, pdb_phys, space_id))
         }
     }
 
@@ -17782,8 +17793,8 @@ pub(in crate::rmapi) mod pr10_tests {
     fn r9_sibling_device_handle0_sparse_and_cross_client_orphan_quarantine_and_fb_info() {
         use crate::rmapi::gpu::fb_info_v2_with_heap;
 
-        // 1. PRRT_kwDOV-kH5s7AWxnd: unbacked placeholder FB_GET_INFO_V2 indices return
-        //    INVALID_ARGUMENT, index 0x7 returns 0 (base behavior), and 0x8 returns ram_kib.
+        // 1. PRRT_kwDOV-kH5s7AWxnd & #817: unbacked placeholder FB_GET_INFO_V2 indices return
+        //    INVALID_ARGUMENT, while RAM_SIZE (0x7) and TOTAL_RAM_SIZE (0x8) both return ram_kib.
         let bars = PciBars {
             bar0: 0xde00_0000,
             bar0_size: 0x100_0000,
@@ -17813,10 +17824,14 @@ pub(in crate::rmapi) mod pr10_tests {
             fb_info_v2_with_heap(&bars, 0x2_0000_0000, None, 0, &mut fb_78),
             status::OK
         );
-        assert_eq!(u32::from_le_bytes(fb_78[8..12].try_into().unwrap()), 0);
+        let expected_ram_kib = (0x2_0000_0000u64 >> 10) as u32;
+        assert_eq!(
+            u32::from_le_bytes(fb_78[8..12].try_into().unwrap()),
+            expected_ram_kib
+        );
         assert_eq!(
             u32::from_le_bytes(fb_78[16..20].try_into().unwrap()),
-            (0x2_0000_0000u64 >> 10) as u32
+            expected_ram_kib
         );
 
         // 2. PRRT_kwDOV-kH5s7AWxng & PRRT_kwDOV-kH5s7AXRX3:
