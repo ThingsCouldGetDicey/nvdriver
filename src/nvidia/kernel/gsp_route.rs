@@ -351,8 +351,10 @@ struct MemMapperNotification {
 impl MemMapper {
     fn publish_failure(&mut self, write: impl FnOnce(MemMapperNotification, u32) -> u32) {
         if self.notification_pending {
-            self.notification_pending =
-                write(self.notification, self.queue.failed_status) == ST_BUSY_RETRY;
+            self.notification_pending = matches!(
+                write(self.notification, self.queue.failed_status),
+                ST_BUSY_RETRY | ST_NO_MEMORY
+            );
         }
     }
 }
@@ -4197,7 +4199,7 @@ fn publish_mem_mapper_failure(node: &Node, idx: usize) -> bool {
     let object = mm.object;
     mm.publish_failure(|notification, status| {
         let st = write_mem_mapper_status(node, client, notification, status);
-        if st != 0 && st != ST_BUSY_RETRY {
+        if !matches!(st, 0 | ST_BUSY_RETRY | ST_NO_MEMORY) {
             trace(
                 b"mem_mapper failure notification (client, obj, failure, status)\0",
                 client,
@@ -7893,12 +7895,15 @@ mod tests {
             let mut notifier = [0u8; 16];
             mm.publish_failure(|_, _| ST_BUSY_RETRY);
             assert!(mm.notification_pending);
+            mm.publish_failure(|_, _| ST_NO_MEMORY);
+            assert!(mm.notification_pending);
             mm.publish_failure(|notification, status| {
                 assert_eq!((notification.handle, notification.instance), (5, 9));
                 let offset = notification.offset as usize;
                 notifier[offset..offset + 4].copy_from_slice(&status.to_le_bytes());
                 0
             });
+            assert!(!mm.notification_pending);
             mm.publish_failure(|_, _| panic!("published the same failure twice"));
             assert_eq!(&notifier[8..12], &expected.0.to_le_bytes());
             assert_eq!(mm.queue.failed_status, expected.0);
