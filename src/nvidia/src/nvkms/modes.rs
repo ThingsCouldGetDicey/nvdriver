@@ -851,7 +851,9 @@ pub fn validate_mode_index_from_edid(
                 // 2a. CTA-861 Data Block Collection (bytes 4..dtd_start): decode Video Data
                 // Blocks (tag 2) Short Video Descriptors (VICs) for VIC-only modes (e.g. 4K60).
                 let mut pos = 4usize;
-                while pos < dtd_start {
+                // 580.178.04 _nv002493kms enters the data-block decoder
+                // only for CTA revision >= 3. Older revisions retain DTDs.
+                while blk[1] >= 3 && pos < dtd_start {
                     let hdr = blk[pos];
                     let tag = (hdr >> 5) & 0x7;
                     let len = (hdr & 0x1f) as usize;
@@ -980,6 +982,34 @@ mod tests {
         let edid = core::array::from_fn(|_| bytes.next().expect("short virtual EDID"));
         assert!(bytes.next().is_none(), "long virtual EDID");
         edid
+    }
+
+    #[test]
+    fn cta_short_video_blocks_require_revision_three_or_later() {
+        // Stock 580.178.04 _nv002493kms returns before entering the
+        // _nv003302kms data-block decoder for revisions 0, 1 and 2.
+        for revision in [0u8, 1, 2, 3, 4, 255] {
+            let mut edid = [0u8; 256];
+            edid[..128].copy_from_slice(&virtual_edid());
+            edid[126] = 1;
+            edid[127] = edid[..127].iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+            edid[128..134].copy_from_slice(&[2, revision, 6, 0, 0x41, 97]);
+            edid[255] = edid[128..255]
+                .iter()
+                .fold(0u8, |sum, &b| sum.wrapping_sub(b));
+            let mut found = false;
+            let mut mode = NvkmsModeTiming::default();
+            for index in 0..128 {
+                if validate_mode_index_from_edid(&edid, index, &mut mode) != 0 {
+                    break;
+                }
+                if mode.hdisplay == 3840 && mode.vdisplay == 2160 && mode.pixel_clock_khz == 593_410
+                {
+                    found = true;
+                }
+            }
+            assert_eq!(found, revision >= 3, "CTA revision {revision}");
+        }
     }
 
     #[test]
