@@ -5066,7 +5066,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         NvStatus(0x7b) // NV_ERR_ALREADY_SIGNALLED
                     };
                 }
-                if callback_fn != 0 && !os.supports_semsurf_callbacks(rec.gpu) {
+                if callback_fn != 0 && !os.supports_semsurf_callbacks(entry.gpu_id) {
                     return status::NOT_SUPPORTED;
                 }
                 let atomic_pinned = new_val > wait_val;
@@ -5084,7 +5084,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 let waiter = crate::rmapi::gpu::SemSurfWaiter {
                     semsurf_id: rec.id,
-                    gpu: rec.gpu,
+                    gpu: entry.gpu_id,
                     client: request.client,
                     handle: request.object,
                     index,
@@ -5111,8 +5111,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return st;
                 }
                 if !caller.is_kernel() {
-                    self.classes
-                        .service_user_semsurf_waiters(Some(rec.id), Some(index), None, os);
+                    self.classes.service_ready_user_semsurf_waiters(
+                        Some(rec.id),
+                        Some(index),
+                        None,
+                        os,
+                    );
                 }
                 status::OK
             }
@@ -5161,9 +5165,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     notify_handle,
                     os,
                 ) {
-                    let _ = self
-                        .classes
-                        .update_semsurf_threshold_or_defer(&rec, index, os);
+                    self.classes
+                        .refresh_semsurf_threshold_after_removal(&rec, index, os);
                     status::OK
                 } else {
                     status::OBJECT_NOT_FOUND
