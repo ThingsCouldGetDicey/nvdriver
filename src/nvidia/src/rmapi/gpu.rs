@@ -7993,6 +7993,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         find_split_failure(failures, max_pages, slot_off)
     }
 
+    #[inline]
+    fn semsurf_shares_backing(&self, id: u32, gpu: u32, backing: Backing) -> bool {
+        self.find_semsurf(id)
+            .and_then(|rec| self.memory.find(0, rec.sem_pin))
+            .is_some_and(|mem| memory::backing_shares_resource(mem.gpu, mem.backing, gpu, backing))
+    }
+
     /// Collects `(index, wait_val)` pairs for all pending waiters on surfaces sharing
     /// `(gpu, backing)` in a single pass over `semsurf_waiters`, calling `find_semsurf` and
     /// `memory.find` once per waiter, then sorts them by `(index, wait_val)` ascending so the
@@ -8030,17 +8037,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     #[inline(never)]
     pub fn min_wait_val_for_backing(&self, gpu: u32, backing: Backing, index: u64) -> u64 {
         let mut min_wait = u64::MAX;
+        // A surface ID of zero cannot resolve. Cache only inside this immutable pass.
+        let mut last_id = 0;
+        let mut shares = false;
         for w in self.semsurf_waiters.iter().flatten() {
             if w.index != index || w.wait_val >= min_wait {
                 continue;
             }
-            let Some(other_rec) = self.find_semsurf(w.semsurf_id) else {
-                continue;
-            };
-            let Some(other_mem) = self.memory.find(0, other_rec.sem_pin) else {
-                continue;
-            };
-            if memory::backing_shares_resource(other_mem.gpu, other_mem.backing, gpu, backing) {
+            if last_id != w.semsurf_id {
+                last_id = w.semsurf_id;
+                shares = self.semsurf_shares_backing(last_id, gpu, backing);
+            }
+            if shares {
                 min_wait = w.wait_val;
             }
         }
@@ -15392,6 +15400,124 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
 #[cfg(test)]
 mod waiter_tests {
     use super::*;
+
+    #[test]
+    fn backing_minimum_lookup_matches_uncached_across_aliases_and_missing_surfaces() {
+        let mut classes: GpuClasses<0> = GpuClasses::new();
+        let backing = |pages| Backing::System {
+            pages,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+        };
+        // Two distinct surfaces alias the same backing across GPUs. A third
+        // is unrelated, the fourth has no pinned memory, and zero is invalid.
+        for id in 1..=4 {
+            let pin = 0x8000_0000 | id;
+            if id != 4 {
+                classes
+                    .memory
+                    .insert(memory::Object {
+                        client: 0,
+                        handle: pin,
+                        gpu: id,
+                        size: 128,
+                        backing: backing(if id <= 2 { 10 } else { 20 }),
+                        p2p: 0,
+                        duped: true,
+                    })
+                    .unwrap();
+            }
+            assert!(classes
+                .semsurfs
+                .insert(SemSurfEntry {
+                    id,
+                    refcount: 1,
+                    gpu: id,
+                    sem_pin: pin,
+                    max_pin: 0,
+                    payload_backing_tok: 0,
+                    same_as_sem: false,
+                    is_64bit: true,
+                    monitored_fence: false,
+                })
+                .is_some());
+        }
+        for i in 0..120u64 {
+            let id = [0, 1, 1, 2, 2, 3, 3, 4, 4, 99, 99, 1][i as usize % 12];
+            assert!(classes
+                .add_semsurf_waiter(SemSurfWaiter {
+                    semsurf_id: id,
+                    gpu: 0,
+                    client: 2,
+                    handle: i as u32,
+                    index: i % 5,
+                    wait_val: 120 - i,
+                    new_val: 0,
+                    notify_handle: 0,
+                    callback_fn: 0,
+                    callback_arg: 0,
+                    os_record: 0,
+                    atomic_pinned: false,
+                    order: 0,
+                })
+                .is_ok());
+        }
+        let mut os = memory::NoOs;
+        for i in (0..120u32).step_by(7) {
+            assert!(classes.remove_semsurf_waiter(
+                2,
+                i,
+                u64::from(i) % 5,
+                120 - u64::from(i),
+                (0, Some(0)),
+                &mut os
+            ));
+        }
+        for pages in [0, 10, 20, 30] {
+            for slots in [0, 1, 4, 5, 9] {
+                let mut expected: std::vec::Vec<_> = classes
+                    .semsurf_waiters
+                    .iter()
+                    .flatten()
+                    .filter(|w| w.index < slots)
+                    .filter(|w| {
+                        classes
+                            .find_semsurf(w.semsurf_id)
+                            .and_then(|rec| classes.memory.find(0, rec.sem_pin))
+                            .is_some_and(|mem| {
+                                memory::backing_shares_resource(
+                                    mem.gpu,
+                                    mem.backing,
+                                    0,
+                                    backing(pages),
+                                )
+                            })
+                    })
+                    .map(|w| (w.index, w.wait_val))
+                    .collect();
+                expected.sort_unstable();
+                let actual = classes
+                    .collect_backing_min_waits(0, backing(pages), slots)
+                    .unwrap();
+                assert_eq!(&*actual, &expected[..]);
+                for index in 0..slots {
+                    let minimum = expected
+                        .iter()
+                        .filter(|(i, _)| *i == index)
+                        .map(|(_, v)| *v)
+                        .min()
+                        .unwrap_or(u64::MAX);
+                    assert_eq!(
+                        classes.min_wait_val_for_backing(0, backing(pages), index),
+                        minimum
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn threshold_reservation_preserves_queue_and_reuses_retained_capacity() {
