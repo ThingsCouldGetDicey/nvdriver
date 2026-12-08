@@ -30,6 +30,8 @@ class MatrixTests(unittest.TestCase):
         bdf = f"0000:{arch:02x}:00.0"
         first = {"evidence_category": "replacement hardware execution", "passed": True,
                  "first_open": first_open, "driver_after_load": "nvidia_rs",
+                 "effective_runtime_engines": True, "driver_final": "nvidia",
+                 "module_loaded_final": False, "error": None,
                  "module_sha256": MODULE, "pci": bdf, "kernel": "fixture",
                  "inventory": {"000a00": f"{(arch << 24) | (impl << 20):08x}"}}
         parity = {k: True for k in ("passed", "clean_unload", "cleanup_ok", "healthy_after", "no_new_oops")}
@@ -49,6 +51,9 @@ class MatrixTests(unittest.TestCase):
                 "first_open": self.report(f"{arch}-{impl}-first.json", first),
                 "parity": self.report(f"{arch}-{impl}-parity.json", parity),
                 "performance": self.report(f"{arch}-{impl}-perf.json", perf),
+                "first_open_candidate_commit": COMMIT,
+                "first_open_host_id": "fixture-host_id", "first_open_firmware": "fixture-firmware",
+                "parity_host_id": "fixture-host_id", "parity_firmware": "fixture-firmware",
                 "parity_candidate_commit": COMMIT, "parity_module_sha256": MODULE}
 
     def check(self, rows):
@@ -82,6 +87,39 @@ class MatrixTests(unittest.TestCase):
         bad = copy.deepcopy(b)
         bad["first_open"]["sha256"] = "0" * 64
         self.assertFalse(self.check([a, bad])["passes_declared_checks"])
+
+    def modify_report(self, row, key, update):
+        changed = copy.deepcopy(row)
+        data = json.loads((self.root / row[key]["path"]).read_text())
+        update(data)
+        changed[key] = self.report("modified-" + row[key]["path"], data)
+        return changed
+
+    def test_runtime_and_cleanup_required(self):
+        a, b = self.row(0x17), self.row(0x19)
+        for field, value in [("effective_runtime_engines", False), ("driver_final", "nvidia_rs"),
+                             ("module_loaded_final", True), ("error", "cleanup failed")]:
+            with self.subTest(field=field):
+                bad = self.modify_report(b, "first_open", lambda d: d.update({field: value}))
+                self.assertFalse(self.check([a, bad])["passes_declared_checks"])
+
+    def test_host_firmware_and_revision_attestations_required(self):
+        a, b = self.row(0x17), self.row(0x19)
+        for field in ("first_open_candidate_commit", "first_open_host_id",
+                      "first_open_firmware", "parity_host_id", "parity_firmware"):
+            with self.subTest(field=field):
+                bad = copy.deepcopy(b)
+                bad.pop(field)
+                self.assertFalse(self.check([a, bad])["passes_declared_checks"])
+
+    def test_individual_adverse_pair_blocks_even_when_median_improves(self):
+        a, b = self.row(0x17), self.row(0x19)
+        bad = self.modify_report(b, "performance",
+                                 lambda d: d["pairs"][0]["candidate"].update(frame_ms=[20.] * 100))
+        out = self.check([a, bad])
+        self.assertFalse(out["passes_declared_checks"])
+        self.assertTrue(any("adverse pair" in reason for reason in out["rows"][1]["blockers"]))
+
 
 
 if __name__ == "__main__":
