@@ -148,3 +148,109 @@ fn synthetic_future_chip_reuses_report_source_and_class_list_pipeline() {
     ];
     assert!(chip_db(&duplicate, 0x3f0, 1).is_none());
 }
+
+#[test]
+fn repeated_emitted_class_skips_redundant_engine_queries() {
+    extern crate std;
+    use core::cell::Cell;
+    struct Counted<'a> {
+        mask: u32,
+        queries: &'a Cell<usize>,
+    }
+    impl Engines for Counted<'_> {
+        fn in_fifo(&self, t: u32) -> bool {
+            self.queries.set(self.queries.get() + 1);
+            (self.mask.rotate_right(t % 32) & 1) != 0
+        }
+        fn in_caps(&self, t: u32) -> bool {
+            self.in_fifo(t)
+        }
+    }
+    // Exact old order, with the same production predicate.
+    fn reference(
+        db: &[(u32, Eng)],
+        engines: &impl Engines,
+        out: &mut [u32],
+    ) -> Result<usize, usize> {
+        let mut count = 0;
+        let mut last = 0;
+        for &(class, eng) in db {
+            if class == GRID_DISPLAYLESS || !kept(eng, engines) || class == last {
+                continue;
+            }
+            if count < out.len() {
+                out[count] = class;
+            }
+            count += 1;
+            last = class;
+        }
+        if count > out.len() {
+            Err(count)
+        } else {
+            Ok(count)
+        }
+    }
+    let old = Cell::new(0);
+    let new = Cell::new(0);
+    let mut cases = 0;
+    for profile in crate::profile::PROFILES {
+        for row in profile.class_db {
+            for mask in [0, u32::MAX, 0x5555_5555, 0xaaaa_aaaa]
+                .into_iter()
+                .chain((0..32).map(|n| 1u32 << n))
+            {
+                for capacity in [0, 1, 10, CLASSLIST_MAX] {
+                    let mut a = [u32::MAX; CLASSLIST_MAX];
+                    let mut b = a;
+                    assert_eq!(
+                        reference(
+                            row.classes,
+                            &Counted {
+                                mask,
+                                queries: &old
+                            },
+                            &mut a[..capacity]
+                        ),
+                        class_list(
+                            row.classes,
+                            &Counted {
+                                mask,
+                                queries: &new
+                            },
+                            &mut b[..capacity]
+                        )
+                    );
+                    assert_eq!(a, b);
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert!(new.get() < old.get());
+    std::println!(
+        "class-list cases={cases} old_queries={} new_queries={}",
+        old.get(),
+        new.get()
+    );
+    // The first absent instance must not suppress a later present instance.
+    let db = [
+        (0xf001, Eng::Reported(ReportedEngine::Fifo(3))),
+        (0xf001, Eng::Reported(ReportedEngine::Fifo(4))),
+        (0xf001, Eng::Reported(ReportedEngine::Fifo(5))),
+    ];
+    let queries = Cell::new(0);
+    let mut out = [0; 1];
+    assert_eq!(
+        class_list(
+            &db,
+            &Counted {
+                mask: 1 << 4,
+                queries: &queries
+            },
+            &mut out
+        ),
+        Ok(1)
+    );
+    assert_eq!(out, [0xf001]);
+    assert_eq!(queries.get(), 2);
+}

@@ -116,7 +116,10 @@ pub fn class_list_into(
     let mut count = 0usize;
     let mut last = 0u32;
     for &(class, eng) in db {
-        if class == GRID_DISPLAYLESS || !kept(eng, engines) || class == last {
+        // A previously emitted class is already represented, regardless of
+        // the current instance's presence. If earlier instances were absent,
+        // last is unchanged and this instance still gets its presence check.
+        if class == GRID_DISPLAYLESS || class == last || !kept(eng, engines) {
             continue;
         }
         if count < max {
