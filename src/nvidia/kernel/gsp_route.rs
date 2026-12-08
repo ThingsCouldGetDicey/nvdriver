@@ -106,7 +106,12 @@ pub(crate) fn take_pre_unmapped_dma(
         let len = PRE_UNMAPPED_DMA_LEN;
         for i in 0..len {
             let (rgpu, rroot, rsid, rva, rsize) = PRE_UNMAPPED_DMA[i];
-            if rgpu == gpu && rroot == root && rsid == space_id && rva == va && rsize == size {
+            if rgpu == gpu
+                && rroot == root
+                && rsid == space_id
+                && rva == va
+                && rsize == size
+            {
                 PRE_UNMAPPED_DMA[i] = PRE_UNMAPPED_DMA[len - 1];
                 PRE_UNMAPPED_DMA_LEN = len - 1;
                 return true;
@@ -1963,8 +1968,7 @@ pub(crate) fn pre(
     }
     // the R620 translations target 580 GSP-RM; 615 GSP-RM takes the 615 interface's own sizes
     if !g.gmc() {
-        if nv_rs_core::rmapi::r620_translate::is_unsupported_r620_control_on_580(cmd, params.len())
-        {
+        if nv_rs_core::rmapi::r620_translate::is_unsupported_r620_control_on_580(cmd, params.len()) {
             wr(top, 28, ST_NOT_SUPPORTED);
             return Some(0);
         }
@@ -4012,9 +4016,16 @@ fn exec_mm_op(
             if va < ext.base || end_incl > ext.last {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            let Some(unmap) =
-                prepare_ga10x_dma_unmap(node, g, mm.client, mm.h_device, op.h_virt, 0, va, op.size)
-            else {
+            let Some(unmap) = prepare_ga10x_dma_unmap(
+                node,
+                g,
+                mm.client,
+                mm.h_device,
+                op.h_virt,
+                0,
+                va,
+                op.size,
+            ) else {
                 return Ok(true);
             };
             // Live RMAPI DMA mappings must be unmapped via NV04_UNMAP_MEMORY_DMA.
@@ -4257,21 +4268,16 @@ fn pump_all_mem_mappers(
         Some(id) => ga10x::get(id).map_or(0, |gpu| gpu.mem_mapper_next_slot),
         None => unsafe { MM_PUMP_CURSOR },
     };
-    let result = pump_mapper_slots(
-        &mut next_slot,
-        MAX_MEM_MAPPERS,
-        remaining,
-        |slot, remaining| {
-            let mm = mem_mappers()[slot];
-            if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
-                return (false, false);
-            }
-            if gpu_filter.is_some_and(|id| id != mm.gpu) {
-                return (false, true);
-            }
-            pump_mem_mapper(node, engine, slot, remaining)
-        },
-    );
+    let result = pump_mapper_slots(&mut next_slot, MAX_MEM_MAPPERS, remaining, |slot, remaining| {
+        let mm = mem_mappers()[slot];
+        if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
+            return (false, false);
+        }
+        if gpu_filter.is_some_and(|id| id != mm.gpu) {
+            return (false, true);
+        }
+        pump_mem_mapper(node, engine, slot, remaining)
+    });
     match gpu_filter {
         Some(id) => {
             if let Some(gpu) = ga10x::get(id) {
@@ -6486,12 +6492,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
     unsafe { gpu_events(node, gpu, mask, &mut remaining) }
 }
 
-unsafe fn gpu_events(
-    node: *mut core::ffi::c_void,
-    gpu: u32,
-    mask: u32,
-    remaining: &mut usize,
-) -> u32 {
+unsafe fn gpu_events(node: *mut core::ffi::c_void, gpu: u32, mask: u32, remaining: &mut usize) -> u32 {
     unsafe {
         if node.is_null() {
             return 0;
@@ -6838,7 +6839,10 @@ pub(crate) fn ga10x_unmap_root(
             while done < total_pages {
                 let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
                 let cur_va = va + (done << 12);
-                if g.mem.unmap4k_range_opt(root, cur_va, chunk, true).is_err() {
+                if g.mem
+                    .unmap4k_range_opt(root, cur_va, chunk, true)
+                    .is_err()
+                {
                     let _ = g.mem.fb_flush();
                     let _ = g.mem.tlb_invalidate(root);
                     return Some(nv_rs_core::rmapi::status::NO_MEMORY);
