@@ -211,6 +211,16 @@ impl Notes {
     pub(crate) fn note(&self, code: u32, value: u32) {
         unsafe { nv_rs_bringup_note(self.0, code, value) };
     }
+    /// Diagnostic only: the value of each register of `list` that reads,
+    /// noted under `code` plus its index in the list.
+    #[inline(never)]
+    pub(crate) fn registers(&self, guard: &mut LockedGpuRegisters, list: &[u32], code: u32) {
+        for (index, &offset) in list.iter().enumerate() {
+            if let Ok(value) = guard.read(offset) {
+                self.note(code + index as u32, value);
+            }
+        }
+    }
 }
 impl providers::Diagnostics for Notes {
     fn log(&mut self, _module: u32, location: u32) -> Result<(), NvStatus> {
@@ -914,17 +924,6 @@ impl Missing<'_> {
     }
 }
 
-/// Diagnostic only: read-only values of the registers the run would read
-/// first. Not part of the original sequence.
-#[inline(never)]
-fn snapshot(guard: &mut LockedGpuRegisters, notes: &Notes) {
-    for (index, &offset) in SNAPSHOT.iter().enumerate() {
-        if let Ok(value) = guard.read(offset) {
-            notes.note(NOTE_SNAPSHOT + index as u32, value);
-        }
-    }
-}
-
 #[inline(never)]
 fn log_run(notes: &Notes, observed: &Observed, falcon: &hs::Falcon) {
     for (index, value) in observed.first.iter().enumerate() {
@@ -955,18 +954,15 @@ fn log_run(notes: &Notes, observed: &Observed, falcon: &hs::Falcon) {
 
 /// Level 5. `firmware` is the container requested before the register lock
 /// was taken.
+/// Report whether NVDEC exists after a successful bring-up or skip.
 pub(crate) fn run(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
     firmware: &Result<LoadedPack, firmware_pack::Error>,
-) -> Result<(), i32> {
+) -> Result<bool, i32> {
     let notes = Notes(guard.pci_token());
     let entry = guard.read(hs::PMC_ENABLE)?;
     notes.note(NOTE_PMC_ENTRY, entry);
-    if entry & NVDEC_PMC_BIT == 0 {
-        notes.note(NOTE_STAGE, STAGE_PMC_BIT_CLEAR);
-        return Err(-95);
-    }
     let mut missing = Missing {
         notes: &notes,
         count: 0,
@@ -1012,6 +1008,19 @@ pub(crate) fn run(
             &[]
         }
     };
+    // Only a complete topology can establish that there is nothing to boot.
+    if published.is_some()
+        && !records
+            .iter()
+            .any(|record| record.descriptor() == hs::NVDEC_ENGINE)
+    {
+        notes.note(NOTE_STAGE, STAGE_NOT_RUN);
+        return Ok(false);
+    }
+    if entry & NVDEC_PMC_BIT == 0 {
+        notes.note(NOTE_STAGE, STAGE_PMC_BIT_CLEAR);
+        return Err(-95);
+    }
     if published.is_some() {
         let index = constructed::kernel_fifo_slot_1b8(records, 0, 0, hs::NVDEC_ENGINE, 8);
         let bit = match index {
@@ -1068,7 +1077,9 @@ pub(crate) fn run(
     let (Some(pack), Ok(overrides), Some(lsfm_198_bit), 0) =
         (pack, software.overrides, lsfm_198_bit, missing.count)
     else {
-        snapshot(guard, &notes);
+        // Diagnostic only: read-only values of the registers the run would read
+        // first. Not part of the original sequence.
+        notes.registers(guard, &SNAPSHOT, NOTE_SNAPSHOT);
         notes.note(NOTE_STAGE, STAGE_REFUSED);
         return Err(-95);
     };
@@ -1141,7 +1152,7 @@ pub(crate) fn run(
         // MemorySystem+c68 then returns zero without the run.
         log_run(&notes, &io.observed, &falcon);
         notes.note(NOTE_STAGE, STAGE_NOT_RUN);
-        return Ok(());
+        return Ok(true);
     }
 
     // MemorySystem+c78 with the wait at +c80. MemorySystem+8cc5 is clear
@@ -1223,7 +1234,7 @@ pub(crate) fn run(
     match (outcome, cleanup) {
         (Ok(NvStatus::OK), Ok(_)) => {
             notes.note(NOTE_STAGE, STAGE_COMPLETED);
-            Ok(())
+            Ok(true)
         }
         (Err(hs::Error::Provider(NvStatus::NOT_SUPPORTED)), _)
         | (Err(hs::Error::Unsupported), _) => {

@@ -117,7 +117,17 @@ pub(in crate::rmapi) fn alloc(
     class: u32,
     params: &[u8],
 ) -> (u32, u32) {
-    let client: u32 = 0xc1d0_0000;
+    alloc_for_client(node, who, 0xc1d0_0000, parent, class, params)
+}
+
+fn alloc_for_client(
+    node: &mut Node,
+    who: &Caller,
+    client: u32,
+    parent: u32,
+    class: u32,
+    params: &[u8],
+) -> (u32, u32) {
     let mut request = [0u8; 0x30];
     request[0..4].copy_from_slice(&client.to_le_bytes());
     request[4..8].copy_from_slice(&parent.to_le_bytes());
@@ -138,6 +148,295 @@ pub(in crate::rmapi) fn device_block(client: u32) -> [u8; 56] {
     block[4..8].copy_from_slice(&client.to_le_bytes());
     block[48] = 2;
     block
+}
+
+fn capability_control(
+    node: &mut Node,
+    engine: &mut impl super::channel::Engine,
+    call: &Call,
+    handles: [u32; 2],
+    cmd: u32,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> u32 {
+    let mut top = [0; 32];
+    top[0..4].copy_from_slice(&handles[0].to_le_bytes());
+    top[4..8].copy_from_slice(&handles[1].to_le_bytes());
+    top[8..12].copy_from_slice(&cmd.to_le_bytes());
+    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut super::memory::NoOs,
+            engine,
+            call,
+            &mut top,
+            params,
+            nested,
+            &mut UserWrites::default(),
+        ),
+        0
+    );
+    word(&top, 28)
+}
+
+#[test]
+fn legacy_device_capability_tables_match_the_inline_controls() {
+    use super::{channel::NoEngine, ctrl_ext3};
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut control = |cmd, params: &mut [u8], nested: &mut [u8]| {
+        capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [owner, device],
+            cmd,
+            params,
+            nested,
+        )
+    };
+    for (legacy, v2, expected) in [
+        (
+            ctrl_ext3::CMD_DEV_FB_1301,
+            CMD_FB_CAPS_V2,
+            &[0x0b, 0x01, 0x12][..],
+        ),
+        (
+            ctrl_ext3::CMD_DEV_FIFO_1701,
+            super::ctrl_ext5::CMD_DEV_FIFO17_1713,
+            &[0x06, 0x20],
+        ),
+    ] {
+        let mut inline = std::vec![0; expected.len()];
+        assert_eq!(control(v2, &mut inline, &mut []), 0);
+        assert_eq!(inline, expected);
+        let mut params = [0; 16];
+        params[..4].copy_from_slice(&(expected.len() as u32).to_le_bytes());
+        params[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut table = std::vec![0xa5; expected.len()];
+        assert_eq!(control(legacy, &mut params, &mut table), 0);
+        assert_eq!(table, inline);
+    }
+}
+
+#[test]
+fn gv100_legacy_gr_info_returns_the_requested_entries_after_engine_load() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    node.gpus.facts_mut(0xb300).unwrap().gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0b11,
+        tpc_masks: [0b111, 0b11, 0, 0, 0, 0, 0, 0],
+    });
+
+    for loaded in [false, true] {
+        node.gpus
+            .facts_mut(0xb300)
+            .unwrap()
+            .gv100_gr_static_info_loaded = loaded;
+        for (object, cmd, size) in [
+            (device, super::ctrl_ext7::CMD_DEV_1104, 16),
+            (subdevice, CMD_GR_INFO, 32),
+        ] {
+            let mut params = [0; 32];
+            params[..4].copy_from_slice(&2u32.to_le_bytes());
+            params[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+            for second_index in [0x08u32, 0x40] {
+                let mut entries = [0xa5; 16];
+                entries[..4].fill(0); // MAXCLIPS is the only index the 620 Vulkan ICD requests.
+                entries[8..12].copy_from_slice(&second_index.to_le_bytes());
+                let before = entries;
+                let rc = capability_control(
+                    &mut node,
+                    &mut super::channel::NoEngine,
+                    &call,
+                    [owner, object],
+                    cmd,
+                    &mut params[..size],
+                    &mut entries,
+                );
+                if !loaded {
+                    assert_eq!(rc, status::INVALID_STATE.0);
+                    assert_eq!(entries, before);
+                } else if second_index == 0x40 {
+                    assert_eq!(rc, status::INVALID_ARGUMENT.0);
+                    assert_eq!(entries, before);
+                } else {
+                    assert_eq!(rc, status::OK.0);
+                    assert_eq!((word(&entries, 4), word(&entries, 12)), (8, 10));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gv100_graphics_caps_use_the_loaded_engine_for_all_three_layouts() {
+    // Stock 580.178.04: reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json.
+    let captured = hex("b02e000000000001000000100108001010008000048000");
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut engine = super::channel::NoEngine;
+
+    for loaded in [false, true, false] {
+        node.gpus
+            .facts_mut(0xb300)
+            .unwrap()
+            .gv100_gr_static_info_loaded = loaded;
+        let mut query = |object, cmd, params: &mut [u8], nested: &mut [u8]| {
+            capability_control(
+                &mut node,
+                &mut engine,
+                &call,
+                [owner, object],
+                cmd,
+                params,
+                nested,
+            )
+        };
+        let mut legacy = [0; 16];
+        legacy[..4].copy_from_slice(&23u32.to_le_bytes());
+        legacy[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut table = [0xa5; 23];
+        let expected = if loaded {
+            status::OK
+        } else {
+            status::INVALID_STATE
+        };
+        assert_eq!(
+            query(device, 0x80_1102, &mut legacy, &mut table),
+            expected.0
+        );
+        assert_eq!(&table[..], if loaded { &captured[..] } else { &[0xa5; 23] });
+        legacy[0] = 22;
+        assert_eq!(
+            query(device, 0x80_1102, &mut legacy, &mut table),
+            status::INVALID_ARGUMENT.0
+        );
+        for (object, cmd) in [(device, 0x80_1109), (subdevice, CMD_GR_CAPS_V2)] {
+            let mut inline = [0xa5; 48];
+            inline[0x28] = 0;
+            let mut expected_bytes = inline;
+            if loaded {
+                expected_bytes[..23].copy_from_slice(&captured);
+                expected_bytes[0x28] = 1;
+            }
+            assert_eq!(query(object, cmd, &mut inline, &mut []), expected.0);
+            assert_eq!(inline, expected_bytes);
+            // The device V2 skips an already-populated table. The subdevice still checks its state.
+            let mut populated = [0x5a; 48];
+            populated[0x28] = 1;
+            let original = populated;
+            let expected = if loaded || object == device {
+                status::OK
+            } else {
+                status::INVALID_STATE
+            };
+            assert_eq!(query(object, cmd, &mut populated, &mut []), expected.0);
+            assert_eq!(populated, original);
+        }
+    }
+}
+
+#[test]
+fn device_default_va_caps_with_pte_retry() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let caps = |node: &mut Node, owner: u32, share: u32, flags: u32, va_size: u64| {
+        let mut device_params = [0; 56];
+        device_params[4..8].copy_from_slice(&share.to_le_bytes());
+        device_params[16..20].copy_from_slice(&flags.to_le_bytes());
+        device_params[24..32].copy_from_slice(&va_size.to_le_bytes());
+        let (status, device) =
+            alloc_for_client(node, &who, owner, owner, CLASS_DEVICE, &device_params);
+        assert_eq!(status, 0);
+        let mut request = [0u8; 32];
+        request[0..4].copy_from_slice(&owner.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+        let mut caps = std::vec![0; super::vaspace::VA_CAPS_BYTES];
+        let (rc, reply) = escape_call(node, &call, &request, &mut caps);
+        assert_eq!(rc, 0);
+        (word(&reply, 28), caps)
+    };
+    let (rc, ordinary) = caps(&mut node, client, client, 0, 0);
+    assert_eq!(rc, 0);
+    assert_eq!(word(&ordinary, 0), 49);
+    // Both 192-byte replies are identical in the stock GV100 instruction oracle.
+    let expected = (0, ordinary);
+    assert_eq!(caps(&mut node, client, client, 0x4, 0), expected);
+    let second = root(&mut node, &who);
+    assert_eq!(caps(&mut node, second, client, 0x4, 0), expected);
+    assert_eq!(
+        caps(&mut node, second, client, 0x404, 0).0,
+        status::NOT_SUPPORTED.0
+    );
+    // A null share refers to the GPU global space; an own-space reply is unavailable here.
+    assert_eq!(
+        caps(&mut node, client, 0, 0x4, 0).0,
+        status::NOT_SUPPORTED.0
+    );
+    // A requested 128 KiB page size or a configured VA size needs its own geometry.
+    assert_eq!(
+        caps(&mut node, client, client, 0x404, 0).0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        caps(&mut node, client, client, 0x0c, 1 << 32).0,
+        status::NOT_SUPPORTED.0
+    );
+    let mut invalid_size = [0; 56];
+    invalid_size[4..8].copy_from_slice(&client.to_le_bytes());
+    invalid_size[16] = 0x0c;
+    assert_eq!(
+        alloc(&mut node, &who, client, CLASS_DEVICE, &invalid_size).0,
+        status::INVALID_ARGUMENT.0
+    );
 }
 
 #[test]
@@ -1694,6 +1993,61 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
 }
 
 #[test]
+fn p100_pcie_gr_topology_uses_fuse_status() {
+    let discover = |disabled_gpcs, disabled_tpcs: [u32; 6]| {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = 0x15f8;
+        gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        assert!(node.gpu_needs_attach_registers(0));
+
+        let words = super::node::ATTACH_REGISTERS.map(|offset| match offset {
+            0x22430 => 6, // Architectural GPC count
+            0x22434 => 5, // TPCs per GPC before floorsweeping
+            0x21c1c => disabled_gpcs,
+            0x21c38 => disabled_tpcs[0],
+            0x21c3c => disabled_tpcs[1],
+            0x21c40 => disabled_tpcs[2],
+            0x21c44 => disabled_tpcs[3],
+            0x21c48 => disabled_tpcs[4],
+            0x21c4c => disabled_tpcs[5],
+            // DEVINIT clears the TPC override words to zero.
+            0x21838 | 0x2183c | 0x21840 | 0x21844 | 0x21848 | 0x2184c => 0,
+            0x21938 => 0, // DEVINIT FBPA shadow, inferred low byte
+            _ => 0xbadf_ffff,
+        });
+        node.gpu_attach_registers(0, &words).unwrap();
+        node.gpus.facts(gpu_id).unwrap().gr_fs.unwrap()
+    };
+
+    // PH400 SKU 201 (#847): infer the GPC and TPC status words from the observed RM masks.
+    let topology = discover(0, [1, 1, 0, 0, 0, 0]);
+    assert_eq!(topology.gpc_mask, 0x3f);
+    assert_eq!(topology.gpc_mask.count_ones(), 6);
+    assert_eq!(
+        topology.tpc_masks,
+        [0x1e, 0x1e, 0x1f, 0x1f, 0x1f, 0x1f, 0, 0]
+    );
+    let tpc_count: u32 = topology
+        .tpc_masks
+        .iter()
+        .map(|mask| mask.count_ones())
+        .sum();
+    assert_eq!(tpc_count, 28);
+    // The reported physical GP100 topology has two SMs per active TPC.
+    assert_eq!(tpc_count * 2, 56);
+
+    // Synthetic GPC and TPC disable bits exercise status reads that were zero on the reported board.
+    let topology = discover(1 << 1, [1, 1, 2, 4, 8, 16]);
+    assert_eq!(topology.gpc_mask, 0x3d);
+    assert_eq!(topology.tpc_mask_of_physical_gpc(1), 0);
+    assert_eq!(topology.tpc_masks, [0x1e, 0x1d, 0x1b, 0x17, 0x0f, 0, 0, 0]);
+}
+
+#[test]
 fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
     const BAD: u32 = 0xbadf_5040;
     const GP100: u32 = 0x1300_00a1;
@@ -1832,7 +2186,8 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x0361);
     assert_eq!(params[0x80], 0x07);
 
-    // GP102 (Tesla P40, #177): PCE 0..4 valid, PCE 4..9 0xbadf10xx -> 2 shared GRCE + 2 async CE.
+    // GP102 (Tesla P40, 10de:1b38): PCE 0..4 valid, PCE 4..9 0xbadf10xx -> 2 shared GRCE + 2 async CE.
+    // Verified [O] against physical Tesla P40 stock 580.178.04: 0x03e3, 0x03e3, 0x03e0, 0x03e0, present=0x0f.
     let mut p40_regs = bad;
     p40_regs[0] = 2;
     p40_regs[1] = 3;
@@ -1842,7 +2197,30 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     p40_regs[10] = (1 << 30) | 3;
     let p40_map = CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &p40_regs).unwrap();
     assert_eq!(
-        ce_all_caps_for_arch([0x130, 2, 0xa1], 0, &p40_map, &mut params),
+        crate::rmapi::gpu::ce_all_caps_for_gpu(
+            [0x130, 2, 0xa1],
+            0x1b38_10de,
+            0,
+            &p40_map,
+            &mut params
+        ),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x0f);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x03e3);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x03e3);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e0);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e0);
+
+    // Negative non-P40 GP102 (e.g. GTX 1080 Ti 10de:1b06): keeps existing fallback unchanged.
+    assert_eq!(
+        crate::rmapi::gpu::ce_all_caps_for_gpu(
+            [0x130, 2, 0xa1],
+            0x1b06_10de,
+            0,
+            &p40_map,
+            &mut params
+        ),
         status::OK
     );
     assert_eq!(params[0x80], 0x0f);
@@ -1850,6 +2228,48 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x01e3);
     assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e8);
+
+    // Tesla P40 (10de:1b38) unshared GRCE0 -> 0x03e1, shared GRCE1 -> 0x03e3, async CE2/CE3 -> 0x03e0.
+    let mut p40_unshared_regs = bad;
+    p40_unshared_regs[0] = 0;
+    p40_unshared_regs[1] = 1;
+    p40_unshared_regs[2] = 2;
+    p40_unshared_regs[3] = 3;
+    p40_unshared_regs[9] = 0;
+    p40_unshared_regs[10] = (1 << 30) | 1;
+    let p40_unshared_map =
+        CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &p40_unshared_regs).unwrap();
+    assert_eq!(
+        crate::rmapi::gpu::ce_all_caps_for_gpu(
+            [0x130, 2, 0xa1],
+            0x1b38_10de,
+            0,
+            &p40_unshared_map,
+            &mut params
+        ),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x0f);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x03e1);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x03e3);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e0);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e0);
+
+    // Other 0x130 implementations (e.g. GP107/GP108 3-LCE) retain their existing fallback.
+    let mut gp107_regs = bad;
+    gp107_regs[0] = 0;
+    gp107_regs[1] = 2;
+    gp107_regs[9] = 0;
+    gp107_regs[10] = 0;
+    let gp107_map = CeMapping::from_registers_for_arch([0x130, 7, 0xa1], &gp107_regs).unwrap();
+    assert_eq!(
+        ce_all_caps_for_arch([0x130, 7, 0xa1], 0, &gp107_map, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x05);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x01e1);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x0000);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
 
     // GP100 default fallback stubs CE4/CE5: even with active_nvlink_mask != 0,
     // CE_GET_ALL_CAPS must not advertise unallocatable stubbed engines.
@@ -5118,6 +5538,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -5140,6 +5561,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -5177,6 +5599,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -9686,6 +10109,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -9719,6 +10143,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -9765,6 +10190,92 @@ fn tesla_p40_name_strings_match_stock() {
     assert_eq!(&name[4..24], b"NVIDIA Pascal GP10x\0");
     assert_eq!(gpu_short_name_string(&unlisted, &mut short), status::OK);
     assert_eq!(&short[..6], b"GP10x\0");
+}
+
+/// Live stock 580.178.04 [O] captures on physical 2x Tesla M60 (`0000:06:00.0` & `0000:07:00.0`,
+/// `10de:13f2` / `10de:115e`) and Tesla P40 (`0000:82:00.0`, `10de:1b38` / `10de:11d9`):
+/// `0x20800110`, `0x20800111`, `0x20801801`, and `0x20802a0a`.
+#[test]
+fn tesla_m60_and_p40_stock_580_captures_match_byte_for_byte() {
+    use crate::rmapi::gpu::{
+        ce_all_caps_for_arch, gpu_name_string, gpu_short_name_string, pci_info,
+    };
+    use crate::rmapi::providers::kernel_ce::{CeMapping, GRCE_COUNT, PCE_COUNT};
+
+    let m60 = GpuFacts::new(0x1240_00a1, 0x13f2_10de, 0x115e_10de, 0xa1);
+    let mut name = [0xaau8; 132];
+    name[..4].fill(0);
+    assert_eq!(gpu_name_string(&m60, &mut name), status::OK);
+    assert_eq!(&name[4..14], b"Tesla M60\0");
+
+    let mut short = [0xaau8; 64];
+    assert_eq!(gpu_short_name_string(&m60, &mut short), status::OK);
+    assert_eq!(&short[..10], b"GM204GL-A\0");
+
+    let mut pci = [0u8; 16];
+    assert_eq!(pci_info(&m60, &mut pci), status::OK);
+    assert_eq!(
+        u32::from_le_bytes(pci[0..4].try_into().unwrap()),
+        0x13f2_10de
+    );
+    assert_eq!(
+        u32::from_le_bytes(pci[4..8].try_into().unwrap()),
+        0x115e_10de
+    );
+    assert_eq!(u32::from_le_bytes(pci[8..12].try_into().unwrap()), 0xa1);
+    assert_eq!(u32::from_le_bytes(pci[12..16].try_into().unwrap()), 0x13f2);
+
+    // Unlisted GM204 keeps the generic GM20x short name.
+    let unlisted_gm204 = GpuFacts::new(0x1240_00a1, 0x13ff_10de, 0, 0xa1);
+    assert_eq!(
+        gpu_short_name_string(&unlisted_gm204, &mut short),
+        status::OK
+    );
+    assert_eq!(&short[..6], b"GM20x\0");
+
+    // Physical Tesla M60 0x20802a0a (full 136-byte buffer): [0x360, 0x360, 0x361, 0x0], present = 0x07.
+    let mut m60_regs = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+    m60_regs[0] = 0;
+    m60_regs[1] = 1;
+    m60_regs[2] = 2;
+    m60_regs[9] = 0;
+    m60_regs[10] = 0;
+    let m60_ce = CeMapping::from_registers_for_arch([0x120, 4, 0xa1], &m60_regs).unwrap();
+    let mut ce_params = [0xaau8; 136];
+    assert_eq!(
+        ce_all_caps_for_arch([0x120, 4, 0xa1], 0, &m60_ce, &mut ce_params),
+        status::OK
+    );
+    let mut expected_m60_ce = [0u8; 136];
+    expected_m60_ce[0..6].copy_from_slice(&[0x60, 0x03, 0x60, 0x03, 0x61, 0x03]);
+    expected_m60_ce[0x80] = 0x07;
+    assert_eq!(ce_params, expected_m60_ce);
+
+    // Physical Tesla P40 (10de:1b38 / 10de:11d9) 0x20802a0a (full 136-byte buffer):
+    // [0x3e3, 0x3e3, 0x3e0, 0x3e0], present = 0x0f.
+    let mut p40_regs = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+    p40_regs[0] = 2;
+    p40_regs[1] = 3;
+    p40_regs[2] = 0xf;
+    p40_regs[3] = 0xf;
+    p40_regs[9] = (1 << 30) | 2;
+    p40_regs[10] = (1 << 30) | 3;
+    let p40_ce = CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &p40_regs).unwrap();
+    let mut p40_ce_params = [0xaau8; 136];
+    assert_eq!(
+        crate::rmapi::gpu::ce_all_caps_for_gpu(
+            [0x130, 2, 0xa1],
+            0x1b38_10de,
+            0,
+            &p40_ce,
+            &mut p40_ce_params
+        ),
+        status::OK
+    );
+    let mut expected_p40_ce = [0u8; 136];
+    expected_p40_ce[0..8].copy_from_slice(&[0xe3, 0x03, 0xe3, 0x03, 0xe0, 0x03, 0xe0, 0x03]);
+    expected_p40_ce[0x80] = 0x0f;
+    assert_eq!(p40_ce_params, expected_p40_ce);
 }
 
 /// `0x20800111` on the Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers "GP100GL-A"
@@ -10047,6 +10558,58 @@ fn gsp_rm_power_limit_set_is_not_accepted_locally() {
     let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
     assert_eq!(gv100.control(set, &mut request(200_000)), 0);
     assert_eq!(gv100.facts().power_limit_mw, 200_000);
+}
+
+#[test]
+fn gv100_pcie_fallback_and_vbios_pwr_limits_override() {
+    for pci in [0x1db4_10de, 0x1db6_10de] {
+        let pcie = GpuFacts::new(0x1400_00a1, pci, 0x1249_10de, 0xa1);
+        assert_eq!(pcie.power_limit_mw, 250_000);
+        assert_eq!(pcie.pwr_limits().min_mw, 100_000);
+        assert_eq!(pcie.pwr_limits().default_mw, 250_000);
+        assert_eq!(pcie.pwr_limits().max_mw, 250_000);
+    }
+
+    let mut sxm2 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    assert_eq!(sxm2.power_limit_mw, 300_000);
+    sxm2.set_vbios_pwr_limits(
+        crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 100_000,
+            default_mw: 250_000,
+            max_mw: 250_000,
+        },
+        false,
+    );
+    assert_eq!(sxm2.power_limit_mw, 250_000);
+    assert_eq!(sxm2.pwr_limits().max_mw, 250_000);
+
+    // An explicit operator limit equal to the previous default is preserved when valid.
+    sxm2.set_vbios_pwr_limits(
+        crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 100_000,
+            default_mw: 225_000,
+            max_mw: 260_000,
+        },
+        true,
+    );
+    assert_eq!(sxm2.power_limit_mw, 250_000);
+
+    // Malformed bounds (min > max) are ignored without panicking.
+    sxm2.set_vbios_pwr_limits(
+        crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 300_000,
+            default_mw: 250_000,
+            max_mw: 200_000,
+        },
+        false,
+    );
+    assert_eq!(sxm2.power_limit_mw, 250_000);
+    assert_eq!(sxm2.pwr_limits().max_mw, 260_000);
+
+    // Clearing VBIOS limits falls back to the board envelope while preserving an explicit cap.
+    sxm2.clear_vbios_pwr_limits(true);
+    assert_eq!(sxm2.power_limit_mw, 250_000);
+    assert_eq!(sxm2.pwr_limits().max_mw, 300_000);
 }
 
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
@@ -10942,6 +11505,82 @@ fn gp100_answers_the_clock_tables_nvidia_smi_reads() {
                 "{boot0:#x} {cmd:#x}"
             );
         }
+    }
+}
+
+/// `0x208001a4` on a Tesla P100 PCIe 16 GB: stock 580.178.04 prints "GPU Part Number
+/// 15F8-892-A1", the chip SKU "892" being the VBIOS BIT `'i'` string at +0x30 [O]. Read through
+/// the PROM window; a blank or unreadable field gives no SKU. Every other chip, and a P100
+/// without a SKU, keeps "<device>-896-A1".
+#[test]
+fn gp100_part_number_takes_the_chip_sku_from_the_vbios() {
+    // A PROM image with a BIT header at 0x100 and one `'i'` v2 token whose data is at 0x200.
+    let mut rom = std::vec![0u8; 0x1000];
+    rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    rom[0x108..0x10b].copy_from_slice(&[12, 6, 1]);
+    rom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x3c, 0, 0x00, 0x02]);
+    rom[0x230..0x23c].copy_from_slice(b"892\0\0\0\0\0\0\0\0\0");
+    let read = |rom: &[u8]| {
+        crate::rmapi::nvml_ctrl::read_prom_chip_sku(|addr: u64| {
+            let off = (addr - 0x30_0000) as usize;
+            rom.get(off..off + 4)
+                .map_or(0xbadf_1100, |w| u32::from_le_bytes(w.try_into().unwrap()))
+        })
+    };
+    assert_eq!(read(&rom), Some(*b"892\0"));
+    let mut blank = rom.clone();
+    blank[0x230..0x233].fill(0xff);
+    assert_eq!(read(&blank), None);
+    let mut short = rom.clone();
+    short[0x10e] = 0x32;
+    assert_eq!(read(&short), None);
+    let mut v1 = rom.clone();
+    v1[0x10d] = 1;
+    assert_eq!(read(&v1), None);
+    assert_eq!(read(&[]), None);
+    // A short version-2 `'i'` token before the full one is passed over.
+    let mut two = rom.clone();
+    two[0x10a] = 2;
+    two[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x20, 0, 0x00, 0x03]);
+    two[0x112..0x118].copy_from_slice(&[b'i', 2, 0x3c, 0, 0x00, 0x02]);
+    assert_eq!(read(&two), Some(*b"892\0"));
+    // 8-byte tokens: a field that ends on the last PROM byte is read, one byte further is not.
+    let mut end = std::vec![0u8; 0x10_0000];
+    end[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    end[0x108..0x10b].copy_from_slice(&[12, 8, 1]);
+    end[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x33, 0, 0xcd, 0xff, 0x0f, 0]);
+    end[0xf_fffd..].copy_from_slice(b"892");
+    assert_eq!(read(&end), Some(*b"892\0"));
+    end[0x110] = 0xce;
+    assert_eq!(read(&end), None);
+
+    let part = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0u8; 16];
+        assert_eq!(sub.control(CMD_GPU_GET_PART_NUMBER, &mut params), 0);
+        params
+    };
+    let answer = |device: u32, sku: &[u8; 4]| {
+        let mut want = std::vec![0u8; 16];
+        want[0..4].copy_from_slice(&device.to_le_bytes());
+        want[4..8].copy_from_slice(sku);
+        want[8] = 0xa;
+        want[12] = 1;
+        want
+    };
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().vbios_chip_sku = read(&rom).unwrap();
+    assert_eq!(part(&mut p100), answer(0x15f8, b"892\0"));
+    let mut unread = Gp100Subdevice::new();
+    assert_eq!(part(&mut unread), answer(0x15f8, b"896\0"), "SKU not read");
+    // Another P100 board, GV100 and GP102 keep the GV100 SKU, even with a SKU set.
+    for (boot0, pci) in [
+        (0x1300_00a1, 0x15f7_10de),
+        (0x1400_00a1, 0x1db5_10de),
+        (0x1320_00a1, 0x1b06_10de),
+    ] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        other.facts().vbios_chip_sku = *b"892\0";
+        assert_eq!(part(&mut other), answer(pci >> 16, b"896\0"), "{pci:#x}");
     }
 }
 

@@ -53,8 +53,6 @@ use nv_rs_core::{
 unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
-    fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
-    fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
@@ -192,17 +190,10 @@ impl bar2_setup::Io for Bar1Io<'_> {
         self.registers.write32(offset, value)
     }
     fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        let mut value = 0;
-        match unsafe { nv_rs_pci_bar2_read32(self.pci(), u64::from(offset), &mut value) } {
-            0 => Ok(value),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::read32(self.pci(), offset)
     }
     fn bar2_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        match unsafe { nv_rs_pci_bar2_write32(self.pci(), u64::from(offset), value) } {
-            0 => Ok(()),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::write32(self.pci(), offset, value)
     }
     /// The mappings are uncached, so stores are not buffered.
     fn write_combine_flush(&mut self) {}
@@ -782,7 +773,7 @@ pub(crate) fn run_runtime_hold(
             );
             loop {
                 match nv_rs_runtime_park_wait(pci) {
-                    0 => break,
+                    rc if rc <= 0 => break,
                     1 => {
                         let ok = on_gr_reset(io.registers);
                         nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });

@@ -14,6 +14,7 @@
 //! the parameter block in and out.
 pub mod abi;
 pub mod alloc_registry;
+pub mod build_versions;
 pub mod cache;
 pub mod channel;
 pub mod channel_image;
@@ -53,6 +54,8 @@ mod channel_oracle_tests;
 mod channel_tests;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod gp100_clock_stock_tests;
 #[cfg(test)]
 mod gpu_tests;
 #[cfg(test)]

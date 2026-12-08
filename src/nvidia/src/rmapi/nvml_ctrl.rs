@@ -17,14 +17,7 @@ fn get(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
-#[inline(always)]
-fn put(buf: &mut [u8], offset: usize, value: u32) {
-    let bytes = value.to_le_bytes();
-    buf[offset] = bytes[0];
-    buf[offset + 1] = bytes[1];
-    buf[offset + 2] = bytes[2];
-    buf[offset + 3] = bytes[3];
-}
+use crate::le::idx::put_u32 as put;
 
 #[inline(never)]
 fn zero_slice(buf: &mut [u8]) {
@@ -250,6 +243,53 @@ pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<b
     } else {
         None
     }
+}
+
+/// The chip SKU in the VBIOS: the first three characters of the 12-byte string at BIT `'i'`
+/// data + 0x30 (envytools `envy_bios_parse_bit_i`, field `unk30`). It is the `chipSku` that
+/// `NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS` puts between the PCI device id and the chip revision
+/// (`GPU_PART_NUMBER_FMT` "%04X-%s-%X%X", `NV2080_MAX_CHIP_SKU_LENGTH` = 4). Returns the SKU
+/// NUL-terminated, or `None` unless the three characters are ASCII alphanumerics (a blank
+/// field, or bytes of a PRI error word).
+pub fn chip_sku_from_bit_i(info: &[u8]) -> Option<[u8; 4]> {
+    let sku = info.get(0x30..0x33)?;
+    if !sku.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    Some([sku[0], sku[1], sku[2], 0])
+}
+
+/// Reads the chip SKU ([`chip_sku_from_bit_i`]) through the PROM window: the first BIT `'i'`
+/// token with data version 2 and at least 0x33 data bytes.
+#[inline(never)]
+pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
+    const TOKEN_INFO: u8 = 0x69;
+    const SKU_END: u32 = 0x33;
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        if prom_u8(&mut rd32, p) != TOKEN_INFO || prom_u8(&mut rd32, p + 1) != 2 {
+            continue;
+        }
+        let size = u32::from(prom_u16(&mut rd32, p + 2));
+        let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
+        if size < SKU_END {
+            continue;
+        }
+        if dptr == 0 || dptr > PROM_BYTES - SKU_END {
+            return None;
+        }
+        let mut info = [0u8; SKU_END as usize];
+        let mut j = 0x30u32;
+        while j < SKU_END {
+            info[j as usize] = prom_u8(&mut rd32, dptr + j);
+            j += 1;
+        }
+        return chip_sku_from_bit_i(&info);
+    }
+    None
 }
 
 /// Finds the BIT header (`ff b8 "BIT" 00`) in the first 4 KiB of the PROM and returns
@@ -704,12 +744,18 @@ pub fn gpu_oem_board_info(params: &mut [u8]) -> NvStatus {
 /// GPU part number, 16 bytes): `"1DB5-896-A1"`.
 #[inline(never)]
 pub fn gpu_part_number(device_id: u16, params: &mut [u8]) -> NvStatus {
+    gpu_part_number_with_sku(device_id, *b"896\0", params)
+}
+
+/// 0x208001a4 with the chip SKU given (`chipSku`, NUL-terminated), revision A1.
+#[inline(never)]
+pub fn gpu_part_number_with_sku(device_id: u16, chip_sku: [u8; 4], params: &mut [u8]) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
     put(params, 0x00, u32::from(device_id));
-    put(params, 0x04, 0x0036_3938); // "896\0"
+    params[0x04..0x08].copy_from_slice(&chip_sku);
     put(params, 0x08, 0x0000_000a); // major rev A
     put(params, 0x0c, 0x0000_0001); // minor rev 1
     status::OK
@@ -1504,12 +1550,23 @@ pub const GP100_PCIE_16GB_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 250_000,
 };
 
-/// Returns the power policy envelope for `[arch, imp, rev]` and the PCI device/vendor word.
-/// The envelope is the board's: only the Tesla P100 PCIe 16 GB (10de:15f8) differs from
-/// [`pwr_limits_for_arch`]; other GP100 boards (not observed) keep it.
+/// Tesla V100 PCIe 16 GB (`10de:1db4`) and 32 GB (`10de:1db6`) fallback board envelope:
+/// min 100 W, default and max 250 W, matching stock 580.178.04 VBIOS `PWR_POLICY` [O].
+/// Used when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read).
+pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 100_000,
+    default_mw: 250_000,
+    max_mw: 250_000,
+};
+
+/// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
+/// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
-    if arch[0] == 0x130 && arch[1] == 0 && pci_device_id >> 16 == 0x15f8 {
+    let dev = pci_device_id >> 16;
+    if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
         GP100_PCIE_16GB_PWR_LIMITS
+    } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
+        GV100_PCIE_PWR_LIMITS
     } else {
         pwr_limits_for_arch(arch)
     }

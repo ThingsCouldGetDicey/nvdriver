@@ -65,8 +65,6 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
-    fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-    fn nv_rs_pci_bar2_write32(pci: *mut core::ffi::c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
     fn nv_rs_hardware_inventory_firmware(
         pci: *mut core::ffi::c_void,
@@ -537,21 +535,10 @@ impl bar2_setup::Io for Bar2Io<'_> {
         nv_rs_core::gpu::registers::RegisterIo::write32(self.registers, offset, value)
     }
     fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        let mut value = 0;
-        match unsafe {
-            nv_rs_pci_bar2_read32(self.registers.pci_token(), u64::from(offset), &mut value)
-        } {
-            0 => Ok(value),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::read32(self.registers.pci_token(), offset)
     }
     fn bar2_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        match unsafe {
-            nv_rs_pci_bar2_write32(self.registers.pci_token(), u64::from(offset), value)
-        } {
-            0 => Ok(()),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::write32(self.registers.pci_token(), offset, value)
     }
     /// The mapping is uncached, so stores are not buffered.
     fn write_combine_flush(&mut self) {}
@@ -837,12 +824,12 @@ fn upper_levels(
         return;
     };
     let nvdec = nvdec_bringup::run(lease, guard, firmware);
-    upper.nvdec = Some(nvdec);
-    if nvdec != Ok(()) {
+    upper.nvdec = Some(nvdec.map(|_| ()));
+    let Ok(nvdec_present) = nvdec else {
         unsafe { nv_rs_bringup_note(pci, fifo_bringup::NOTE_STAGE, fifo_bringup::STAGE_NOT_RUN) };
         top_not_run(pci);
         return;
-    }
+    };
     let mut heap = computed.heap_after_test().ok();
     if !acr {
         let mut graphics = gr_bringup::Level::new(lease, firmware, computed);
@@ -858,7 +845,7 @@ fn upper_levels(
     let mut placed = None;
     if let Some((after, first)) = heap
         .as_ref()
-        .and_then(|model| acr_bringup::place_first(pci, model))
+        .and_then(|model| acr_bringup::place_first(pci, model, nvdec_present))
     {
         heap = Some(after);
         placed = Some(first);
@@ -1414,7 +1401,7 @@ impl<'a> StageOwner<'a> {
         let nvdec = match &self.firmware {
             _ if ran => upper_nvdec,
             Some(firmware) if outcome == Ok(NvStatus::OK) => {
-                Some(nvdec_bringup::run(self.lease, guard, firmware))
+                Some(nvdec_bringup::run(self.lease, guard, firmware).map(|_| ()))
             }
             _ => None,
         };
@@ -2394,8 +2381,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // applied after admission, so a probed board with a small administrative
     // limit stays admitted and is clamped, never rejected.
     let probed = probed_vram_bytes.is_some();
+    // Tesla M60 / P40 are gated like GP100 (no synthetic 16 GiB admission without a physical probe).
+    let pci_device = lease.device()?;
     let vram_bytes = match nv_rs_core::mmu::vram::legacy_runtime_capacity(
         profile.id,
+        pci_device,
         probed,
         probed_vram_bytes.unwrap_or(0),
         effective_vram_limit_mb(pci),
@@ -2604,13 +2594,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            let mut park_err: Option<i32> = None;
             loop {
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
                     1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                     2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
-                    _ => break,
+                    rc => {
+                        if rc < 0 {
+                            park_err = Some(rc);
+                        }
+                        break;
+                    }
                 }
             }
             let mut restore_err: Option<i32> = None;
@@ -2652,7 +2648,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             crate::rmapi_node::deactivate_runtime(pci);
-            return match restore_err {
+            return match restore_err.or(park_err) {
                 Some(err) => Err(err),
                 None => Ok(()),
             };
