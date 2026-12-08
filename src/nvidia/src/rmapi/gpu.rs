@@ -6960,13 +6960,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os: &mut dyn OsMemory,
     ) -> bool {
         let (notify_handle, os_record) = notification;
-        let mut first = None;
-        for (idx, slot) in self.semsurf_waiters.iter().enumerate() {
-            let Some(w) = slot else { continue };
+        let classify = |w: &SemSurfWaiter| -> Option<bool> {
             if (w.client, w.handle, w.index, w.wait_val, w.notify_handle)
                 != (client, handle, index, wait_val, notify_handle)
             {
-                continue;
+                return None;
             }
             let stale = Some(w.os_record) != os_record;
             if stale
@@ -6974,14 +6972,28 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     || w.os_record == 0
                     || self.events.record_by_serial(client, w.os_record).is_some())
             {
-                continue;
+                return None;
             }
+            Some(stale)
+        };
+        if self.semsurf_waiter_count == 1 {
+            let idx = self
+                .semsurf_waiters
+                .iter()
+                .position(|slot| slot.as_ref().and_then(&classify).is_some());
+            if let Some(idx) = idx {
+                self.remove_semsurf_waiter_at(idx, os);
+                return true;
+            }
+            return false;
+        }
+        let mut first = None;
+        for (idx, slot) in self.semsurf_waiters.iter().enumerate() {
+            let Some(w) = slot else { continue };
+            let Some(stale) = classify(w) else { continue };
             let candidate = (stale, w.order, idx);
             if first.is_none_or(|old| candidate < old) {
                 first = Some(candidate);
-                if self.semsurf_waiter_count == 1 {
-                    break;
-                }
             }
         }
         if let Some((_, _, idx)) = first {
