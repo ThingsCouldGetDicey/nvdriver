@@ -1986,14 +1986,14 @@ impl Ga10xGsp {
         let q = self.queues;
         let w = self.shm_rd32(q.msgq_write_ptr()) % q.count;
         let r = self.shm_rd32(q.msgq_read_ptr()) % q.count;
-        (w + q.count - r) % q.count
+        fw::queue_used_normalized(w, r, q.count)
     }
 
     #[inline]
     fn msgq_used_from(&self, rptr: u32) -> u32 {
         let q = self.queues;
         let w = self.shm_rd32(q.msgq_write_ptr()) % q.count;
-        (w + q.count - rptr) % q.count
+        fw::queue_used_normalized(w, rptr, q.count)
     }
 
     /// One message into the element scratch (its RPC header and payload from offset 0). `Ok(None)`: none within
