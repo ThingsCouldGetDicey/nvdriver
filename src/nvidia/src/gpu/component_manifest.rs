@@ -50,6 +50,10 @@ pub enum Error {
     VersionMismatch(ComponentId),
     Unavailable(ComponentId),
     Unqualified(ComponentId),
+    DependencyOrder {
+        consumer: ComponentId,
+        provider: ComponentId,
+    },
 }
 
 /// A validated, immutable view of exactly one device's component metadata.
@@ -91,6 +95,47 @@ impl<'a> Manifest<'a> {
             return Err(Error::Unqualified(required.component));
         }
         Ok(entry)
+    }
+
+    /// Validate a proposed provider-before-consumer order for a set of roots.
+    /// The existing lifecycle planner supplies the order. All selected components,
+    /// including transitive requirements, must be present and compatible. This
+    /// preflight is read-only and is not an activation or teardown authority.
+    pub fn validate_plan(
+        &self,
+        scope: DeviceScope,
+        roots: &[Requirement],
+        order: &[Requirement],
+        policy: Policy,
+    ) -> Result<(), Error> {
+        if scope != self.scope {
+            return Err(Error::ForeignScope);
+        }
+        for (index, requirement) in order.iter().enumerate() {
+            if order[..index]
+                .iter()
+                .any(|r| r.component == requirement.component)
+            {
+                return Err(Error::Duplicate(requirement.component));
+            }
+            let entry = self.find(*requirement, policy)?;
+            for dep in entry.contract.requires {
+                self.find(*dep, policy)?;
+                if !order[..index].contains(dep) {
+                    return Err(Error::DependencyOrder {
+                        consumer: requirement.component,
+                        provider: dep.component,
+                    });
+                }
+            }
+        }
+        for root in roots {
+            self.find(*root, policy)?;
+            if !order.contains(root) {
+                return Err(Error::Missing(root.component));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve a single required component and its immediate dependencies.
@@ -341,6 +386,120 @@ mod tests {
                 .unwrap()
                 .resolve(s, req(NEW), Policy::PhysicallyQualified),
             Err(Error::Unqualified(MEM))
+        );
+    }
+    #[test]
+    fn lifecycle_plan_checks_transitive_dependencies_and_cycles() {
+        const FW: ComponentId = ComponentId {
+            kind: ComponentKind::Firmware,
+            instance: 0,
+        };
+        let s = scope(1);
+        let fw_dep = [req(FW)];
+        let entries = [
+            entry(s, NEW, &DEP, Qualification::Offline),
+            entry(s, MEM, &fw_dep, Qualification::Offline),
+            entry(s, FW, &[], Qualification::Offline),
+        ];
+        let m = Manifest::new(s, &entries).unwrap();
+        let order = [req(FW), req(MEM), req(NEW)];
+        assert_eq!(
+            m.validate_plan(s, &[req(NEW)], &order, Policy::CompatibilityOnly),
+            Ok(())
+        );
+        assert_eq!(
+            m.validate_plan(s, &[req(NEW)], &order[1..], Policy::CompatibilityOnly),
+            Err(Error::DependencyOrder {
+                consumer: MEM,
+                provider: FW
+            })
+        );
+        assert_eq!(
+            m.validate_plan(
+                s,
+                &[req(NEW)],
+                &[req(FW), req(MEM)],
+                Policy::CompatibilityOnly
+            ),
+            Err(Error::Missing(NEW))
+        );
+        assert_eq!(
+            m.validate_plan(
+                s,
+                &[req(NEW)],
+                &[req(FW), req(MEM), req(NEW), req(NEW)],
+                Policy::CompatibilityOnly
+            ),
+            Err(Error::Duplicate(NEW))
+        );
+        let cycle = [req(NEW)];
+        let cyclic = [
+            entries[0],
+            entries[1],
+            entry(s, FW, &cycle, Qualification::Offline),
+        ];
+        let m = Manifest::new(s, &cyclic).unwrap();
+        assert_eq!(
+            m.validate_plan(s, &[req(NEW)], &order, Policy::CompatibilityOnly),
+            Err(Error::DependencyOrder {
+                consumer: FW,
+                provider: NEW
+            })
+        );
+    }
+
+    #[test]
+    fn existing_engine_planner_orders_synthetic_components() {
+        use super::super::engine_set::{Construction, EngineSet, List, Order};
+        // Synthetic class IDs, solely for this host-side test.
+        let order = [
+            Order {
+                class_id: 1,
+                flags: 15,
+            },
+            Order {
+                class_id: 2,
+                flags: 15,
+            },
+        ];
+        let engines = EngineSet::build(&order, |_| 1, |_| Construction::Constructed).unwrap();
+        let s = scope(1);
+        let entries = [
+            entry(s, NEW, &DEP, Qualification::Offline),
+            entry(s, MEM, &[], Qualification::Offline),
+        ];
+        let m = Manifest::new(s, &entries).unwrap();
+        for list in List::ALL {
+            let ids = engines.list(list);
+            assert_eq!(ids.len(), 2);
+            let translate = |descriptor| match descriptor {
+                256 => req(MEM),
+                512 => req(NEW),
+                _ => panic!("unknown synthetic descriptor"),
+            };
+            let mut mapped = [translate(ids[0]), translate(ids[1])];
+            if matches!(list, List::Unload | List::Destroy) {
+                mapped.reverse();
+            }
+            assert_eq!(
+                m.validate_plan(s, &[req(NEW)], &mapped, Policy::CompatibilityOnly),
+                Ok(())
+            );
+        }
+        let invalid =
+            EngineSet::build(&[order[1], order[0]], |_| 1, |_| Construction::Constructed).unwrap();
+        assert_eq!(invalid.list(List::Init), &[512, 256]);
+        assert_eq!(
+            m.validate_plan(
+                s,
+                &[req(NEW)],
+                &[req(NEW), req(MEM)],
+                Policy::CompatibilityOnly
+            ),
+            Err(Error::DependencyOrder {
+                consumer: NEW,
+                provider: MEM
+            })
         );
     }
 }
