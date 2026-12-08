@@ -80,3 +80,71 @@ fn every_ad10x_chip_has_a_database() {
     }
     assert!(ad10x_db(5).is_none());
 }
+
+#[test]
+fn exact_profile_lookup_preserves_all_current_databases() {
+    for profile in crate::profile::PROFILES {
+        for row in profile.class_db {
+            assert_eq!(
+                chip_db(profile.class_db, row.chip_id & 0x3f0, row.chip_id & 0xf),
+                Some(row.classes)
+            );
+        }
+        for (architecture, implementation) in [(0x1d0, 2), (0x190, 0x192), (0x192, 0), (0x400, 2)] {
+            assert!(chip_db(profile.class_db, architecture, implementation).is_none());
+        }
+    }
+}
+
+#[test]
+fn synthetic_future_chip_reuses_report_source_and_class_list_pipeline() {
+    // Synthetic metadata only: no real chip ID, protocol or class support claimed.
+    use crate::profile::ChipClasses;
+    static CLASSES: [(u32, Eng); 3] = [
+        (0xf001, Eng::Gpu),
+        (0xf002, Eng::Reported(ReportedEngine::Caps(80))),
+        (0xf003, Eng::Reported(ReportedEngine::Fifo(81))),
+    ];
+    let rows = [ChipClasses {
+        name: "synthetic",
+        chip_id: 0x3f1,
+        classes: &CLASSES,
+    }];
+    let db = chip_db(&rows, 0x3f0, 1).unwrap();
+    struct Evidence {
+        caps: bool,
+        fifo: bool,
+    }
+    impl Engines for Evidence {
+        fn in_fifo(&self, t: u32) -> bool {
+            t == 81 && self.fifo
+        }
+        fn in_caps(&self, t: u32) -> bool {
+            t == 80 && self.caps
+        }
+    }
+    for (caps, fifo, expected) in [
+        (false, false, &[0xf001][..]),
+        (true, false, &[0xf001, 0xf002][..]),
+        (false, true, &[0xf001, 0xf003][..]),
+        (true, true, &[0xf001, 0xf002, 0xf003][..]),
+    ] {
+        let mut out = [0; 3];
+        let count = class_list(db, &Evidence { caps, fifo }, &mut out).unwrap();
+        assert_eq!(&out[..count], expected);
+    }
+    assert!(chip_db(&rows, 0x3f0, 2).is_none());
+    let duplicate = [
+        ChipClasses {
+            name: "a",
+            chip_id: 0x3f1,
+            classes: &CLASSES,
+        },
+        ChipClasses {
+            name: "b",
+            chip_id: 0x3f1,
+            classes: &[],
+        },
+    ];
+    assert!(chip_db(&duplicate, 0x3f0, 1).is_none());
+}
