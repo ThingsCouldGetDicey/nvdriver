@@ -5331,8 +5331,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 // Immediately service satisfied userspace waiters on this slot and shared-backing
                 // aliases; kernel callers drain kernel/auto waiters via `poll_semsurf_waiters`.
                 if !caller.is_kernel() {
-                    self.classes
-                        .service_user_semsurf_waiters(Some(rec.id), Some(index), None, os);
+                    self.classes.service_ready_user_semsurf_waiters(
+                        Some(rec.id),
+                        Some(index),
+                        None,
+                        os,
+                    );
                 }
                 status::OK
             }

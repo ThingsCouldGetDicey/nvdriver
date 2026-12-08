@@ -10106,6 +10106,13 @@ fn threshold_rescan_keeps_forward_progress_with_a_busy_backing() {
         }
         assert!(!node.classes.has_pending_semsurf_thresholds());
         assert_eq!(os.read_u64(busy, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+        for slot in 0..0x4000 / SEMSURF_STRIDE {
+            assert_eq!(
+                os.read_u64(healthy, slot * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF),
+                u64::MAX,
+                "healthy slot {slot} (unbuffered={unbuffered})"
+            );
+        }
     }
 }
 
