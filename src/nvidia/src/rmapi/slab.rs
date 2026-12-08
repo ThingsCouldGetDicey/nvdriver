@@ -313,7 +313,23 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     /// Ensures at least `extra` free (`None`) slots exist in the slab before mutating state.
     /// Returns `false` if `CAP != 0` would be exceeded or allocation fails.
     pub fn reserve_extra(&mut self, extra: usize) -> bool {
-        let mut free = self.slots.as_slice().iter().filter(|s| s.is_none()).count();
+        let free = self.slots.as_slice().iter().filter(|s| s.is_none()).count();
+        self.reserve_extra_from_free(extra, free)
+    }
+
+    /// For owners that already maintain an exact occupied-slot count.
+    /// Preserves the same growth, cap, allocation-failure and free-hint policy.
+    #[inline]
+    pub(super) fn reserve_extra_counted(&mut self, extra: usize, occupied: usize) -> bool {
+        let slots = self.slots.as_slice();
+        debug_assert_eq!(occupied, slots.iter().flatten().count());
+        let Some(free) = slots.len().checked_sub(occupied) else {
+            return false;
+        };
+        self.reserve_extra_from_free(extra, free)
+    }
+
+    fn reserve_extra_from_free(&mut self, extra: usize, mut free: usize) -> bool {
         while free < extra {
             if CAP != 0 && self.slots.as_slice().len() >= CAP {
                 return false;
@@ -574,6 +590,53 @@ impl<A: RmAlloc> HandleIndex<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counted_reservation_preserves_partial_growth_and_allocation_failure() {
+        struct LimitedSlots<T>(std::vec::Vec<Option<T>>);
+        impl<T> SlotStorage<T> for LimitedSlots<T> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[Option<T>] {
+                &self.0
+            }
+            fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+                &mut self.0
+            }
+            fn push_none(&mut self) -> Option<usize> {
+                if self.0.len() >= 3 {
+                    return None;
+                }
+                let i = self.0.len();
+                self.0.push(None);
+                Some(i)
+            }
+        }
+        struct Limited;
+        impl RmAlloc for Limited {
+            type Slots<T> = LimitedSlots<T>;
+            type Vec<T> = std::vec::Vec<T>;
+        }
+        let mut baseline: Slab<u32, 0, Limited> = Slab::new();
+        let mut counted: Slab<u32, 0, Limited> = Slab::new();
+        assert_eq!(baseline.insert(7), counted.insert(7));
+        for extra in [0, 1, 4, 2, 3, 1] {
+            assert_eq!(
+                baseline.reserve_extra(extra),
+                counted.reserve_extra_counted(extra, 1)
+            );
+            assert_eq!(&*baseline, &*counted);
+        }
+        assert_eq!(baseline.insert(8), counted.insert(8));
+        assert_eq!(baseline.clear_slot(0), counted.clear_slot(0));
+        assert_eq!(baseline.insert(9), counted.insert(9));
+        assert_eq!(&*baseline, &*counted);
+        let mut a: Slab<u32, 2> = Slab::new();
+        let mut b: Slab<u32, 2> = Slab::new();
+        assert_eq!(a.insert(7), b.insert(7));
+        assert_eq!(a.reserve_extra(3), b.reserve_extra_counted(3, 1));
+        assert_eq!(&*a, &*b);
+        assert!(b.reserve_extra_counted(1, 1));
+    }
 
     #[test]
     fn slots_cleared_in_place_are_reused() {

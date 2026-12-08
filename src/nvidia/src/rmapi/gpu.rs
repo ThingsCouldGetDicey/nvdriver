@@ -6208,7 +6208,7 @@ impl<A: RmAlloc> PendingSemSurfThresholds<A> {
     }
 
     fn reserve_extra(&mut self, extra: usize) -> bool {
-        self.slots.reserve_extra(extra)
+        self.slots.reserve_extra_counted(extra, self.len)
     }
 
     fn front_index(&self) -> Option<usize> {
@@ -15392,6 +15392,39 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
 #[cfg(test)]
 mod waiter_tests {
     use super::*;
+
+    #[test]
+    fn threshold_reservation_preserves_queue_and_reuses_retained_capacity() {
+        use crate::rmapi::slab::HostAlloc;
+        let mut queue = PendingSemSurfThresholds::<HostAlloc>::new();
+        assert!(queue.reserve_extra(512));
+        for index in 0..128 {
+            assert!(queue.push(PendingSemSurfThreshold {
+                pages: 1 + index % 2,
+                slot_index: index
+            }));
+        }
+        assert!(queue.reserve_extra(384));
+        assert_eq!(queue.slots.len(), 512);
+        // A transient failure rotates the first entry to the back.
+        queue.finish_front(true);
+        assert_eq!(queue.front().unwrap().slot_index, 1);
+        queue.remove_backing(2);
+        assert_eq!(queue.len, 64);
+        assert_eq!(queue.front().unwrap().slot_index, 2);
+        assert!(queue.reserve_extra(448));
+        assert_eq!(queue.slots.len(), 512);
+        assert!(queue.reserve_extra(449));
+        assert_eq!(queue.slots.len(), 513);
+        for index in (2..128).step_by(2).chain(core::iter::once(0)) {
+            assert_eq!(queue.front().unwrap().slot_index, index);
+            queue.finish_front(false);
+        }
+        assert_eq!(queue.len, 0);
+        assert!(queue.front().is_none());
+        assert!(queue.reserve_extra(513));
+        assert_eq!(queue.slots.len(), 513);
+    }
 
     #[test]
     fn unregistering_removes_the_waiter_registered_first() {
