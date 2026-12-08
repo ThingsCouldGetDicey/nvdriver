@@ -4432,16 +4432,15 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
             req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
             req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
         }
-        let call = Call {
-            caller: who,
-            escape: escape::RM_CONTROL,
-            control_node: true,
-        };
-        let mut p = params.to_vec();
-        let (rc, top) = escape_call(node, &call, &req, &mut p);
-        assert_eq!(rc, 0);
-        params.copy_from_slice(&p[..params.len()]);
-        word(&top, 28)
+        pr10_tests::run_escape(
+            node,
+            &mut memory::NoOs,
+            &mut pr10_tests::TestEngine::active(),
+            who,
+            escape::RM_CONTROL,
+            &mut req,
+            params,
+        )
     };
 
     let setup = |boot0: u32| -> (Node, u32, u32, u32) {
@@ -4676,7 +4675,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     sys_p[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes()); // LOCATION_PCI
     sys_p[64..72].copy_from_slice(&4096u64.to_le_bytes());
     let mut sem_os = pr10_tests::TestOs::default();
-    let mut sem_eng = crate::rmapi::channel::NoEngine;
+    let mut sem_eng = pr10_tests::TestEngine::active();
     assert_eq!(
         pr10_tests::alloc_with(
             &mut node,
@@ -4697,27 +4696,31 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     // Video memory backing (mem_h) must be rejected at semaphore_surface construction.
     sem_p[0..4].copy_from_slice(&mem_h.to_le_bytes());
     assert_eq!(
-        alloc_obj(
+        pr10_tests::alloc_with(
             &mut node,
+            &mut sem_os,
+            &mut sem_eng,
             c,
             cl,
             sub,
             sem_h,
             CLASS_SEMAPHORE_SURFACE,
-            &sem_p
+            &mut sem_p,
         ),
         status::INVALID_ARGUMENT.0
     );
     sem_p[0..4].copy_from_slice(&sem_sys_h.to_le_bytes());
     assert_eq!(
-        alloc_obj(
+        pr10_tests::alloc_with(
             &mut node,
+            &mut sem_os,
+            &mut sem_eng,
             c,
             cl,
             sub,
             sem_h,
             CLASS_SEMAPHORE_SURFACE,
-            &sem_p
+            &mut sem_p,
         ),
         status::OK.0
     );
@@ -6717,7 +6720,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 &[0; 16]
             )
             .0,
-            0
+            status::NOT_SUPPORTED.0
         );
         assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
 
@@ -6875,7 +6878,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 &[0; 16]
             )
             .0,
-            0
+            status::NOT_SUPPORTED.0
         );
         assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
     }
@@ -7311,7 +7314,6 @@ fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_com
 
 #[test]
 fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
-    use crate::rmapi::channel::NoEngine;
     use crate::rmapi::memory::{self, MappingContext, OsMemory, OsToken};
     use crate::rmapi::status;
     use nv_rs_abi::NvStatus;
@@ -7540,12 +7542,12 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         sem_buf: [0u8; 4096],
         unmapped_io: 0,
     };
-    let mut engine = NoEngine;
+    let mut engine = pr10_tests::TestEngine::active();
     let mut writes = UserWrites::default();
 
     let exec = |n: &mut Node,
                 o: &mut TestOs,
-                e: &mut NoEngine,
+                e: &mut pr10_tests::TestEngine,
                 who: Caller,
                 esc: u32,
                 top: &mut [u8],
@@ -7565,7 +7567,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     let mut udev_p = device_block(uclient);
     let alloc_obj = |n: &mut Node,
                      o: &mut TestOs,
-                     e: &mut NoEngine,
+                     e: &mut pr10_tests::TestEngine,
                      c: Caller,
                      cli: u32,
                      par: u32,
@@ -8335,7 +8337,6 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
 
 #[test]
 fn semsurf_32bit_max_submitted_stride() {
-    use crate::rmapi::channel::NoEngine;
     use crate::rmapi::memory::{self, MappingContext, OsMemory, OsToken};
     use crate::rmapi::status;
     use nv_rs_abi::NvStatus;
@@ -8507,13 +8508,13 @@ fn semsurf_32bit_max_submitted_stride() {
         next_tok: 0,
         buf: [0u8; 4096],
     };
-    let mut engine = NoEngine;
+    let mut engine = pr10_tests::TestEngine::active();
     let mut writes = UserWrites::default();
     let user = caller(11, true, 1);
     let client = root(&mut node, &user);
     let exec = |n: &mut Node,
                 o: &mut BufOs,
-                e: &mut NoEngine,
+                e: &mut pr10_tests::TestEngine,
                 esc: u32,
                 top: &mut [u8],
                 p: &mut [u8],
@@ -8776,7 +8777,6 @@ fn semsurf_threshold_lowering_retries_after_dma_unmap() {
 }
 
 fn check_semsurf_busy_retry(monitored: bool) {
-    use crate::rmapi::channel::NoEngine;
     use crate::rmapi::gpu::FiredSemWaiter;
     use crate::rmapi::memory::{MappingContext, OsMemory, OsToken};
     use crate::rmapi::status;
@@ -8948,13 +8948,13 @@ fn check_semsurf_busy_retry(monitored: bool) {
         busy_read: false,
         busy_write: false,
     };
-    let mut engine = NoEngine;
+    let mut engine = pr10_tests::TestEngine::active();
     let mut writes = UserWrites::default();
     let user = caller(11, true, 1);
     let client = root(&mut node, &user);
     let exec = |n: &mut Node,
                 o: &mut BusyOs,
-                e: &mut NoEngine,
+                e: &mut pr10_tests::TestEngine,
                 esc: u32,
                 top: &mut [u8],
                 p: &mut [u8],
@@ -12073,6 +12073,10 @@ pub(in crate::rmapi) mod pr10_tests {
     }
 
     impl Engine for TestEngine {
+        fn supports_semsurf_notify(&self, _: u32) -> bool {
+            self.space_active
+        }
+
         fn present(&self, _: u32) -> bool {
             self.space_active
         }

@@ -628,18 +628,16 @@ pub trait Engine {
     /// allocated VRAM extent before reuse.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
 
-    /// Called when the first semaphore-surface binding references `(gpu, notify_index)`.
-    /// The default returns `OK` without registering a notification. `LiveEngine` and
-    /// `LiveEnginePool` inherit it. On GA10x, `gsp_route::post` calls `ga10x_events::arm`
-    /// after `BIND_CHANNEL`. On pre-GSP GV100, `LiveEngine::arm_pgraph_irq` arms the
-    /// non-stall event handlers through `ga10x_events::gv100_alone` or `gv100_chain`.
+    fn supports_semsurf_notify(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Called when the first surface binding references this GPU and notification index.
     fn register_semsurf_notify(&mut self, _gpu: u32, _notify_index: u32) -> NvStatus {
         status::OK
     }
 
-    /// Called when the last semaphore-surface binding for `(gpu, notify_index)` is removed.
-    /// The default does nothing. `LiveEngine` and `LiveEnginePool` inherit it and leave
-    /// interrupt ownership with the GPU event paths described by [`Self::register_semsurf_notify`].
+    /// Called when the last surface binding for this GPU and notification index is removed.
     fn unregister_semsurf_notify(&mut self, _gpu: u32, _notify_index: u32) {}
 
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->

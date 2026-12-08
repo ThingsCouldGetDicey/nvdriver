@@ -5044,7 +5044,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_OBJECT_HANDLE;
         }
         let Some(rec) = self.classes.find_semsurf(entry.instance) else {
-            return status::OK;
+            return status::OBJECT_NOT_FOUND;
         };
         let h_device = match self.classes.find(request.client, entry.parent) {
             Some(p) if p.kind == Kind::Subdevice => p.parent,
@@ -5187,6 +5187,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    fn semsurf_event_record(
+        &self,
+        caller: &Caller,
+        client: u32,
+        notification: u64,
+    ) -> Result<u64, NvStatus> {
+        if caller.is_kernel() || notification == 0 {
+            return Ok(0);
+        }
+        u32::try_from(notification)
+            .ok()
+            .and_then(|fd| self.classes.events.record(client, fd))
+            .map(|event| event.serial)
+            .ok_or(status::OBJECT_NOT_FOUND)
+    }
+
     /// Host-side `NV_SEMAPHORE_SURFACE` (`0x00da`) waiter and value controls matching 580.178.04
     /// `semsurfCtrlCmdRegisterWaiter_IMPL` (`0x00da_0003`, 32 B),
     /// `semsurfCtrlCmdSetValue_IMPL` (`0x00da_0004`, 16 B), and
@@ -5249,50 +5265,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if new_val != 0 && new_val <= wait_val {
                     return status::INVALID_ARGUMENT;
                 }
-                let mut callback_fn = 0u64;
-                let mut callback_arg = 0u64;
-                let mut os_record = 0u64;
-                if notify_handle != 0 {
-                    if caller.is_kernel() {
-                        let Some((f, a)) = os.read_kernel_callback_ex(notify_handle) else {
-                            return status::INVALID_ARGUMENT;
-                        };
-                        if f == 0 {
-                            return status::INVALID_ARGUMENT;
-                        }
-                        callback_fn = f;
-                        callback_arg = a;
-                    } else {
-                        let fd = notify_handle as u32;
-                        let found_os =
-                            self.classes
-                                .events
-                                .os
-                                .iter()
-                                .flatten()
-                                .find(|o| {
-                                    o.client == request.client
-                                        && notify_handle <= u64::from(u32::MAX)
-                                        && o.fd == fd
-                                })
-                                .or_else(|| {
-                                    self.classes.events.os.iter().flatten().find(|o| {
-                                        o.client == request.client && o.serial == notify_handle
-                                    })
-                                })
-                                .or_else(|| {
-                                    let ev_h = u32::try_from(notify_handle).ok()?;
-                                    let ev = self.classes.events.event(request.client, ev_h)?;
-                                    self.classes.events.os.iter().flatten().find(|o| {
-                                        o.client == request.client && o.serial == ev.record
-                                    })
-                                });
-                        let Some(rec_os) = found_os else {
-                            return status::OBJECT_NOT_FOUND;
-                        };
-                        os_record = rec_os.serial;
+                let os_record =
+                    match self.semsurf_event_record(caller, request.client, notify_handle) {
+                        Ok(record) => record,
+                        Err(st) => return st,
+                    };
+                let (callback_fn, callback_arg) = if caller.is_kernel() && notify_handle != 0 {
+                    match os.read_kernel_callback_ex(notify_handle) {
+                        Some((f, a)) if f != 0 => (f, a),
+                        _ => return status::INVALID_ARGUMENT,
                     }
-                }
+                } else {
+                    (0, 0)
+                };
                 let cur = match self.classes.read_semsurf_value(&rec, index, os) {
                     Ok(v) => v,
                     Err(st) if st == status::BUSY_RETRY || st == status::NO_MEMORY => return st,
@@ -5363,11 +5348,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     atomic_pinned,
                     order: 0,
                 };
-                let Some(waiter_idx) = self.classes.add_semsurf_waiter(waiter) else {
-                    if atomic_pinned {
-                        self.classes.unpin_semsurf_atomic_backing(&rec, os);
+                let waiter_idx = match self.classes.add_semsurf_waiter(waiter) {
+                    Ok(idx) => idx,
+                    Err(st) => {
+                        if atomic_pinned {
+                            self.classes.unpin_semsurf_atomic_backing(&rec, os);
+                        }
+                        return st;
                     }
-                    return status::NO_MEMORY;
                 };
                 if let Err(st) = self
                     .classes
@@ -5427,12 +5415,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if index >= slot_count {
                     return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
                 }
+                let os_record =
+                    match self.semsurf_event_record(caller, request.client, notify_handle) {
+                        Ok(record) => record,
+                        Err(st) => return st,
+                    };
                 if self.classes.remove_semsurf_waiter(
                     request.client,
-                    rec.id,
+                    request.object,
                     index,
                     wait_val,
-                    notify_handle,
+                    (notify_handle, os_record),
                     os,
                 ) {
                     self.classes
@@ -5568,7 +5561,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return;
             }
         }
-        let _ = self.classes.remove_entry(client, object);
+        self.classes.remove_object_with(client, object, os, engine);
         if let Some(mem) = self.classes.memory.remove(client, object) {
             self.classes.release_unreferenced(&mem, os);
         }
@@ -6850,18 +6843,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             freed += 1;
         }
         let server = &self.server;
-        self.classes.clear_semsurf_notifies_for_gpu(
-            gpu_id,
-            |c| should_skip_client(c, server.client_owner(c)),
-            engine,
-        );
-        self.classes.retire_semsurf_waiters_for_gpu(
+        self.classes.remove_gpu_except(
             gpu_id,
             |c| should_skip_client(c, server.client_owner(c)),
             os,
+            engine,
         );
-        self.classes
-            .remove_gpu_except(gpu_id, |c| should_skip_client(c, server.client_owner(c)));
         self.classes.channels.recover_retired_channels_with_memory(
             engine,
             &mut self.classes.memory,

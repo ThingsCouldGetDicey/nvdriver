@@ -367,14 +367,7 @@ fn alloc_os_event_for(
         0
     );
     assert_eq!(word(&ev, 12), 0);
-    node.classes
-        .events
-        .os
-        .iter()
-        .flatten()
-        .find(|o| o.client == client && o.fd == fd)
-        .expect("os event allocated")
-        .serial
+    u64::from(fd)
 }
 
 fn free_os_event_for(
@@ -1077,13 +1070,13 @@ fn sem_surf_waiter_signal_split_wrap_alias_chain_retry_and_event_callback() {
     // - waiter 1 on 0xda02: wait >= 10 -> write 20, notify ev1
     // - waiter 2 on 0xda01: wait >= 20 -> write 30, notify ev2
     // - waiter 3 on 0xda01: wait >= 25 (unregistered before signal)
-    let ser1 = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 10);
-    let ser2 = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 11);
+    let fd1 = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 10);
+    let fd2 = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 11);
 
     let mut reg = [0u8; 32];
     reg[8..16].copy_from_slice(&10u64.to_le_bytes());
     reg[16..24].copy_from_slice(&20u64.to_le_bytes());
-    reg[24..32].copy_from_slice(&ser1.to_le_bytes());
+    reg[24..32].copy_from_slice(&fd1.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -1100,7 +1093,7 @@ fn sem_surf_waiter_signal_split_wrap_alias_chain_retry_and_event_callback() {
     );
     reg[8..16].copy_from_slice(&20u64.to_le_bytes());
     reg[16..24].copy_from_slice(&30u64.to_le_bytes());
-    reg[24..32].copy_from_slice(&ser2.to_le_bytes());
+    reg[24..32].copy_from_slice(&fd2.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -1117,7 +1110,7 @@ fn sem_surf_waiter_signal_split_wrap_alias_chain_retry_and_event_callback() {
     );
     reg[8..16].copy_from_slice(&25u64.to_le_bytes());
     reg[16..24].copy_from_slice(&0u64.to_le_bytes());
-    reg[24..32].copy_from_slice(&ser2.to_le_bytes());
+    reg[24..32].copy_from_slice(&fd2.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -1134,7 +1127,7 @@ fn sem_surf_waiter_signal_split_wrap_alias_chain_retry_and_event_callback() {
     );
     let mut unreg = [0u8; 24];
     unreg[8..16].copy_from_slice(&25u64.to_le_bytes());
-    unreg[16..24].copy_from_slice(&ser2.to_le_bytes());
+    unreg[16..24].copy_from_slice(&fd2.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -1167,7 +1160,7 @@ fn sem_surf_waiter_signal_split_wrap_alias_chain_retry_and_event_callback() {
         0
     );
     assert_eq!(os.read_u64(tok1, 0), 30);
-    assert_eq!(os.signaled_events, vec![ser1, ser2]);
+    assert_eq!(os.signaled_events, vec![fd1, fd2]);
     assert_eq!(os.posted_event_files, vec![who.owner, who.owner]);
 
     // GPU completion via semsurf_event_callback + retry without double-notify when write fails:
@@ -1175,7 +1168,7 @@ fn sem_surf_waiter_signal_split_wrap_alias_chain_retry_and_event_callback() {
     os.posted_event_files.clear();
     reg[8..16].copy_from_slice(&40u64.to_le_bytes());
     reg[16..24].copy_from_slice(&50u64.to_le_bytes());
-    reg[24..32].copy_from_slice(&ser1.to_le_bytes());
+    reg[24..32].copy_from_slice(&fd1.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -1203,11 +1196,11 @@ fn sem_surf_waiter_signal_split_wrap_alias_chain_retry_and_event_callback() {
     os.fail_kernel_write = false;
     node.semsurf_event_callback(&mut os, gpu_id, 0);
     assert_eq!(os.read_u64(tok1, 0), 50);
-    assert_eq!(os.signaled_events, vec![ser1]);
+    assert_eq!(os.signaled_events, vec![fd1]);
     assert_eq!(os.posted_event_files, vec![who.owner]);
     // Subsequent callback does not double-signal.
     node.semsurf_event_callback(&mut os, gpu_id, 0);
-    assert_eq!(os.signaled_events, vec![ser1]);
+    assert_eq!(os.signaled_events, vec![fd1]);
     assert_eq!(os.posted_event_files, vec![who.owner]);
 
     // Split 32-bit surface (0xda03) preserves upper 32 bits of maxSubmitted across wrap boundary.
@@ -1289,7 +1282,7 @@ fn sem_surf_waiter_scoped_to_client_os_event_and_ignores_freed_event() {
         0
     );
 
-    let serial_a = alloc_os_event_for(&mut node, &mut os, &mut eng, who_a, cl_a, 42);
+    let fd_a = alloc_os_event_for(&mut node, &mut os, &mut eng, who_a, cl_a, 42);
     let mut ev_obj_p = [0u8; 24];
     ev_obj_p[0..4].copy_from_slice(&cl_a.to_le_bytes());
     ev_obj_p[4..8].copy_from_slice(&sub_a.to_le_bytes());
@@ -1372,10 +1365,10 @@ fn sem_surf_waiter_scoped_to_client_os_event_and_ignores_freed_event() {
         0
     );
 
-    // Client B cannot register Client A's OsEvent serial or 0x79 event handle.
+    // Client B cannot register Client A's event fd or RM event handle.
     let mut wait_p = [0u8; 32];
     wait_p[8..16].copy_from_slice(&5u64.to_le_bytes());
-    wait_p[24..32].copy_from_slice(&serial_a.to_le_bytes());
+    wait_p[24..32].copy_from_slice(&fd_a.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -1406,7 +1399,26 @@ fn sem_surf_waiter_scoped_to_client_os_event_and_ignores_freed_event() {
         status::OBJECT_NOT_FOUND.0
     );
 
-    // Client A registers with its own 0x79 handle -> wakes who_a.owner.
+    // Client A's RM event handle is invalid until an OS event uses that descriptor.
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who_a,
+            cl_a,
+            0xda01,
+            0x00da_0003,
+            0,
+            &mut wait_p
+        ),
+        status::OBJECT_NOT_FOUND.0
+    );
+    let collision_file = Caller {
+        owner: 0x501,
+        ..who_a
+    };
+    alloc_os_event_for(&mut node, &mut os, &mut eng, collision_file, cl_a, 0x7901);
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -1437,12 +1449,12 @@ fn sem_surf_waiter_scoped_to_client_os_event_and_ignores_freed_event() {
         ),
         0
     );
-    assert_eq!(os.posted_event_files, vec![who_a.owner]);
+    assert_eq!(os.posted_event_files, vec![collision_file.owner]);
 
     // Freeing the OsEvent before completion must prevent posting a stale file handle.
     os.posted_event_files.clear();
     wait_p[8..16].copy_from_slice(&10u64.to_le_bytes());
-    wait_p[24..32].copy_from_slice(&serial_a.to_le_bytes());
+    wait_p[24..32].copy_from_slice(&fd_a.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -1557,10 +1569,10 @@ fn sem_surf_pr729_review_regressions_layout_atomic_threshold_fd_and_refs() {
     let hi_val = 0x0000_0001_0000_0005u64;
     // Register waiter for 0x1_0000_0005 through Node::control (semsurf_waiters),
     // then write 0x1_0000_0005 via SET_VALUE and verify 64-bit slot layout + satisfaction!
-    let ser_ev = alloc_os_event_for(&mut node, &mut os, &mut eng, who_a, cl_a, 50);
+    let fd_ev = alloc_os_event_for(&mut node, &mut os, &mut eng, who_a, cl_a, 50);
     let mut reg_hi = [0u8; 32];
     reg_hi[8..16].copy_from_slice(&hi_val.to_le_bytes());
-    reg_hi[24..32].copy_from_slice(&ser_ev.to_le_bytes());
+    reg_hi[24..32].copy_from_slice(&fd_ev.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -1612,7 +1624,7 @@ fn sem_surf_pr729_review_regressions_layout_atomic_threshold_fd_and_refs() {
     let mut reg_retry = [0u8; 32];
     reg_retry[8..16].copy_from_slice(&w_val.to_le_bytes());
     reg_retry[16..24].copy_from_slice(&w_new.to_le_bytes());
-    reg_retry[24..32].copy_from_slice(&ser_ev.to_le_bytes());
+    reg_retry[24..32].copy_from_slice(&fd_ev.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -1920,10 +1932,12 @@ fn sem_surf_pr729_review_regressions_layout_atomic_threshold_fd_and_refs() {
         owner: 0x503,
         ..who_c
     };
-    let s1 = alloc_os_event_for(&mut node, &mut os, &mut eng, f1, cl_c, 40);
-    let s2 = alloc_os_event_for(&mut node, &mut os, &mut eng, f2, cl_c, 41);
+    alloc_os_event_for(&mut node, &mut os, &mut eng, f1, cl_c, 40);
+    alloc_os_event_for(&mut node, &mut os, &mut eng, f2, cl_c, 41);
+    let s1 = node.classes.events.record(cl_c, 40).unwrap().serial;
+    let s2 = node.classes.events.record(cl_c, 41).unwrap().serial;
     let _s3 = alloc_os_event_for(&mut node, &mut os, &mut eng, f3, cl_c, s2 as u32);
-    // `notificationHandle = s2` matches `fd == s2` (file 0x503) BEFORE `serial == s2` (file 0x502).
+    // The fd selects file 0x503 even though file 0x502 has the same serial.
     os.posted_event_files.clear();
     let mut reg_fd = [0u8; 32];
     reg_fd[8..16].copy_from_slice(&3u64.to_le_bytes());
@@ -1942,7 +1956,7 @@ fn sem_surf_pr729_review_regressions_layout_atomic_threshold_fd_and_refs() {
         ),
         0
     );
-    // `notificationHandle = s1` has no matching `fd`, so it falls back to `serial == s1` (file 0x501).
+    // A serial with no matching fd cannot register or unregister a waiter.
     let mut reg_ser = [0u8; 32];
     reg_ser[8..16].copy_from_slice(&4u64.to_le_bytes());
     reg_ser[24..32].copy_from_slice(&s1.to_le_bytes());
@@ -1958,7 +1972,24 @@ fn sem_surf_pr729_review_regressions_layout_atomic_threshold_fd_and_refs() {
             0,
             &mut reg_ser,
         ),
-        0
+        status::OBJECT_NOT_FOUND.0
+    );
+    let mut unregister = [0u8; 24];
+    unregister[8..16].copy_from_slice(&3u64.to_le_bytes());
+    unregister[16..24].copy_from_slice(&s1.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who_c,
+            cl_c,
+            0xdac1,
+            0x00da_0005,
+            0,
+            &mut unregister
+        ),
+        status::OBJECT_NOT_FOUND.0
     );
     let mut set_3 = [0u8; 16];
     set_3[8..16].copy_from_slice(&3u64.to_le_bytes());
@@ -1993,7 +2024,7 @@ fn sem_surf_pr729_review_regressions_layout_atomic_threshold_fd_and_refs() {
         ),
         0
     );
-    assert_eq!(os.posted_event_files, vec![0x503, 0x501]);
+    assert_eq!(os.posted_event_files, vec![0x503]);
 
     // 6) PRRT_kwDOV-kH5s7AZKJy & PRRT_kwDOV-kH5s7AZKJ6:
     // Failed dup_object / import_slot must preserve source SemSurfEntry refcount;
@@ -2144,12 +2175,12 @@ fn sem_surf_pr729_review_regressions_layout_atomic_threshold_fd_and_refs() {
         0
     );
     assert_eq!(node.classes.find_semsurf(src_id).unwrap().refcount, 2);
-    let ser_b = alloc_os_event_for(&mut node, &mut os, &mut eng, who_b, cl_b, 60);
+    let fd_b = alloc_os_event_for(&mut node, &mut os, &mut eng, who_b, cl_b, 60);
     os.posted_event_files.clear();
     let mut reg_imp = [0u8; 32];
     reg_imp[8..16].copy_from_slice(&20u64.to_le_bytes());
     reg_imp[16..24].copy_from_slice(&25u64.to_le_bytes());
-    reg_imp[24..32].copy_from_slice(&ser_b.to_le_bytes());
+    reg_imp[24..32].copy_from_slice(&fd_b.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -2263,11 +2294,11 @@ fn sem_surf_round2_default_cas_auto_notify_shared_layout_and_atomic_set_value() 
 
     // 2) REGISTER_WAITER with notificationHandle=0 raising the counter must notify
     // an already-registered userspace waiter on the same slot.
-    let ev_ser = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 70);
+    let event_fd = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 70);
     os.posted_event_files.clear();
     let mut wait_a = [0u8; 32];
     wait_a[8..16].copy_from_slice(&10u64.to_le_bytes());
-    wait_a[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    wait_a[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -2730,12 +2761,12 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
 
     // 2) Auto-update REGISTER_WAITER on a non-atomic/bounced backing is rejected upfront
     //    with NOT_SUPPORTED and NOT enqueued.
-    let ev_ser = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 80);
+    let event_fd = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 80);
     os.non_atomic_tokens.push(tok_64);
     let mut auto_wait = [0u8; 32];
     auto_wait[8..16].copy_from_slice(&20u64.to_le_bytes());
     auto_wait[16..24].copy_from_slice(&30u64.to_le_bytes());
-    auto_wait[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    auto_wait[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -2754,7 +2785,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     // Plain waiter (new_val == 0) is still accepted on non-atomic backing.
     let mut plain_wait = [0u8; 32];
     plain_wait[8..16].copy_from_slice(&20u64.to_le_bytes());
-    plain_wait[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    plain_wait[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -2771,7 +2802,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     );
     let mut unreg = [0u8; 24];
     unreg[8..16].copy_from_slice(&20u64.to_le_bytes());
-    unreg[16..24].copy_from_slice(&ev_ser.to_le_bytes());
+    unreg[16..24].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -3003,7 +3034,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
             let mut reg = [0u8; 32];
             reg[0..8].copy_from_slice(&slot_i.to_le_bytes());
             reg[8..16].copy_from_slice(&wv.to_le_bytes());
-            reg[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+            reg[24..32].copy_from_slice(&event_fd.to_le_bytes());
             assert_eq!(
                 ctrl_with_flags(
                     &mut node,
@@ -3285,7 +3316,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
         .find_semsurf(node.classes.find(cl, 0xda52).unwrap().instance)
         .unwrap();
 
-    let ev_ser = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 90);
+    let event_fd = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 90);
 
     // 1a) `atomic_raise_split_32`: BOTH payload CAS and maxSubmitted rollback CAS fail.
     // Slot 0 starts at 10; slot 1 starts at 7. Register a waiter on slot 0 for 15 (which
@@ -3296,7 +3327,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
     os.write_u64(tok_raise_max, SEMSURF_STRIDE + SEMSURF_MAX_SUBMITTED_OFF, 7);
     let mut wait_15 = [0u8; 32];
     wait_15[8..16].copy_from_slice(&15u64.to_le_bytes());
-    wait_15[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    wait_15[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -3415,7 +3446,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
         let mut bad_wait = [0u8; 32];
         bad_wait[8..16].copy_from_slice(&20u64.to_le_bytes());
         bad_wait[16..24].copy_from_slice(&bad_new.to_le_bytes());
-        bad_wait[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+        bad_wait[24..32].copy_from_slice(&event_fd.to_le_bytes());
         assert_eq!(
             ctrl_with_flags(
                 &mut node,
@@ -3434,7 +3465,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
     assert!(os.atomic_pins.is_empty());
     let mut notify_only = [0u8; 32];
     notify_only[8..16].copy_from_slice(&20u64.to_le_bytes());
-    notify_only[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    notify_only[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -3452,7 +3483,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
     assert!(os.atomic_pins.is_empty());
     let mut unreg_only = [0u8; 24];
     unreg_only[8..16].copy_from_slice(&20u64.to_le_bytes());
-    unreg_only[16..24].copy_from_slice(&ev_ser.to_le_bytes());
+    unreg_only[16..24].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -3480,7 +3511,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
     let mut auto_reg = [0u8; 32];
     auto_reg[8..16].copy_from_slice(&25u64.to_le_bytes());
     auto_reg[16..24].copy_from_slice(&35u64.to_le_bytes());
-    auto_reg[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    auto_reg[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -3513,14 +3544,14 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
     node.classes
         .service_user_semsurf_waiters(Some(rec_64.id), Some(0), None, &mut os);
     assert_eq!(os.read_u64(tok_64, 0), 35);
-    assert_eq!(os.signaled_events, vec![ev_ser]);
+    assert_eq!(os.signaled_events, vec![event_fd]);
     assert_eq!(os.posted_event_files, vec![who.owner]);
     assert_eq!(os.atomic_unpins, vec![tok_64]);
     assert_eq!(os.read_u64(tok_64, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
     // Calling again does not duplicate the event.
     node.classes
         .service_user_semsurf_waiters(Some(rec_64.id), Some(0), None, &mut os);
-    assert_eq!(os.signaled_events, vec![ev_ser]);
+    assert_eq!(os.signaled_events, vec![event_fd]);
     assert_eq!(os.posted_event_files, vec![who.owner]);
 }
 
@@ -4677,7 +4708,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
     assert_eq!(st, 0);
 
-    let ev_ser = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 95);
+    let event_fd = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 95);
 
     // Allocate 64-bit backing (0x3ea0) and split backings (0x3ea1 sem, 0x3ea2 max).
     for h in [0x3ea0u32, 0x3ea1, 0x3ea2] {
@@ -4757,7 +4788,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     let mut reg = [0u8; 32];
     reg[8..16].copy_from_slice(&10u64.to_le_bytes());
     reg[16..24].copy_from_slice(&20u64.to_le_bytes());
-    reg[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    reg[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -4820,7 +4851,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     let mut reg_s0 = [0u8; 32];
     reg_s0[8..16].copy_from_slice(&50u64.to_le_bytes());
     reg_s0[16..24].copy_from_slice(&60u64.to_le_bytes());
-    reg_s0[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    reg_s0[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -4843,7 +4874,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     reg_s1[0..8].copy_from_slice(&1u64.to_le_bytes());
     reg_s1[8..16].copy_from_slice(&50u64.to_le_bytes());
     reg_s1[16..24].copy_from_slice(&60u64.to_le_bytes());
-    reg_s1[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    reg_s1[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -4865,7 +4896,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     reg_s8[0..8].copy_from_slice(&8u64.to_le_bytes());
     reg_s8[8..16].copy_from_slice(&20u64.to_le_bytes());
     reg_s8[16..24].copy_from_slice(&0x1_0000_0050u64.to_le_bytes());
-    reg_s8[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    reg_s8[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -5022,7 +5053,7 @@ fn sem_surf_round7_pending_rollback_capacity_recovery_retains_waiters() {
         .classes
         .find_semsurf(node.classes.find(cl, 0xdab0).unwrap().instance)
         .unwrap();
-    let ev_ser = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 96);
+    let event_fd = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 96);
 
     struct BusyRollbackOs<'a> {
         inner: &'a mut TestOs,
@@ -5115,7 +5146,7 @@ fn sem_surf_round7_pending_rollback_capacity_recovery_retains_waiters() {
     reg_s8[0..8].copy_from_slice(&8u64.to_le_bytes());
     reg_s8[8..16].copy_from_slice(&20u64.to_le_bytes());
     reg_s8[16..24].copy_from_slice(&0x1_0000_0050u64.to_le_bytes());
-    reg_s8[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    reg_s8[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -5339,7 +5370,7 @@ fn sem_surf_round7_transient_no_memory_retains_waiters() {
         .classes
         .find_semsurf(node.classes.find(cl, 0xdac1).unwrap().instance)
         .unwrap();
-    let ev_ser = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 97);
+    let event_fd = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 97);
 
     struct NoMemOs<'a> {
         inner: &'a mut TestOs,
@@ -5415,7 +5446,7 @@ fn sem_surf_round7_transient_no_memory_retains_waiters() {
     let mut reg = [0u8; 32];
     reg[8..16].copy_from_slice(&10u64.to_le_bytes());
     reg[16..24].copy_from_slice(&20u64.to_le_bytes());
-    reg[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    reg[24..32].copy_from_slice(&event_fd.to_le_bytes());
     for h in [0xdac0u32, 0xdac1] {
         assert_eq!(
             ctrl_with_flags(
@@ -5515,7 +5546,7 @@ fn sem_surf_round7_transient_no_memory_retains_waiters() {
     reg_split2[0..8].copy_from_slice(&2u64.to_le_bytes());
     reg_split2[8..16].copy_from_slice(&10u64.to_le_bytes());
     reg_split2[16..24].copy_from_slice(&0x1_0000_0030u64.to_le_bytes());
-    reg_split2[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    reg_split2[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -5612,7 +5643,7 @@ fn sem_surf_round7_transient_no_memory_retains_waiters() {
     reg1[0..8].copy_from_slice(&1u64.to_le_bytes());
     reg1[8..16].copy_from_slice(&10u64.to_le_bytes());
     reg1[16..24].copy_from_slice(&20u64.to_le_bytes());
-    reg1[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    reg1[24..32].copy_from_slice(&event_fd.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -5727,7 +5758,7 @@ fn sem_surf_round7_cas_contention_exhaustion_retains_waiters() {
         .classes
         .find_semsurf(node.classes.find(cl, 0xdad1).unwrap().instance)
         .unwrap();
-    let ev_ser = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 98);
+    let event_fd = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 98);
 
     // Mock OS that simulates GPU contention advancing the target slot by +1 before each CAS
     // so all 64 CAS attempts miss without reaching `desired`.
@@ -5789,7 +5820,7 @@ fn sem_surf_round7_cas_contention_exhaustion_retains_waiters() {
     let mut reg = [0u8; 32];
     reg[8..16].copy_from_slice(&10u64.to_le_bytes());
     reg[16..24].copy_from_slice(&1000u64.to_le_bytes());
-    reg[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+    reg[24..32].copy_from_slice(&event_fd.to_le_bytes());
     for h in [0xdad0u32, 0xdad1] {
         assert_eq!(
             ctrl_with_flags(
@@ -9729,7 +9760,7 @@ fn semsurf_gpu_completion_services_alias_waiters_with_destination_reservations()
                 atomic_pinned: true,
                 order: 0,
             })
-            .is_some());
+            .is_ok());
     }
     node.classes
         .update_semsurf_threshold_or_defer(&rec, 0, &mut os)
@@ -10232,8 +10263,8 @@ fn sparse_recorded_semsurf_threshold_retries_on_the_next_flush() {
         atomic_pinned: false,
         order: 0,
     };
-    for _ in 0..4096 {
-        assert!(node.classes.add_semsurf_waiter(waiter).is_some());
+    for _ in 0..super::gpu::SEMSURF_WAITERS_PER_CLIENT {
+        assert!(node.classes.add_semsurf_waiter(waiter).is_ok());
     }
     let offset = SEMSURF_MONITORED_FENCE_OFF;
     os.write_u64(pages, offset, 17);
@@ -10331,4 +10362,247 @@ fn recorded_semsurf_thresholds_share_the_rescan_budget() {
         .has_pending_semsurf_threshold_entry(pages, budget as u64));
     assert_eq!(node.classes.pending_semsurf_threshold_count(), half + 1);
     assert!(node.classes.pending_semsurf_threshold_rescan_armed());
+}
+
+#[test]
+fn gv100_without_semsurf_notifications_rejects_allocation() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(332, false, 1);
+    let client = root(&mut node, &who);
+    let (_, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    assert_eq!(
+        alloc(
+            &mut node,
+            &who,
+            subdevice,
+            CLASS_SEMAPHORE_SURFACE,
+            &[0; 16]
+        )
+        .0,
+        status::NOT_SUPPORTED.0
+    );
+}
+
+#[test]
+fn ref_memory_requires_a_surface_backing() {
+    let mut node = Box::new(Node::new());
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let who = caller(333, false, 1);
+    let (client, surface, _) = monitored_surface(&mut node, &mut os, &mut eng, who);
+    let parent = node.classes.find(client, surface).unwrap().parent;
+    let empty = surface + 1;
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            parent,
+            empty,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut [0; 16],
+        ),
+        status::OK.0
+    );
+    let mut params = [0x55; 8];
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            empty,
+            0x00da_0001,
+            0,
+            &mut params,
+        ),
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert_eq!(params, [0x55; 8]);
+}
+
+#[test]
+fn removing_client_releases_semsurf_bindings_waiters_and_refs() {
+    let mut node = Box::new(Node::new());
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let who = caller(334, false, 1);
+    let (client, surface, pages) = monitored_surface(&mut node, &mut os, &mut eng, who);
+    let entry = node.classes.find(client, surface).unwrap();
+    let device = node.classes.find(client, entry.parent).unwrap().parent;
+    let channel = 0x6f01u32;
+    for handle in [channel, channel + 1] {
+        assert_eq!(
+            node.classes
+                .insert_gsp_placeholder(client, handle, device, 0xc76f),
+            status::OK
+        );
+    }
+    let mut bind = [0; 40];
+    bind[0..4].copy_from_slice(&channel.to_le_bytes());
+    bind[4..8].copy_from_slice(&1u32.to_le_bytes());
+    bind[8..12].copy_from_slice(&12u32.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            surface,
+            0x00da_0002,
+            0,
+            &mut bind,
+        ),
+        status::OK.0
+    );
+    bind[0..4].copy_from_slice(&(channel + 1).to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            surface,
+            0x00da_0006,
+            0,
+            &mut bind,
+        ),
+        status::INVALID_OBJECT.0
+    );
+    assert!(eng.semsurf_notify_unregs.is_empty());
+
+    let alias = *node.classes.sem_surf(client, surface).unwrap();
+    assert_eq!(
+        node.classes
+            .insert_sem_surf_copy_for(client, surface, &alias),
+        status::INSERT_DUPLICATE_NAME
+    );
+    assert_eq!(
+        node.classes
+            .insert_sem_surf_copy_for(client, surface + 1, &alias),
+        status::OBJECT_NOT_FOUND
+    );
+
+    let fd = alloc_os_event_for(&mut node, &mut os, &mut eng, who, client, 20);
+    let mut wait = [0; 32];
+    wait[8..16].copy_from_slice(&10u64.to_le_bytes());
+    wait[16..24].copy_from_slice(&11u64.to_le_bytes());
+    wait[24..32].copy_from_slice(&fd.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            surface,
+            0x00da_0003,
+            0,
+            &mut wait,
+        ),
+        status::OK.0
+    );
+    node.classes
+        .record_pending_semsurf_threshold(entry.instance, 0);
+
+    node.classes.remove_client(client, &mut os, &mut eng);
+    assert_eq!(eng.semsurf_notify_regs, [(entry.gpu_id, 12)]);
+    assert_eq!(eng.semsurf_notify_unregs, [(entry.gpu_id, 12)]);
+    assert_eq!(os.atomic_pins, [pages]);
+    assert_eq!(os.atomic_unpins, [pages]);
+    assert_eq!(node.classes.events.os_event_count(), 0);
+    assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+    assert!(!node.classes.has_pending_semsurf_work());
+    assert!(node.classes.find_semsurf(entry.instance).is_none());
+    assert!(node.classes.sem_surf(client, surface).is_none());
+    assert!(node
+        .classes
+        .memory
+        .find(0, 0x8000_0000 | entry.instance)
+        .is_none());
+}
+
+#[test]
+fn semsurf_waiter_quota_bounds_service_and_defers_high_failed_slot() {
+    struct ReadFault<'a> {
+        inner: &'a mut TestOs,
+        failed_reads: usize,
+    }
+
+    impl OsMemory for ReadFault<'_> {
+        forward_page_memory!();
+        forward_memory!(
+            kernel_cmpxchg_u64,
+            kernel_write,
+            check_atomic_backing,
+            unpin_atomic_backing
+        );
+
+        fn kernel_read_u64_status(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            offset: u64,
+        ) -> Result<u64, NvStatus> {
+            if offset == 64 * SEMSURF_STRIDE {
+                self.failed_reads += 1;
+                return Err(status::BUSY_RETRY);
+            }
+            self.inner.kernel_read_u64_status(gpu, pages, offset)
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let who = caller(335, false, 1);
+    let (client, surface, pages) = monitored_surface(&mut node, &mut os, &mut eng, who);
+    let limit = SEMSURF_WAITERS_PER_CLIENT;
+    let mut wait = [0; 32];
+    wait[8..16].copy_from_slice(&10u64.to_le_bytes());
+    for index in 0..=limit {
+        wait[0..8].copy_from_slice(&((index % limit) as u64).to_le_bytes());
+        let new_value = if index == 0 { 11u64 } else { 0 };
+        wait[16..24].copy_from_slice(&new_value.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                client,
+                surface,
+                0x00da_0003,
+                0,
+                &mut wait,
+            ),
+            if index < limit {
+                status::OK.0
+            } else {
+                status::INSUFFICIENT_RESOURCES.0
+            }
+        );
+    }
+    os.write_u64(pages, 0, 10);
+    os.write_u64(pages, 64 * SEMSURF_STRIDE, 10);
+    let mut fault = ReadFault {
+        inner: &mut os,
+        failed_reads: 0,
+    };
+    node.classes
+        .service_ready_user_semsurf_waiters(None, None, None, &mut fault);
+    assert_eq!(fault.failed_reads, 1);
+    assert_eq!(os.read_u64(pages, 0), 11);
+    let threshold = 64 * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
+    assert_eq!(os.read_u64(pages, threshold), 10);
+    node.classes
+        .service_ready_user_semsurf_waiters(None, None, None, &mut os);
+    assert_eq!(os.read_u64(pages, threshold), u64::MAX);
 }

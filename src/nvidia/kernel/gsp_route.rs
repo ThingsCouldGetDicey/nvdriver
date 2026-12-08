@@ -4093,11 +4093,13 @@ fn exec_mm_op(
                 };
             }
             if cur >= wait_val {
-                let _ = node.classes.update_semsurf_threshold_or_defer(
-                    &rec,
-                    sem_idx,
-                    &mut crate::rmapi_node::memory_os::KernelOs,
-                );
+                node.classes
+                    .update_semsurf_threshold_or_defer(
+                        &rec,
+                        sem_idx,
+                        &mut crate::rmapi_node::memory_os::KernelOs,
+                    )
+                    .map_err(|st| st.0)?;
                 Ok(true)
             } else {
                 crate::ga10x_events::arm(g);

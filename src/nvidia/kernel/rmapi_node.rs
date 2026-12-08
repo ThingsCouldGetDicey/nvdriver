@@ -1368,7 +1368,11 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.remove_client(client);
-            (&mut *ptr).classes.remove_client(client);
+            (&mut *ptr).classes.remove_client(
+                client,
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            );
         }
     }
 }
@@ -1379,7 +1383,12 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.remove_gpu(gpu_id);
-            (&mut *ptr).classes.remove_gpu(gpu_id);
+            (&mut *ptr).classes.remove_gpu_except(
+                gpu_id,
+                |_| false,
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            );
         }
     }
 }

@@ -182,7 +182,7 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn record(&self, client: u32, fd: u32) -> Option<OsEvent> {
+    pub(super) fn record(&self, client: u32, fd: u32) -> Option<OsEvent> {
         self.os
             .iter()
             .flatten()
