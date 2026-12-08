@@ -10670,3 +10670,68 @@ fn semsurf_waiter_quota_bounds_service_and_defers_high_failed_slot() {
         .service_ready_user_semsurf_waiters(None, None, None, &mut os);
     assert_eq!(os.read_u64(pages, threshold), u64::MAX);
 }
+
+#[test]
+fn two_blocked_first_page_backings_both_initialize_writable_suffixes() {
+    struct TwoFirstPageFault<'a> {
+        inner: &'a mut TestOs,
+        first_a: OsToken,
+        first_b: OsToken,
+    }
+
+    impl OsMemory for TwoFirstPageFault<'_> {
+        forward_page_memory!();
+        forward_memory!(kernel_read, kernel_read_u64_status, kernel_read_u32_status);
+
+        fn schedule_semsurf_work(&mut self) {
+            self.inner.schedule_semsurf_work();
+        }
+
+        fn kernel_write(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            offset: u64,
+            bytes: &[u8],
+        ) -> NvStatus {
+            if (pages == self.first_a || pages == self.first_b) && offset < 0x1000 {
+                return status::BUSY_RETRY;
+            }
+            self.inner.kernel_write(gpu, pages, offset, bytes)
+        }
+    }
+
+    let size = 0x2000;
+    let slots = size / SEMSURF_STRIDE;
+    let per_page = 0x1000 / SEMSURF_STRIDE;
+    let (mut node, mut os, id, [a, b]) = threshold_rescan_surfaces([size, size]);
+    let offset = |slot| slot * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
+    node.classes.fail_pending_semsurf_threshold_insert = true;
+    node.classes.record_pending_semsurf_threshold(id, 0);
+    node.classes.fail_pending_semsurf_threshold_insert = false;
+    node.classes.fail_semsurf_rescan_backings = true;
+
+    for _ in 0..12 {
+        node.classes
+            .flush_pending_semsurf_thresholds(&mut TwoFirstPageFault {
+                inner: &mut os,
+                first_a: a,
+                first_b: b,
+            });
+    }
+
+    for slot in per_page..slots {
+        assert_eq!(
+            os.read_u64(a, offset(slot)),
+            u64::MAX,
+            "backing A writable suffix slot {slot} was starved"
+        );
+        assert_eq!(
+            os.read_u64(b, offset(slot)),
+            u64::MAX,
+            "backing B writable suffix slot {slot} was starved"
+        );
+    }
+    assert_eq!(os.read_u64(a, offset(0)), 17);
+    assert_eq!(os.read_u64(b, offset(0)), 17);
+}

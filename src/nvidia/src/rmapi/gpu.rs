@@ -6290,6 +6290,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pending_semsurf_thresholds: PendingSemSurfThresholds<A>,
     semsurf_rescan: Option<PendingSemSurfThreshold>,
     semsurf_rescan_revisit: Option<PendingSemSurfThreshold>,
+    semsurf_rescan_revisit_next: Option<PendingSemSurfThreshold>,
     semsurf_rescan_retrying_backing: Option<memory::OsToken>,
     in_flight_split: InFlightSplitGuard,
     split_failures: Slab<SplitSlotFailure, 0, A>,
@@ -6358,6 +6359,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             pending_semsurf_thresholds: PendingSemSurfThresholds::new(),
             semsurf_rescan: None,
             semsurf_rescan_revisit: None,
+            semsurf_rescan_revisit_next: None,
             semsurf_rescan_retrying_backing: None,
             in_flight_split: InFlightSplitGuard::new(),
             split_failures: Slab::new(),
@@ -6644,6 +6646,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         {
             self.semsurf_rescan_revisit = Some(start);
         }
+        if let Some(active) = self.semsurf_rescan_retrying_backing
+            && start.pages > active
+            && self
+                .semsurf_rescan_revisit_next
+                .is_none_or(|old| (start.pages, start.slot_index) < (old.pages, old.slot_index))
+        {
+            self.semsurf_rescan_revisit_next = Some(start);
+        }
     }
 
     fn arm_semsurf_threshold_rescan(&mut self) {
@@ -6653,6 +6663,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     fn clear_semsurf_threshold_rescan(&mut self) {
         self.semsurf_rescan = None;
         self.semsurf_rescan_revisit = None;
+        self.semsurf_rescan_revisit_next = None;
         self.semsurf_rescan_retrying_backing = None;
     }
 
@@ -6823,6 +6834,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 ThresholdRescanResult::Complete => {}
                 ThresholdRescanResult::Paused(slot_index) => {
                     self.semsurf_rescan = Some(PendingSemSurfThreshold { pages, slot_index });
+                    if slot_index == 0 && self.semsurf_rescan_retrying_backing.is_some() {
+                        self.semsurf_rescan_retrying_backing = Some(pages);
+                    }
                     return;
                 }
             }
@@ -6834,11 +6848,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 slot_index: 0,
             };
         }
-        self.semsurf_rescan = self.semsurf_rescan_revisit.take();
+        let next_revisit = self.semsurf_rescan_revisit_next.take();
+        let lowest_revisit = self.semsurf_rescan_revisit.take();
+        self.semsurf_rescan = next_revisit.or(lowest_revisit);
         self.semsurf_rescan_retrying_backing = self
             .semsurf_rescan
             .filter(|cursor| cursor.pages != 0)
             .map(|cursor| cursor.pages);
+        if self.semsurf_rescan.is_some()
+            && lowest_revisit.is_some()
+            && self.semsurf_rescan != lowest_revisit
+        {
+            self.semsurf_rescan_revisit = lowest_revisit;
+        }
     }
 
     #[inline(never)]
