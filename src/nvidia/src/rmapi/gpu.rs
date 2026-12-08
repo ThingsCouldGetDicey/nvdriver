@@ -6287,6 +6287,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, MAX_SEMSURF_WAITERS, A>,
+    // Exact occupied count; keep physical slot order and allocation hints unchanged.
+    semsurf_waiter_count: usize,
     pending_semsurf_thresholds: PendingSemSurfThresholds<A>,
     semsurf_rescan: Option<PendingSemSurfThreshold>,
     semsurf_rescan_revisit: Option<PendingSemSurfThreshold>,
@@ -6356,6 +6358,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             user_shared_data_polls: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
+            semsurf_waiter_count: 0,
             pending_semsurf_thresholds: PendingSemSurfThresholds::new(),
             semsurf_rescan: None,
             semsurf_rescan_revisit: None,
@@ -6474,6 +6477,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         dirty_count += 1;
                     }
                     *wslot = None;
+                    self.semsurf_waiter_count -= 1;
                     if w.atomic_pinned {
                         Self::unpin_semsurf_atomic_backing_in(&self.memory, &rec, os);
                     }
@@ -6579,13 +6583,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Result<usize, NvStatus> {
-        if self
-            .semsurf_waiters
-            .iter()
-            .flatten()
-            .filter(|w| w.client == waiter.client)
-            .count()
-            >= SEMSURF_WAITERS_PER_CLIENT
+        if self.semsurf_waiter_count >= SEMSURF_WAITERS_PER_CLIENT
+            && self
+                .semsurf_waiters
+                .iter()
+                .flatten()
+                .filter(|w| w.client == waiter.client)
+                .take(SEMSURF_WAITERS_PER_CLIENT)
+                .count()
+                >= SEMSURF_WAITERS_PER_CLIENT
         {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
@@ -6593,7 +6599,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             Self::monitored_threshold_surface(&self.memory, &self.semsurfs, &surface).is_some()
         });
         if has_threshold {
-            let live = self.semsurf_waiters.iter().flatten().count();
+            let live = self.semsurf_waiter_count;
             if !self
                 .pending_semsurf_thresholds
                 .reserve_extra(live.saturating_add(1))
@@ -6603,7 +6609,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         waiter.order = self.next_waiter_order;
         self.next_waiter_order += 1;
-        self.semsurf_waiters.insert(waiter).ok_or(status::NO_MEMORY)
+        let idx = self
+            .semsurf_waiters
+            .insert(waiter)
+            .ok_or(status::NO_MEMORY)?;
+        self.semsurf_waiter_count += 1;
+        Ok(idx)
     }
 
     pub fn has_pending_semsurf_thresholds(&self) -> bool {
@@ -6968,6 +6979,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let candidate = (stale, w.order, idx);
             if first.is_none_or(|old| candidate < old) {
                 first = Some(candidate);
+                if self.semsurf_waiter_count == 1 {
+                    break;
+                }
             }
         }
         if let Some((_, _, idx)) = first {
@@ -6978,6 +6992,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub fn remove_semsurf_waiter_at(&mut self, idx: usize, os: &mut dyn OsMemory) {
         let waiter = self.semsurf_waiters[idx].take().unwrap();
+        self.semsurf_waiter_count -= 1;
         if waiter.atomic_pinned {
             if let Some(rec) = self.find_semsurf(waiter.semsurf_id) {
                 self.unpin_semsurf_atomic_backing(&rec, os);
@@ -6986,7 +7001,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn has_semsurf_waiters(&self) -> bool {
-        self.semsurf_waiters.iter().any(Option::is_some)
+        #[cfg(test)]
+        assert_eq!(
+            self.semsurf_waiter_count,
+            self.semsurf_waiters.iter().flatten().count()
+        );
+        self.semsurf_waiter_count != 0
     }
 
     pub fn has_pending_semsurf_work(&self) -> bool {
@@ -7048,6 +7068,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     dirty_count += 1;
                 }
                 *wslot = None;
+                self.semsurf_waiter_count -= 1;
                 if w.atomic_pinned {
                     if let Some(rec) = rec {
                         Self::unpin_semsurf_atomic_backing_in(&self.memory, &rec, os);
@@ -7114,6 +7135,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     }
                 }
                 *wslot = None;
+                self.semsurf_waiter_count -= 1;
                 retired += 1;
                 if w.atomic_pinned {
                     if let Some(rec) = rec {
@@ -8144,6 +8166,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         mut reserve_callback: impl FnMut(u32) -> Option<R>,
         mut emit: impl FnMut(usize, FiredSemWaiter, Option<R>),
     ) -> usize {
+        if capacity == 0 || !self.has_semsurf_waiters() {
+            return 0;
+        }
         let mut emitted = 0usize;
         let mut chain_passes = 0u32;
         loop {
@@ -8160,6 +8185,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 };
                 let Some(rec) = Self::find_semsurf_in(&self.semsurfs, w.semsurf_id) else {
                     *slot = None;
+                    self.semsurf_waiter_count -= 1;
                     continue;
                 };
                 if gpu_filter.is_some_and(|gpu| {
@@ -8238,6 +8264,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     }
                 }
                 *slot = None;
+                self.semsurf_waiter_count -= 1;
                 if w.atomic_pinned {
                     Self::unpin_semsurf_atomic_backing_in(&self.memory, &rec, os);
                 }
@@ -8276,7 +8303,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     self.refresh_semsurf_threshold_after_removal(&rec, idx, os);
                 }
             }
-            if emitted >= capacity {
+            if emitted >= capacity || !self.has_semsurf_waiters() {
                 break;
             }
             if dirty_overflow {
@@ -8313,6 +8340,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gpu_filter: Option<u32>,
         os: &mut dyn OsMemory,
     ) {
+        if !self.has_semsurf_waiters() {
+            return;
+        }
         let filter_surface = semsurf_filter.and_then(|sid| self.find_semsurf(sid));
         let mut failed_mask = [0u64; MAX_SEMSURF_WAITERS.div_ceil(64)];
         loop {
@@ -8338,6 +8368,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
                 let Some(rec) = self.find_semsurf(w.semsurf_id) else {
                     self.semsurf_waiters[slot_idx] = None;
+                    self.semsurf_waiter_count -= 1;
                     continue;
                 };
                 if gpu_filter.is_some_and(|gpu| {
@@ -8420,6 +8451,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     }
                 }
                 self.semsurf_waiters[slot_idx] = None;
+                self.semsurf_waiter_count -= 1;
                 if w.atomic_pinned {
                     Self::unpin_semsurf_atomic_backing_in(&self.memory, &rec, os);
                 }
@@ -8433,7 +8465,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     self.refresh_semsurf_threshold_after_removal(&rec, idx, os);
                 }
             }
-            if !progressed && !dirty_overflow {
+            if !self.has_semsurf_waiters() || (!progressed && !dirty_overflow) {
                 break;
             }
         }
@@ -15384,5 +15416,32 @@ mod waiter_tests {
             .map(|w| w.new_val)
             .collect();
         assert_eq!(left, [12, 21]);
+        assert!(classes.has_semsurf_waiters());
+        assert!(classes.remove_semsurf_waiter(2, 3, 0, 10, (0, Some(0)), &mut os));
+        assert!(classes.remove_semsurf_waiter(2, 3, 0, 20, (0, Some(0)), &mut os));
+        assert!(!classes.has_semsurf_waiters());
+        for i in 0..MAX_SEMSURF_WAITERS {
+            let mut w = waiter(i as u64, i as u64 + 1);
+            w.client = 2 + (i / SEMSURF_WAITERS_PER_CLIENT) as u32;
+            assert!(classes.add_semsurf_waiter(w).is_ok());
+            assert!(classes.has_semsurf_waiters());
+        }
+        assert_eq!(
+            classes.add_semsurf_waiter(waiter(999, 1000)),
+            Err(status::INSUFFICIENT_RESOURCES)
+        );
+        let mut w = waiter(999, 1000);
+        w.client = 100;
+        assert_eq!(classes.add_semsurf_waiter(w), Err(status::NO_MEMORY));
+        assert_eq!(classes.semsurf_waiter_count, MAX_SEMSURF_WAITERS);
+        for i in 0..MAX_SEMSURF_WAITERS {
+            let client = 2 + (i / SEMSURF_WAITERS_PER_CLIENT) as u32;
+            assert!(classes.remove_semsurf_waiter(client, 3, 0, i as u64, (0, Some(0)), &mut os));
+            assert_eq!(classes.has_semsurf_waiters(), i + 1 != MAX_SEMSURF_WAITERS);
+        }
+        assert!(classes.add_semsurf_waiter(waiter(999, 1000)).is_ok());
+        assert!(!classes.remove_semsurf_waiter(2, 3, 0, 999, (0, None), &mut os));
+        assert!(classes.remove_semsurf_waiter(2, 3, 0, 999, (0, Some(0)), &mut os));
+        assert!(!classes.has_semsurf_waiters());
     }
 }
