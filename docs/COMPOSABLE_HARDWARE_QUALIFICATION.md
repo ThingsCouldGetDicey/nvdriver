@@ -1,0 +1,20 @@
+# Composable hardware qualification (epic #1034)
+
+This is a staged acceptance checklist, not evidence that a new chip is supported.
+
+1. Compare release profiles and known chip metadata. Identify changed interfaces, missing coverage, explicit new behavior, and provenance.
+2. Add versioned contracts and exact per-device evidence; validate dependency order before dispatch. Never infer firmware compatibility from class IDs.
+3. Use the existing host/core, original oracle and kernel validation gates (AGENTS.md and OFFLINE_TESTING.md). A synthetic future chip must pass the shared integration route; preserve all existing paths and reject absent or unknown capabilities. No hardware activation from a synthetic pass.
+4. On authorized isolated hardware only, follow the project's physical test safety rules. Record exact chip/revision, source commit, loaded module digest, firmware, board topology, workload and raw logs. Never rebind a display GPU or assume an expected diagnostic failure is successful driver operation.
+5. Record real stock/candidate correctness, load/unload, reset/recovery and stress outcomes. Match performance captures using PERFORMANCE_EVIDENCE.md: include appropriate throughput, latency, CPU, memory and energy metrics, and frame quality where applicable. Evaluate workload-specific tradeoffs and preserve any failures.
+6. Require two distinct real architectures for cross-generation claims. Retain a human-reviewed source-to-module and physical provenance record; no automatic promotion.
+
+The optional read-only matrix checker composes the existing identity and performance gates:
+
+```sh
+python3 tools/qualify_composable_hardware.py matrix.json --artifact-dir /path/to/captures
+```
+
+Schema 1: `candidate_commit` is the full 40-character candidate commit. `architectures` contains one row per architecture with integer `arch` (six-bit BOOT42 field) and `implementation` (four-bit field). Each row supplies `first_open`, `parity`, and `performance` references, each an object with relative `path` and lowercase `sha256` of the original JSON report. First-open and parity reports use the existing report formats; the parity record must be captured by a suitable reviewed physical harness, with `parity_candidate_commit` and `parity_module_sha256` bound explicitly by the capture owner. The performance manifest uses the existing schema, plus `module_sha256` on each candidate capture. Its candidate driver_version is the exact commit; environment gpu_id is the tested BDF, chip is the zero-padded lowercase hex chip ID (e.g. 0x192), and kernel matches first-open. All raw performance artifacts are mandatory and hash-checked.
+
+The matrix rejects a first-open diagnostic that returned ENOTSUP even if the diagnostic itself passed, failed cleanup/parity, missing/mismatched artifacts, mixed revisions, repeated architectures, and regressions found by the existing comparator. A passing matrix is only an internally consistent caller-attested bundle, not independent proof, a complete capability matrix, or permission to use hardware. Maintainers still inspect the real source-to-module lineage, raw workload evidence and untested features.
