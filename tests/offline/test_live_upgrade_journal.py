@@ -39,6 +39,22 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(j.db.execute("PRAGMA synchronous").fetchone()[0], 3)
             self.assertEqual(j.snapshot()[0], 1)
 
+    def test_reopen_mode_is_connection_local(self):
+        with self.create():
+            pass
+        # An unrelated connection can disable its own rollback journal.
+        # The cooperating journal must not claim to observe or change it.
+        other = sqlite3.connect(self.path, isolation_level=None)
+        try:
+            self.assertEqual(other.execute("PRAGMA journal_mode=OFF").fetchone()[0], "off")
+            with Journal(self.path) as j:
+                self.assertEqual(j.db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+                self.assertEqual(j.db.execute("PRAGMA synchronous").fetchone()[0], 3)
+                self.assertEqual(j.snapshot()[0], 0)
+            self.assertEqual(other.execute("PRAGMA journal_mode").fetchone()[0], "off")
+        finally:
+            other.close()
+
     def test_unrelated_wal_database_is_not_converted(self):
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
