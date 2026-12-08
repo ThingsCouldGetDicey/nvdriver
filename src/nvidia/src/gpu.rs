@@ -21,6 +21,7 @@ pub mod base_post_load;
 pub mod base_pre_init;
 pub mod bus_stage;
 pub mod capability_contract;
+pub mod component_manifest;
 pub mod cbc_compbit;
 pub mod chip_arch;
 pub mod cilp_preempt;
