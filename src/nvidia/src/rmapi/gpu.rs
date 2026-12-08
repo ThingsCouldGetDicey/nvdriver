@@ -6055,6 +6055,84 @@ struct PendingSemSurfThreshold {
     slot_index: u64,
 }
 
+struct QueuedSemSurfThreshold {
+    threshold: PendingSemSurfThreshold,
+    next: usize,
+}
+
+struct PendingSemSurfThresholds<A: RmAlloc> {
+    slots: Slab<QueuedSemSurfThreshold, 0, A>,
+    tail: Option<usize>,
+    len: usize,
+}
+
+impl<A: RmAlloc> PendingSemSurfThresholds<A> {
+    const fn new() -> Self {
+        Self {
+            slots: Slab::new(),
+            tail: None,
+            len: 0,
+        }
+    }
+
+    fn reserve_extra(&mut self, extra: usize) -> bool {
+        self.slots.reserve_extra(extra)
+    }
+
+    fn front_index(&self) -> Option<usize> {
+        self.tail
+            .map(|tail| self.slots[tail].as_ref().unwrap().next)
+    }
+
+    fn front(&self) -> Option<PendingSemSurfThreshold> {
+        self.front_index()
+            .map(|idx| self.slots[idx].as_ref().unwrap().threshold)
+    }
+
+    fn contains(&self, threshold: PendingSemSurfThreshold) -> bool {
+        core::iter::successors(self.front_index(), |&idx| {
+            Some(self.slots[idx].as_ref().unwrap().next)
+        })
+        .take(self.len)
+        .any(|idx| self.slots[idx].as_ref().unwrap().threshold == threshold)
+    }
+
+    fn push(&mut self, threshold: PendingSemSurfThreshold) -> bool {
+        let Some(idx) = self.slots.alloc_slot() else {
+            return false;
+        };
+        let next = self.front_index().unwrap_or(idx);
+        self.slots[idx] = Some(QueuedSemSurfThreshold { threshold, next });
+        if let Some(tail) = self.tail {
+            self.slots[tail].as_mut().unwrap().next = idx;
+        }
+        self.tail = Some(idx);
+        self.len += 1;
+        true
+    }
+
+    fn finish_front(&mut self, retry: bool) {
+        let idx = self.front_index().unwrap();
+        if retry {
+            self.tail = Some(idx);
+            return;
+        }
+        let next = self.slots.clear_slot(idx).unwrap().next;
+        if let Some(tail) = self.tail.filter(|&tail| tail != idx) {
+            self.slots[tail].as_mut().unwrap().next = next;
+        } else {
+            self.tail = None;
+        }
+        self.len -= 1;
+    }
+
+    fn remove_backing(&mut self, pages: memory::OsToken) {
+        for _ in 0..self.len {
+            self.finish_front(self.front().unwrap().pages != pages);
+        }
+    }
+}
+
 enum ThresholdRescanResult {
     Complete,
     Paused(u64),
@@ -6076,12 +6154,10 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
-    pending_semsurf_thresholds: Slab<PendingSemSurfThreshold, 0, A>,
-    pending_semsurf_threshold_count: usize,
-    pending_semsurf_threshold_cursor: usize,
+    pending_semsurf_thresholds: PendingSemSurfThresholds<A>,
     semsurf_rescan: Option<PendingSemSurfThreshold>,
     semsurf_rescan_revisit: Option<PendingSemSurfThreshold>,
-    semsurf_rescan_retrying: bool,
+    semsurf_rescan_retrying_backing: Option<memory::OsToken>,
     in_flight_split: InFlightSplitGuard,
     split_failures: Slab<SplitSlotFailure, 0, A>,
     split_rollback_cursor: usize,
@@ -6103,7 +6179,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// Test-only fault injector simulating `dup_sem_surf` / `insert_sem_surf_copy_for` failure.
     #[cfg(test)]
     pub fail_sem_surf_copy: bool,
-    /// Test-only fault injector simulating `pending_semsurf_thresholds.insert()` OOM.
+    /// Test-only fault injector simulating `pending_semsurf_thresholds.push()` OOM.
     #[cfg(test)]
     pub fail_pending_semsurf_threshold_insert: bool,
     /// Test-only fault injector simulating OOM while collecting `backings` in threshold rescan.
@@ -6145,12 +6221,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             user_shared_data_polls: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
-            pending_semsurf_thresholds: Slab::new(),
-            pending_semsurf_threshold_count: 0,
-            pending_semsurf_threshold_cursor: 0,
+            pending_semsurf_thresholds: PendingSemSurfThresholds::new(),
             semsurf_rescan: None,
             semsurf_rescan_revisit: None,
-            semsurf_rescan_retrying: false,
+            semsurf_rescan_retrying_backing: None,
             in_flight_split: InFlightSplitGuard::new(),
             split_failures: Slab::new(),
             split_rollback_cursor: 0,
@@ -6279,11 +6353,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             if surviving_monitored.is_none() {
                 if let Some(pages) = rec_pages {
-                    for tslot in self.pending_semsurf_thresholds.iter_mut() {
-                        if tslot.is_some_and(|e| e.pages == pages) {
-                            *tslot = None;
-                            self.pending_semsurf_threshold_count -= 1;
-                        }
+                    self.pending_semsurf_thresholds.remove_backing(pages);
+                    if self.semsurf_rescan_retrying_backing == Some(pages) {
+                        self.semsurf_rescan_retrying_backing = None;
                     }
                     if self.semsurf_rescan.is_some()
                         && !self.semsurfs.iter().flatten().any(|s| s.monitored_fence)
@@ -6389,7 +6461,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn has_pending_semsurf_thresholds(&self) -> bool {
-        self.semsurf_rescan.is_some() || self.pending_semsurf_threshold_count != 0
+        self.semsurf_rescan.is_some() || self.pending_semsurf_thresholds.len != 0
     }
 
     #[cfg(test)]
@@ -6404,14 +6476,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         slot_index: u64,
     ) -> bool {
         self.pending_semsurf_thresholds
-            .iter()
-            .flatten()
-            .any(|e| e.pages == pages && e.slot_index == slot_index)
+            .contains(PendingSemSurfThreshold { pages, slot_index })
     }
 
     #[cfg(test)]
     pub fn pending_semsurf_threshold_count(&self) -> usize {
-        self.pending_semsurf_threshold_count
+        self.pending_semsurf_thresholds.len
     }
 
     fn arm_semsurf_threshold_rescan_from(&mut self, pages: memory::OsToken, slot_index: u64) {
@@ -6439,7 +6509,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     fn clear_semsurf_threshold_rescan(&mut self) {
         self.semsurf_rescan = None;
         self.semsurf_rescan_revisit = None;
-        self.semsurf_rescan_retrying = false;
+        self.semsurf_rescan_retrying_backing = None;
     }
 
     pub fn record_pending_semsurf_threshold(&mut self, semsurf_id: u32, index: u64) {
@@ -6462,12 +6532,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             pages,
             slot_index: index,
         };
-        if self
-            .pending_semsurf_thresholds
-            .iter()
-            .flatten()
-            .any(|&existing| existing == key)
-        {
+        if self.pending_semsurf_thresholds.contains(key) {
             return;
         }
         #[cfg(test)]
@@ -6475,9 +6540,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             self.arm_semsurf_threshold_rescan();
             return;
         }
-        if self.pending_semsurf_thresholds.insert(key).is_some() {
-            self.pending_semsurf_threshold_count += 1;
-        } else {
+        if !self.pending_semsurf_thresholds.push(key) {
             self.arm_semsurf_threshold_rescan();
         }
     }
@@ -6582,7 +6645,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             if !needs_revisit && semsurf_threshold_needs_retry(st, min_wait) {
                 needs_revisit = true;
                 self.defer_semsurf_rescan(PendingSemSurfThreshold { pages, slot_index });
-                if min_waits.is_none() && !self.semsurf_rescan_retrying {
+                if min_waits.is_none() && self.semsurf_rescan_retrying_backing != Some(pages) {
                     backing_end = slots.min(slot_index + MAX_UNBUFFERED_RESCAN_SLOTS_ON_FAILURE);
                 }
             }
@@ -6628,7 +6691,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             };
         }
         self.semsurf_rescan = self.semsurf_rescan_revisit.take();
-        self.semsurf_rescan_retrying = self.semsurf_rescan.is_some();
+        self.semsurf_rescan_retrying_backing = self
+            .semsurf_rescan
+            .filter(|cursor| cursor.pages != 0)
+            .map(|cursor| cursor.pages);
     }
 
     #[inline(never)]
@@ -6650,27 +6716,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         limit: usize,
         budget: &mut usize,
     ) {
-        let slots = self.pending_semsurf_thresholds.len();
-        for _ in 0..slots.min(limit) {
-            if self.pending_semsurf_threshold_count == 0 {
-                break;
-            }
-            let idx = self.pending_semsurf_threshold_cursor;
-            self.pending_semsurf_threshold_cursor = (idx + 1) % slots;
+        for _ in 0..self.pending_semsurf_thresholds.len.min(limit) {
+            let entry = self.pending_semsurf_thresholds.front().unwrap();
             *budget -= UNBUFFERED_THRESHOLD_COST;
-            let Some(entry) = self.pending_semsurf_thresholds[idx] else {
-                continue;
-            };
             let result = self
                 .find_monitored_semsurf_for_pages(entry.pages)
                 .map_or(Ok(()), |rec| {
                     self.update_semsurf_threshold(&rec, entry.slot_index, os)
                 });
-            if !matches!(result, Err((st, min_wait)) if semsurf_threshold_needs_retry(st, min_wait))
-            {
-                self.pending_semsurf_thresholds[idx] = None;
-                self.pending_semsurf_threshold_count -= 1;
-            }
+            let retry = matches!(result, Err((st, min_wait)) if semsurf_threshold_needs_retry(st, min_wait));
+            self.pending_semsurf_thresholds.finish_front(retry);
         }
     }
 

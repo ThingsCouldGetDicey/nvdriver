@@ -5049,7 +5049,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             };
                         }
                         if !caller.is_kernel() {
-                            self.classes.service_user_semsurf_waiters(
+                            self.classes.service_ready_user_semsurf_waiters(
                                 Some(rec.id),
                                 Some(index),
                                 None,
