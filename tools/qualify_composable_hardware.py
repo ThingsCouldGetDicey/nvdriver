@@ -68,10 +68,17 @@ def qualify(matrix, directory):
                 or first.get("passed") is not True
                 or first.get("first_open") != "succeeded"
                 or first.get("first_open_errno", 0) != 0
-                or first.get("driver_after_load") != "nvidia_rs"):
+                or first.get("driver_after_load") != "nvidia_rs"
+                or first.get("effective_runtime_engines") is not True):
                 reasons.append("successful replacement-driver first open not observed")
+            if (first.get("driver_final") != "nvidia"
+                or first.get("module_loaded_final") is not False
+                or first.get("error") is not None):
+                reasons.append("first-open cleanup or restoration not verified")
             # The existing parity report is not source-attested; require an
             # explicit capture-owner binding in the matrix, not an inferred one.
+            if row.get("first_open_candidate_commit") != commit:
+                reasons.append("first-open source revision binding missing or mismatched")
             if row.get("parity_candidate_commit") != commit or row.get("parity_module_sha256") != module:
                 reasons.append("parity revision/module binding missing or mismatched")
             if (any(parity.get(k) is not True for k in ("passed", "clean_unload", "cleanup_ok", "healthy_after", "no_new_oops"))
@@ -90,6 +97,16 @@ def qualify(matrix, directory):
                 or environment.get("kernel") != first.get("kernel")
                 or comparison["driver_versions"][1] != commit):
                 reasons.append("performance chip/device/kernel/revision mismatch")
+            # BDFs and kernel releases can recur on different hosts. The
+            # capture owner must explicitly bind both diagnostic reports to
+            # the same sanitized host and firmware identity as performance.
+            for prefix in ("first_open", "parity"):
+                if (row.get(prefix + "_host_id") != environment.get("host_id")
+                    or row.get(prefix + "_firmware") != environment.get("firmware")):
+                    reasons.append(prefix + " host/firmware binding missing or mismatched")
+            for metric, summary in comparison["metrics"].items():
+                if summary["adverse_pairs"]:
+                    reasons.append(f"{metric}: adverse pair needs resolution before promotion")
             for pair in perf["pairs"]:
                 for role in ("stock", "candidate"):
                     capture = pair[role]
