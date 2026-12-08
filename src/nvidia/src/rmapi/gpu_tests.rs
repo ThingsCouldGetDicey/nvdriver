@@ -11667,6 +11667,23 @@ pub(in crate::rmapi) mod pr10_tests {
     }
 
     impl TestOs {
+        fn read_aligned_u64(
+            &self,
+            pages: OsToken,
+            offset: u64,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            if (offset & 7) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let (_, buf) = self
+                .pages
+                .iter()
+                .find(|(t, _)| *t == pages)
+                .ok_or(status::OBJECT_NOT_FOUND)?;
+            let off = usize::try_from(offset).map_err(|_| status::INVALID_ARGUMENT)?;
+            crate::le::get::u64(buf, off).ok_or(status::INVALID_ARGUMENT)
+        }
+
         pub(in crate::rmapi) fn read_u64(&self, token: OsToken, offset: u64) -> u64 {
             let off = offset as usize;
             let (_, buf) = self
@@ -11851,23 +11868,16 @@ pub(in crate::rmapi) mod pr10_tests {
             }
             status::OK
         }
+        fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
+            self.read_aligned_u64(pages, offset).ok()
+        }
         fn kernel_read_u64_status(
             &mut self,
             _: u32,
             pages: OsToken,
             offset: u64,
         ) -> Result<u64, nv_rs_abi::NvStatus> {
-            if (offset & 7) != 0 {
-                return Err(status::INVALID_ARGUMENT);
-            }
-            let Some((_, buf)) = self.pages.iter().find(|(t, _)| *t == pages) else {
-                return Err(status::OBJECT_NOT_FOUND);
-            };
-            let off = offset as usize;
-            if off.saturating_add(8) > buf.len() {
-                return Err(status::INVALID_ARGUMENT);
-            }
-            let val = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            let val = self.read_aligned_u64(pages, offset)?;
             if let Some((mtok, moff, new_max, stok, soff, new_sem)) = self.race_after_max_read {
                 if mtok == pages && moff == offset {
                     self.race_after_max_read = None;

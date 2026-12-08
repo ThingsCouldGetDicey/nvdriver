@@ -5187,20 +5187,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
-    fn semsurf_event_record(
-        &self,
-        caller: &Caller,
-        client: u32,
-        notification: u64,
-    ) -> Result<u64, NvStatus> {
+    fn semsurf_event_record(&self, caller: &Caller, client: u32, notification: u64) -> Option<u64> {
         if caller.is_kernel() || notification == 0 {
-            return Ok(0);
+            return Some(0);
         }
         u32::try_from(notification)
             .ok()
             .and_then(|fd| self.classes.events.record(client, fd))
             .map(|event| event.serial)
-            .ok_or(status::OBJECT_NOT_FOUND)
     }
 
     /// Host-side `NV_SEMAPHORE_SURFACE` (`0x00da`) waiter and value controls matching 580.178.04
@@ -5265,11 +5259,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if new_val != 0 && new_val <= wait_val {
                     return status::INVALID_ARGUMENT;
                 }
-                let os_record =
-                    match self.semsurf_event_record(caller, request.client, notify_handle) {
-                        Ok(record) => record,
-                        Err(st) => return st,
-                    };
+                let Some(os_record) =
+                    self.semsurf_event_record(caller, request.client, notify_handle)
+                else {
+                    return status::OBJECT_NOT_FOUND;
+                };
                 let (callback_fn, callback_arg) = if caller.is_kernel() && notify_handle != 0 {
                     match os.read_kernel_callback_ex(notify_handle) {
                         Some((f, a)) if f != 0 => (f, a),
@@ -5415,11 +5409,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if index >= slot_count {
                     return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
                 }
-                let os_record =
-                    match self.semsurf_event_record(caller, request.client, notify_handle) {
-                        Ok(record) => record,
-                        Err(st) => return st,
-                    };
+                let os_record = self.semsurf_event_record(caller, request.client, notify_handle);
                 if self.classes.remove_semsurf_waiter(
                     request.client,
                     request.object,

@@ -6915,31 +6915,40 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os.schedule_semsurf_work();
     }
 
-    /// Removes the waiter. Of several that match, the one registered first.
+    /// Removes the earliest waiter for the current event, or for a freed event with the same fd.
+    #[inline(never)]
     pub fn remove_semsurf_waiter(
         &mut self,
         client: u32,
         handle: u32,
         index: u64,
         wait_val: u64,
-        notification: (u64, u64),
+        notification: (u64, Option<u64>),
         os: &mut dyn OsMemory,
     ) -> bool {
-        let mut first: Option<(u64, usize)> = None;
+        let (notify_handle, os_record) = notification;
+        let mut first = None;
         for (idx, slot) in self.semsurf_waiters.iter().enumerate() {
-            if let Some(w) = slot {
-                if w.client == client
-                    && w.handle == handle
-                    && w.index == index
-                    && w.wait_val == wait_val
-                    && (w.notify_handle, w.os_record) == notification
-                    && first.is_none_or(|(order, _)| w.order < order)
-                {
-                    first = Some((w.order, idx));
-                }
+            let Some(w) = slot else { continue };
+            if (w.client, w.handle, w.index, w.wait_val, w.notify_handle)
+                != (client, handle, index, wait_val, notify_handle)
+            {
+                continue;
+            }
+            let stale = Some(w.os_record) != os_record;
+            if stale
+                && (os_record == Some(0)
+                    || w.os_record == 0
+                    || self.events.record_by_serial(client, w.os_record).is_some())
+            {
+                continue;
+            }
+            let candidate = (stale, w.order, idx);
+            if first.is_none_or(|old| candidate < old) {
+                first = Some(candidate);
             }
         }
-        if let Some((_, idx)) = first {
+        if let Some((_, _, idx)) = first {
             self.remove_semsurf_waiter_at(idx, os);
         }
         first.is_some()
@@ -8379,14 +8388,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     }
                 }
                 if !retire_uncompletable && w.os_record != 0 {
-                    if let Some(os_ev) = self
-                        .events
-                        .os
-                        .iter()
-                        .flatten()
-                        .find(|o| o.client == w.client && o.serial == w.os_record)
-                        .copied()
-                    {
+                    if let Some(os_ev) = self.events.record_by_serial(w.client, w.os_record) {
                         if w.notify_handle != 0 {
                             os.signal_event(w.notify_handle);
                         }
@@ -12194,9 +12196,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         4
                     };
                     let mut cursor = 0usize;
-                    let mut first_failed_slot: Option<u64> = None;
-                    let mut i = 0u64;
-                    while i < slots {
+                    for i in 0..slots {
                         let off = i * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
                         while cursor < mins.len() && mins[cursor].0 < i {
                             cursor += 1;
@@ -12217,17 +12217,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                                 break;
                             }
                         }
-                        if (st == status::BUSY_RETRY || st == status::NO_MEMORY)
-                            && first_failed_slot.is_none()
-                        {
-                            first_failed_slot = Some(i);
+                        if is_transient_semsurf_status(st) {
+                            self.classes.arm_semsurf_threshold_rescan_from(pages, i);
+                            threshold_rescan_armed = true;
+                            break;
                         }
-                        i += 1;
-                    }
-                    if let Some(failed_slot) = first_failed_slot {
-                        self.classes
-                            .arm_semsurf_threshold_rescan_from(pages, failed_slot);
-                        threshold_rescan_armed = true;
                     }
                 }
             }
@@ -15354,13 +15348,13 @@ mod waiter_tests {
         let mut classes: GpuClasses<0> = GpuClasses::new();
         assert!(classes.add_semsurf_waiter(waiter(7, 8)).is_ok());
         assert!(classes.add_semsurf_waiter(waiter(10, 11)).is_ok());
-        assert!(classes.remove_semsurf_waiter(2, 3, 0, 7, (0, 0), &mut os));
+        assert!(classes.remove_semsurf_waiter(2, 3, 0, 7, (0, Some(0)), &mut os));
         assert!(classes.add_semsurf_waiter(waiter(20, 21)).is_ok());
         // Takes the slot before the other one with the same key.
         assert!(classes.add_semsurf_waiter(waiter(10, 12)).is_ok());
         assert_eq!(classes.semsurf_waiters[0].map(|w| w.new_val), Some(12));
 
-        assert!(classes.remove_semsurf_waiter(2, 3, 0, 10, (0, 0), &mut os));
+        assert!(classes.remove_semsurf_waiter(2, 3, 0, 10, (0, Some(0)), &mut os));
         let left: std::vec::Vec<u64> = classes
             .semsurf_waiters
             .iter()

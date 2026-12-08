@@ -4397,6 +4397,7 @@ fn sem_surf_round6_poison_keyed_only_to_max_submitted_backing() {
         .unwrap();
     os.write_u64(tok_sem_b, 0, 10);
     os.write_u64(tok_sem_b, SEMSURF_MAX_SUBMITTED_OFF, 10);
+    assert_eq!(node.classes.peek_semsurf_value(&rec_s, 0, &os), Ok(10));
     {
         let mut pos = SplitCasFault::new(&mut os);
         assert_eq!(
@@ -8562,7 +8563,7 @@ fn round19_semsurf_construct_failure_arms_range_rescan_without_per_slot_queue() 
         _ => panic!("expected system backing"),
     };
 
-    // Fail every slot >= 10 during construction (118 failing slots) while slots 0..10 succeed.
+    // Fail slot 10 during construction while the preceding slots succeed.
     let slot10_off = 10 * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
     let slot20_off = 20 * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
     let slot127_off = 127 * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
@@ -8579,7 +8580,7 @@ fn round19_semsurf_construct_failure_arms_range_rescan_without_per_slot_queue() 
         let mut fos = ThresholdWriteFault {
             inner: &mut os,
             fail_token: tok,
-            offsets: WriteOffsets::Suffix(slot10_off),
+            offsets: WriteOffsets::Exact(slot10_off),
             fail_status: status::BUSY_RETRY,
         };
         let mut p = [0u8; 16];
@@ -8649,9 +8650,23 @@ fn round19_semsurf_construct_failure_arms_range_rescan_without_per_slot_queue() 
     assert_eq!(&os.write_log[log_flush..], &[(tok, slot20_off)]);
     assert!(node.classes.has_pending_semsurf_thresholds());
     assert_eq!(os.read_u64(tok, slot20_off), 42);
-    os.write_u64(tok, slot20_off, u64::MAX);
+    os.write_u64(tok, slot20_off, 0x2222_0020);
     let log_rescan = os.write_log.len();
-    node.classes.flush_pending_semsurf_thresholds(&mut os);
+    node.classes.fail_semsurf_rescan_backings = true;
+    node.classes
+        .flush_pending_semsurf_thresholds(&mut ThresholdWriteFault {
+            inner: &mut os,
+            fail_token: tok,
+            offsets: WriteOffsets::Exact(slot10_off),
+            fail_status: status::BUSY_RETRY,
+        });
+    assert_eq!(os.read_u64(tok, slot20_off), 0x2222_0020);
+    assert!(node.classes.has_pending_semsurf_thresholds());
+    for _ in 0..3 {
+        let start = os.write_log.len();
+        node.classes.flush_pending_semsurf_thresholds(&mut os);
+        assert!(os.write_log.len() - start <= MAX_UNBUFFERED_RESCAN_SLOTS);
+    }
     assert!(os.write_log[log_rescan..].contains(&(tok, slot20_off)));
     assert!(!node.classes.has_pending_semsurf_thresholds());
     for slot in 0..10u64 {
@@ -9234,6 +9249,49 @@ fn register_waiter_services_release_during_threshold_write() {
     assert_eq!(os.read_u64(pages, 0), 10);
     assert!(node.classes.has_semsurf_waiters());
     assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 30);
+}
+
+#[test]
+fn unregister_waiter_releases_backing_after_os_event_free() {
+    for reallocate_fd in [false, true] {
+        let mut node = Box::new(Node::new());
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let who = caller(321, false, 1);
+        let (client, surface, pages) = monitored_surface(&mut node, &mut os, &mut eng, who);
+        let fd = 21;
+        let notification = alloc_os_event_for(&mut node, &mut os, &mut eng, who, client, fd);
+        let control =
+            |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, cmd, params: &mut [u8]| {
+                ctrl_with_flags(node, os, eng, who, client, surface, cmd, 0, params)
+            };
+
+        let mut register = [0; 32];
+        register[8..16].copy_from_slice(&10u64.to_le_bytes());
+        register[16..24].copy_from_slice(&11u64.to_le_bytes());
+        register[24..32].copy_from_slice(&notification.to_le_bytes());
+        assert_eq!(
+            control(&mut node, &mut os, &mut eng, 0x00da_0003, &mut register),
+            status::OK.0
+        );
+        assert_eq!(os.atomic_pins, [pages]);
+        assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 10);
+        free_os_event_for(&mut node, &mut os, &mut eng, who, client, fd);
+        if reallocate_fd {
+            alloc_os_event_for(&mut node, &mut os, &mut eng, who, client, fd);
+        }
+
+        let mut unregister = [0; 24];
+        unregister[8..16].copy_from_slice(&register[8..16]);
+        unregister[16..24].copy_from_slice(&register[24..32]);
+        assert_eq!(
+            control(&mut node, &mut os, &mut eng, 0x00da_0005, &mut unregister),
+            status::OK.0
+        );
+        assert!(!node.classes.has_semsurf_waiters());
+        assert_eq!(os.atomic_unpins, [pages]);
+        assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+    }
 }
 
 #[test]
@@ -10064,7 +10122,13 @@ fn threshold_rescan_surfaces<const N: usize>(
             panic!("expected system memory")
         };
         *token = pages;
-        os.write_u64(pages, SEMSURF_MONITORED_FENCE_OFF, 17);
+        for slot in 0..size / SEMSURF_STRIDE {
+            os.write_u64(
+                pages,
+                slot * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF,
+                17,
+            );
+        }
     }
     let id = node.classes.find(client, 0x4f83).unwrap().instance;
     (node, os, id, tokens)
