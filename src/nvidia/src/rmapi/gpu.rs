@@ -5283,25 +5283,47 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         wait_val: u64,
         notify_handle: u64,
     ) -> bool {
-        let mut first: Option<(u64, usize)> = None;
-        for (idx, slot) in self.semsurf_waiters.iter().enumerate() {
-            if let Some(w) = slot {
-                if w.client == client
-                    && w.semsurf_id == semsurf_id
-                    && w.index == index
-                    && w.wait_val == wait_val
-                    && w.notify_handle == notify_handle
-                    && first.is_none_or(|(order, _)| w.order < order)
-                {
-                    first = Some((w.order, idx));
-                }
+        let matches = |w: &SemSurfWaiter| {
+            w.client == client
+                && w.semsurf_id == semsurf_id
+                && w.index == index
+                && w.wait_val == wait_val
+                && w.notify_handle == notify_handle
+        };
+        // Small tables are common. A single physical slot needs no search
+        // or subtraction: clearing it leaves exactly zero live waiters.
+        if let [slot] = self.semsurf_waiters.as_mut_slice() {
+            if slot.as_ref().is_some_and(&matches) {
+                *slot = None;
+                self.semsurf_waiter_count = 0;
+                return true;
             }
+            return false;
         }
-        if let Some((_, idx)) = first {
+        let idx = match self.semsurf_waiter_count {
+            0 => None,
+            1 => self
+                .semsurf_waiters
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(&matches)),
+            _ => self
+                .semsurf_waiters
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    let w = slot.as_ref()?;
+                    matches(w).then_some((w.order, idx))
+                })
+                .min()
+                .map(|(_, idx)| idx),
+        };
+        if let Some(idx) = idx {
             self.semsurf_waiters[idx] = None;
             self.semsurf_waiter_count -= 1;
+            true
+        } else {
+            false
         }
-        first.is_some()
     }
 
     pub fn has_semsurf_waiters(&self) -> bool {
@@ -12329,6 +12351,9 @@ mod waiter_tests {
         };
         let mut classes: GpuClasses<0> = GpuClasses::new();
         assert!(classes.add_semsurf_waiter(waiter(7, 8)).is_some());
+        assert!(!classes.remove_semsurf_waiter(3, 1, 0, 7, 0));
+        assert!(!classes.remove_semsurf_waiter(2, 1, 0, 8, 0));
+        assert!(classes.has_semsurf_waiters());
         assert!(classes.add_semsurf_waiter(waiter(10, 11)).is_some());
         assert!(classes.remove_semsurf_waiter(2, 1, 0, 7, 0));
         assert!(classes.add_semsurf_waiter(waiter(20, 21)).is_some());
@@ -12363,6 +12388,7 @@ mod waiter_tests {
         }
         assert!(classes.semsurf_waiters.len() >= 1024);
         assert!(classes.add_semsurf_waiter(waiter(1234, 1235)).is_some());
+        assert!(!classes.remove_semsurf_waiter(2, 1, 0, 1234, 1));
         assert!(classes.has_semsurf_waiters());
         assert!(classes.remove_semsurf_waiter(2, 1, 0, 1234, 0));
         assert!(!classes.has_semsurf_waiters());
