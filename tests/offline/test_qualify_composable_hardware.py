@@ -1,0 +1,88 @@
+"""Synthetic negative/positive controls; no physical evidence claimed."""
+import copy
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from qualify_composable_hardware import qualify
+from test_compare_performance_evidence import fixture
+
+COMMIT = "a" * 40
+MODULE = "b" * 64
+
+
+class MatrixTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def report(self, name, data):
+        raw = json.dumps(data).encode()
+        (self.root / name).write_bytes(raw)
+        return {"path": name, "sha256": hashlib.sha256(raw).hexdigest()}
+
+    def row(self, arch, impl=2, first_open="succeeded"):
+        bdf = f"0000:{arch:02x}:00.0"
+        first = {"evidence_category": "replacement hardware execution", "passed": True,
+                 "first_open": first_open, "driver_after_load": "nvidia_rs",
+                 "module_sha256": MODULE, "pci": bdf, "kernel": "fixture",
+                 "inventory": {"000a00": f"{(arch << 24) | (impl << 20):08x}"}}
+        parity = {k: True for k in ("passed", "clean_unload", "cleanup_ok", "healthy_after", "no_new_oops")}
+        parity.update(diffs=[], rust_result={"passed": True}, rust_bdf=bdf)
+        perf = fixture()
+        for pair in perf["pairs"]:
+            for role in ("stock", "candidate"):
+                capture = pair[role]
+                capture["environment"].update(chip=f"0x{arch << 4 | impl:03x}", gpu_id=bdf, kernel="fixture")
+                path = f"{arch}-{impl}-{pair['id']}-{role}.txt"
+                raw = path.encode()
+                (self.root / path).write_bytes(raw)
+                capture.update(artifact_path=path, artifact_sha256=hashlib.sha256(raw).hexdigest())
+                if role == "candidate":
+                    capture.update(driver_version=COMMIT, module_sha256=MODULE)
+        return {"arch": arch, "implementation": impl,
+                "first_open": self.report(f"{arch}-{impl}-first.json", first),
+                "parity": self.report(f"{arch}-{impl}-parity.json", parity),
+                "performance": self.report(f"{arch}-{impl}-perf.json", perf),
+                "parity_candidate_commit": COMMIT, "parity_module_sha256": MODULE}
+
+    def check(self, rows):
+        return qualify({"schema": 1, "candidate_commit": COMMIT, "architectures": rows}, self.root)
+
+    def test_two_architectures_required(self):
+        a, b = self.row(0x17), self.row(0x19)
+        self.assertFalse(self.check([])["passes_declared_checks"])
+        self.assertFalse(self.check([a])["passes_declared_checks"])
+        self.assertTrue(self.check([a, b])["passes_declared_checks"])
+        self.assertFalse(self.check([a, self.row(0x17, 3)])["passes_declared_checks"])
+
+    def test_expected_diagnostic_failure_is_not_success(self):
+        out = self.check([self.row(0x17), self.row(0x19, first_open="ENOTSUP")])
+        self.assertFalse(out["passes_declared_checks"])
+        self.assertIn("successful replacement-driver first open not observed", out["rows"][1]["blockers"])
+
+    def test_tampered_raw_file_and_revision_rejected(self):
+        a, b = self.row(0x17), self.row(0x19)
+        bad = copy.deepcopy(b)
+        bad["parity_candidate_commit"] = "c" * 40
+        self.assertFalse(self.check([a, bad])["passes_declared_checks"])
+        (self.root / "25-2-0-stock.txt").write_text("tampered")
+        self.assertFalse(self.check([a, b])["passes_declared_checks"])
+
+    def test_mismatched_architecture_and_report_digest_rejected(self):
+        a, b = self.row(0x17), self.row(0x19)
+        bad = copy.deepcopy(b)
+        bad["implementation"] = 3
+        self.assertFalse(self.check([a, bad])["passes_declared_checks"])
+        bad = copy.deepcopy(b)
+        bad["first_open"]["sha256"] = "0" * 64
+        self.assertFalse(self.check([a, bad])["passes_declared_checks"])
+
+
+if __name__ == "__main__":
+    unittest.main()
