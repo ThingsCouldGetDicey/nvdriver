@@ -6298,8 +6298,9 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
 /// and posting any satisfied userspace OS-event FDs. Returns `(fired_any, still_waiting)`.
 #[inline(never)]
 fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (bool, bool) {
-    node.classes
-        .drain_pending_semsurf_rollbacks(&mut crate::rmapi_node::memory_os::KernelOs);
+    let mut os = crate::rmapi_node::memory_os::KernelOs;
+    node.classes.drain_pending_semsurf_rollbacks(&mut os);
+    node.classes.flush_pending_semsurf_thresholds(&mut os);
     let mut fired_any = false;
     let mut mm_pending = false;
     let mut queued_remote_callback = false;
@@ -6311,9 +6312,9 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
             let mut batch = [const { core::mem::MaybeUninit::uninit() }; 8];
             let n = node
                 .classes
-                .poll_semsurf_waiters_with_callback_reservations(
+                .poll_ready_semsurf_waiters_with_callback_reservations(
                     gpu_filter,
-                    &mut crate::rmapi_node::memory_os::KernelOs,
+                    &mut os,
                     batch.len(),
                     |gpu| ga10x::callback_events(gpu).and_then(|ev| ev.reserve_kernel_cb()),
                     |i, fired, reservation| {

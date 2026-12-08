@@ -6607,9 +6607,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         freed
     }
 
-    /// Retires all pending `NV_SEMAPHORE_SURFACE` waiters bound to `gpu_id`, releasing their held
-    /// atomic backing pins via `os`, canceling any pending kernel callbacks, and reconciling
-    /// monitored-fence thresholds while leaving waiters on other GPUs untouched.
+    /// Retires pending `NV_SEMAPHORE_SURFACE` waiters registered through handles on `gpu_id`,
+    /// releases their atomic backing pins, cancels kernel callbacks, and reconciles thresholds.
+    /// Imported handles on other GPUs retain their waiters and keep the shared backing pinned.
     #[inline(never)]
     pub fn retire_semsurf_waiters_for_gpu(&mut self, gpu_id: u32, os: &mut dyn OsMemory) -> usize {
         self.classes
