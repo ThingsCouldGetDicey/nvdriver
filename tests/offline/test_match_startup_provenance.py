@@ -8,6 +8,8 @@ import unittest
 import test_qualify_composable_hardware as matrix
 from test_startup_provenance import lines, lines_v2, lines_v3, lines_v4, D
 from match_startup_provenance import match
+from test_board_reference import XML, IDENTITY
+from capture_board_reference import parse as parse_board
 
 class MatchTests(unittest.TestCase):
     def setUp(self):
@@ -121,6 +123,34 @@ class MatchTests(unittest.TestCase):
                 self.run_match(review=reviewed,current=self.envelope("changed-v4",changed,8))
         with self.assertRaisesRegex(ValueError,"format differs"):
             self.run_match(review=reviewed,current=self.envelope("older-v3",[x.replace("generation=7","generation=8") for x in lines_v3()],8))
+
+    def test_schema2_pinned_stock_board_reference(self):
+        records = [x.replace("a 3 55 64", "a 3 5c 61") if "slowdown c" in x else x for x in lines_v4()]
+        reviewed = dict(self.review, schema=2, reference=self.envelope("review-board", records))
+        current = self.envelope("current-board", [s.replace("generation=7", "generation=8") for s in records], 8)
+        board = parse_board(XML, IDENTITY)
+        reviewed["board_reference"] = {"host_id":reviewed["reference"]["host_id"],
+                                        "report":self.report("stock.json", board)}
+        out = self.run_match(review=reviewed,current=current)
+        self.assertTrue(out["board_reference_checked"])
+        self.assertTrue(out["reported_limits_consistent"])
+        self.assertFalse(out["activation_allowed"])
+        with self.assertRaisesRegex(ValueError,"schema 2"):
+            self.run_match(review=dict(reviewed,schema=1),current=current)
+        bad = copy.deepcopy(reviewed)
+        bad["board_reference"]["host_id"] = "different-host"
+        with self.assertRaisesRegex(ValueError,"host differs"):
+            self.run_match(review=bad,current=current)
+        bad = copy.deepcopy(reviewed)
+        bad["board_reference"]["report"]["sha256"] = "0"*64
+        with self.assertRaisesRegex(ValueError,"digest mismatch"):
+            self.run_match(review=bad,current=current)
+        for xml, message in ((XML.replace(b"92 C",b"91 C"),"thermal thresholds differ"),
+                             (XML.replace(b"350.00 W",b"200.00 W").replace(b"250.00 W",b"180.00 W"),"outside reported reference")):
+            bad = copy.deepcopy(reviewed)
+            bad["board_reference"]["report"] = self.report("other-stock.json",parse_board(xml,IDENTITY))
+            with self.assertRaisesRegex(ValueError,message):
+                self.run_match(review=bad,current=current)
 
     def test_incomplete_and_replay(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):
