@@ -1542,13 +1542,13 @@ impl Ga10xGsp {
     }
 
     fn observe_catalog(&self) {
-        use nv_rs_core::rmapi::{abi::{self, Abi}, abi_catalog};
+        use nv_rs_core::rmapi::abi_catalog;
         let id = self.provenance_id;
         if id == 0 { return; }
         let handle = unsafe { nv_rs_provenance_catalog_begin(self.pci, id) };
         if handle.is_null() { return; }
-        let tables = abi::tables(if self.gmc { Abi::Gmc } else { Abi::R580 });
-        abi_catalog::visit(tables, |bytes| unsafe {
+        let profile = if self.gmc { Some(nv_rs_core::profile::current()) } else { None };
+        abi_catalog::visit_selected(profile, |bytes| unsafe {
             nv_rs_provenance_catalog_update(handle, bytes.as_ptr(), bytes.len())
         });
         unsafe { nv_rs_provenance_catalog_end(self.pci, id, handle) };
