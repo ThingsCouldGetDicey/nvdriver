@@ -166,7 +166,8 @@ def check(root, plan):
         for ref in c["evidence"]:
             evidence(root, ref)
         if c["decision"] == "reuse":
-            require(c.get("reference_interface") == c["interface"], "reuse requires matching reference interface")
+            require(version(c.get("reference_interface")) and c["reference_interface"] == c["interface"],
+                    "reuse requires matching reference interface")
         entries[key] = c
     require(all((k, 0) in entries for k in DOMAINS), "missing core component domain")
     edges = {}
