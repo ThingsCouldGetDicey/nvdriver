@@ -135,18 +135,34 @@ pub const fn stubbed_without_runlist(
     stubbed_ce_mask | (((caps[0] & !(runlist_valid as u32)) >> ENGINE_COPY0) & COPY_MASK)
 }
 
-/// The existing FIFO owner reports 64 flags, but this policy reads only
-/// the ten copy-engine flags. Non-copy entries never affect the result.
+/// Only reported, not already stubbed copy engines can change the
+/// exclusion mask. Read exactly those flags, without touching unrelated
+/// runlists or changing any existing (including reserved) mask bits.
 pub fn stubbed_without_runlist_flags(
     stubbed_ce_mask: u32,
     caps: &[u32; 3],
     valid: &[bool; 64],
 ) -> u32 {
-    let mut runlists = 0u64;
-    for t in ENGINE_COPY0..ENGINE_COPY0 + ENGINE_COPIES {
-        runlists |= u64::from(valid[t as usize]) << t;
+    stubbed_with_lookup(stubbed_ce_mask, caps, |t| valid[t])
+}
+
+#[inline]
+fn stubbed_with_lookup(
+    stubbed_ce_mask: u32,
+    caps: &[u32; 3],
+    mut has_runlist: impl FnMut(usize) -> bool,
+) -> u32 {
+    let mut result = stubbed_ce_mask;
+    let mut pending = ((caps[0] >> ENGINE_COPY0) & COPY_MASK) & !stubbed_ce_mask;
+    while pending != 0 {
+        let i = pending.trailing_zeros();
+        let bit = 1 << i;
+        pending &= !bit;
+        if !has_runlist((ENGINE_COPY0 + i) as usize) {
+            result |= bit;
+        }
     }
-    stubbed_without_runlist(stubbed_ce_mask, caps, runlists)
+    result
 }
 
 #[cfg(test)]
@@ -246,6 +262,33 @@ mod tests {
                 assert_eq!(
                     stubbed_without_runlist(stubbed, &caps, u64::from(run) << 9),
                     old
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_relevant_copy_runlists_are_read() {
+        for present in 0..1024u32 {
+            for excluded in 0..1024u32 {
+                let caps = [present << ENGINE_COPY0, u32::MAX, u32::MAX];
+                let stubbed = 0xa5a5_0000 | excluded;
+                let mut seen = 0u32;
+                let mut calls = 0;
+                let actual = stubbed_with_lookup(stubbed, &caps, |t| {
+                    assert!((9..19).contains(&t));
+                    let bit = 1 << (t - 9);
+                    assert_eq!(seen & bit, 0);
+                    seen |= bit;
+                    calls += 1;
+                    t % 2 == 0
+                });
+                let expected = (present & !excluded) & COPY_MASK;
+                assert_eq!(seen, expected);
+                assert_eq!(calls, expected.count_ones());
+                assert_eq!(
+                    actual,
+                    stubbed_without_runlist(stubbed, &caps, 0x5555_5555_5555_5555)
                 );
             }
         }
