@@ -6,6 +6,9 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import os
+import tempfile
+from collections import Counter
 
 ROOT = Path(__file__).resolve().parents[1]
 DOMAINS = ("memory", "scheduler", "compute", "graphics", "media", "display",
@@ -90,11 +93,61 @@ def evidence(root, ref):
     require(hashlib.sha256(p.read_bytes()).hexdigest() == sha, "evidence digest mismatch")
 
 
+def observation(root, plan, ref):
+    """Compare ordered extracted metadata; never infer interface compatibility."""
+    evidence(root, ref)
+    data = json.loads((root / ref["path"]).read_bytes())
+    # Historical Ada profiles predate the explicit source-derived ID field.
+    from gmc_class_db import CHIPS
+    ids = data.get("chip_ids")
+    if ids is None:
+        ids = {name: CHIPS[name] for name in data["chips"]}
+    require(set(ids) == set(data["chips"]), "chip identity coverage mismatch")
+    require(all(type(v) is int and 0x10 <= v <= 0x3ff for v in ids.values())
+            and len(set(ids.values())) == len(ids), "invalid or ambiguous chip identities")
+    require(all(n not in CHIPS or CHIPS[n] == v for n, v in ids.items()),
+            "historical chip identity changed")
+    by_id = {v: n for n, v in ids.items()}
+    def rows_for(key):
+        a, i = identity(plan[key])
+        name = by_id.get(a << 4 | i)
+        require(name is not None, f"{key}: chip not in extracted class database")
+        rows = data["chips"][name]
+        require(isinstance(rows, list), "invalid class database rows")
+        return name, rows
+    source, old = rows_for("reference_chip")
+    target, new = rows_for("target_chip")
+    def counts(rows):
+        return Counter(json.dumps(row, sort_keys=True, allow_nan=False) for row in rows)
+    a, b = counts(old), counts(new)
+    return {"evidence": ref, "source_version": data["source_version"],
+            "reference_name": source, "target_name": target,
+            "reference_rows": len(old), "target_rows": len(new),
+            "added_rows": [json.loads(x) for x in sorted((b - a).elements())],
+            "removed_rows": [json.loads(x) for x in sorted((a - b).elements())],
+            "same_ordered_metadata": json.dumps(old, allow_nan=False) == json.dumps(new, allow_nan=False),
+            "unknown_engine_kinds": sorted(k for chip, k in data.get("unknown_engine_kinds", []) if chip == target),
+            "scope": "Extracted metadata only; matching rows do not prove reusable implementations."}
+
+
+def observe(root, plan, database):
+    path = database.resolve(strict=True)
+    require(path.is_relative_to(root.resolve()), "class database must be retained inside repository")
+    ref = {"path": str(path.relative_to(root.resolve())), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    result = dict(plan, class_observation=observation(root.resolve(), plan, ref))
+    # Validate the updated plan without converting any unknown decisions.
+    check(root, result)
+    return result
+
+
 def check(root, plan):
     root = root.resolve()
     require(type(plan.get("schema")) is int and plan["schema"] == 1, "unsupported plan schema")
     expected = create(root, plan["baseline_commit"], plan["reference_chip"], plan["target_chip"])
     require(plan["baseline_sha256"] == expected["baseline_sha256"], "baseline digest mismatch")
+    if "class_observation" in plan:
+        supplied = plan["class_observation"]
+        require(supplied == observation(root, plan, supplied["evidence"]), "class observation mismatch")
     entries = {}
     for c in plan["components"]:
         key = component_id(c)
@@ -141,7 +194,9 @@ def check(root, plan):
         old = table(git(root, "show", plan["baseline_commit"] + ":" + path), key)
         new = table((root / path).read_bytes(), key)
         # Retain ordered baseline prefix, including duplicates and precedence.
-        if new[:len(old)] != old:
+        # JSON numbers and booleans compare equal in Python (0 == False).
+        # Compare canonical JSON so types, order and values all remain exact.
+        if json.dumps(new[:len(old)], sort_keys=True, allow_nan=False) != json.dumps(old, sort_keys=True, allow_nan=False):
             changes.append(path + ": historical rows changed; explicit review required")
         else:
             # A more specific new product row can change an old generic match
@@ -204,9 +259,80 @@ def render(root, plan):
         deps = ", ".join(f"Requirement {{ component: {rust_id(d)}, version: {rust_version(d['interface'])} }}"
                          for d in sorted(c["requires"], key=component_id))
         lines.append(f"    Contract {{ component: {rust_id(c)}, version: {rust_version(c['interface'])}, requires: &[{deps}] }},")
-    lines.extend(["];", ""])
+    lines.extend(["];", "", "pub const ORDER: &[Requirement] = &["])
+    for key in report["dependency_order"]:
+        c = entries[tuple(key)]
+        if c["decision"] != "absent":
+            lines.append(f"    Requirement {{ component: {rust_id(c)}, version: {rust_version(c['interface'])} }},")
+    a, i = identity(plan["target_chip"])
+    lines.extend(["];", "", f"pub const TARGET_BOOT42: u32 = {a << 24 | i << 20:#010x};", ""])
     # No caller-provided strings are inserted into Rust source.
     return "\n".join(lines)
+
+
+VERIFY_RS = r"""use std::num::NonZeroU64;
+use nv_rs_core::gpu::{
+    capability_contract::{Activation, Capability, Qualification},
+    chip_arch::BootId,
+    component_manifest::{Candidate, DeviceScope, Error, Firmware, Manifest, Policy},
+    gv100::load::access::PciAddress,
+};
+include!("contracts.rs");
+fn main() {
+    // Deliberately synthetic context. Do not use it for hardware operations.
+    let scope = DeviceScope {
+        pci: PciAddress { domain: 0, bus: 1, slot: 1, function: 0 },
+        generation: NonZeroU64::new(1).unwrap(),
+        chip: BootId::decode(0, TARGET_BOOT42),
+        product: 0xffff, subsystem_vendor: 0xffff, subsystem_device: 0xffff,
+        firmware: Firmware::VerifiedNoFirmware,
+        topology_digest: [1; 32], board_limits_digest: [2; 32],
+    };
+    assert_eq!(CONTRACTS.len(), ORDER.len());
+    assert!(!ORDER.is_empty());
+    let candidates = CONTRACTS.iter().map(|contract| Candidate {
+        scope, contract: *contract,
+        capability: Capability::Compatible {
+            activation: Activation::Disabled, qualification: Qualification::Offline,
+        },
+    }).collect::<Vec<_>>();
+    let manifest = Manifest::new(scope, &candidates).unwrap();
+    manifest.validate_plan(scope, ORDER, ORDER, Policy::CompatibilityOnly).unwrap();
+    assert!(matches!(manifest.validate_plan(scope, ORDER, ORDER, Policy::PhysicallyQualified),
+        Err(Error::Unqualified(_))));
+    let stale = DeviceScope { generation: NonZeroU64::new(2).unwrap(), ..scope };
+    assert_eq!(manifest.validate_plan(stale, ORDER, ORDER, Policy::CompatibilityOnly),
+        Err(Error::ForeignScope));
+    println!("verified {} generated contracts and exact ordered requirements", CONTRACTS.len());
+}
+"""
+
+
+def verify(root, plan):
+    root = root.resolve()
+    generated = render(root, plan)
+    require(any(c["decision"] in {"reuse", "changed", "new"} for c in plan["components"]),
+            "no selected component contracts")
+    # Keep generated project and build outputs under the repository or the
+    # caller's existing target directory; never modify tracked driver sources.
+    target = Path(os.environ.get("CARGO_TARGET_DIR", str(root / "target"))).resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="generation-verify-", dir=target) as tmp:
+        path = Path(tmp)
+        (path / "src").mkdir()
+        (path / "Cargo.toml").write_text(
+            '[package]\nname = "nvdriver-generation-verify"\nversion = "0.0.0"\nedition = "2024"\n'
+            '[dependencies]\nnv-rs-core = { path = ' + json.dumps(str(root / "src/nvidia")) + ' }\n[workspace]\n')
+        (path / "src/contracts.rs").write_text(generated)
+        (path / "src/main.rs").write_text(VERIFY_RS)
+        env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+        run = subprocess.run([os.environ.get("CARGO", "cargo"), "run", "--offline", "--quiet",
+                              "--manifest-path", str(path / "Cargo.toml")], env=env,
+                             cwd=root, check=True, text=True, capture_output=True)
+    return {"passed": True, "target_chip": plan["target_chip"],
+            "contract_source_sha256": hashlib.sha256(generated.encode()).hexdigest(),
+            "verification": run.stdout.strip(),
+            "scope": "Compiled generated contracts and synthetic Manifest preflight only; no physical or production qualification."}
 
 
 def main():
@@ -216,18 +342,27 @@ def main():
     a.add_argument("--base", required=True)
     a.add_argument("--reference", required=True)
     a.add_argument("--target", required=True)
-    for action in ("check", "render"):
+    for action in ("check", "render", "verify", "observe"):
         b = sub.add_parser(action)
         b.add_argument("plan", type=Path)
+        if action == "observe":
+            b.add_argument("--database", type=Path, required=True)
     try:
         args = p.parse_args()
+        if args.action in ("verify", "observe"):
+            plan = json.loads(args.plan.read_text())
+            result = verify(ROOT, plan) if args.action == "verify" else observe(ROOT, plan, args.database)
+            print(json.dumps(result, indent=2))
+            return 0
         if args.action == "render":
             print(render(ROOT, json.loads(args.plan.read_text())), end="")
             return 0
         result = create(ROOT, args.base, args.reference, args.target) if args.action == "init" else check(ROOT, json.loads(args.plan.read_text()))
         print(json.dumps(result, indent=2))
         return 1 if args.action == "check" and not result["planning_complete"] else 0
-    except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as exc:
+    except subprocess.CalledProcessError as exc:
+        p.error(f"{exc}: {exc.stderr or ''}")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
         p.error(str(exc))
 
 

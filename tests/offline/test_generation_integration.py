@@ -135,6 +135,60 @@ class GenerationPlanTests(unittest.TestCase):
         self.assertFalse(out["planning_complete"])
         self.assertTrue(any("overlaps a historical identity" in x for x in out["baseline_review_required"]))
 
+    def test_boolean_substitution_is_not_historical_equality(self):
+        import json
+        self.fill()
+        evidence = {"path": "abi/hardware/product-matrix.json",
+                    "sha256": hashlib.sha256((ROOT / "abi/hardware/product-matrix.json").read_bytes()).hexdigest()}
+        for c in self.plan["components"]:
+            c["evidence"] = [evidence]
+        original = Path.read_bytes
+        def changed(path):
+            data = original(path)
+            if path == ROOT / "abi/hardware/chip-tuples.json":
+                obj = json.loads(data)
+                row = next(r for r in obj["tuples"] if r["soc_combined"] == 0)
+                row["soc_combined"] = False
+                return json.dumps(obj).encode()
+            return data
+        with patch.object(Path, "read_bytes", changed):
+            out = g.check(ROOT, self.plan)
+            self.assertFalse(out["planning_complete"])
+            self.assertTrue(any("historical rows changed" in x for x in out["baseline_review_required"]))
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                g.render(ROOT, self.plan)
+
+    def test_source_observation_does_not_claim_reuse(self):
+        import json
+        # Use a controlled file read to test hash validation and metadata
+        # observation without adding any synthetic records to the real inventory.
+        data = {"source_version": "fixture", "chip_ids": {"GA102": 0x172, "FX101": 0x3f1},
+                "chips": {"GA102": [["OLD", 1, "ENG_GPU", None]],
+                          "FX101": [["OLD", 1, "ENG_GPU", None], ["NEW", 2, "ENG_FUTURE", 0]]},
+                "unknown_engine_kinds": [["FX101", "ENG_FUTURE"]]}
+        with tempfile.TemporaryDirectory(dir=ROOT / "target" if (ROOT / "target").is_dir() else ROOT) as d:
+            db = Path(d) / "class-db.json"
+            db.write_text(json.dumps(data))
+            out = g.observe(ROOT, self.plan, db)
+            self.assertEqual(out["class_observation"]["unknown_engine_kinds"], ["ENG_FUTURE"])
+            self.assertEqual(len(out["class_observation"]["added_rows"]), 1)
+            self.assertEqual(g.check(ROOT, out)["decisions"]["unknown"], 11)
+            out["class_observation"]["target_rows"] = 999
+            with self.assertRaisesRegex(ValueError, "observation mismatch"):
+                g.check(ROOT, out)
+
+    def test_generated_contracts_compile_when_requested(self):
+        import os
+        if os.environ.get("NV_RS_VERIFY_GENERATION") != "1":
+            self.skipTest("set NV_RS_VERIFY_GENERATION=1 for the compiler integration check")
+        self.fill()
+        self.plan["components"].append(dict(kind="extension:1:42", instance=0, decision="new",
+             interface=[1, 0], evidence=[self.ref], note="Synthetic extension",
+             requires=[dict(kind="memory", instance=0, interface=[1, 0])]))
+        out = g.verify(ROOT, self.plan)
+        self.assertTrue(out["passed"])
+        self.assertIn("12 generated contracts", out["verification"])
+
     def test_baseline_cannot_be_silently_replaced(self):
         self.plan["baseline_sha256"]["abi/hardware/chip-tuples.json"] = "0" * 64
         with self.assertRaisesRegex(ValueError, "baseline digest"):

@@ -28,6 +28,35 @@ Use chip_interface_delta, driver_profile.py and the source-backed profile/engine
 python3 tools/generation_integration.py render generation-plan.json > contracts.rs
 ```
 
-This emits only the existing Rust Contract/Requirement types in deterministic dependency order, omits absent domains, and refuses incomplete or baseline-changing plans. The output is a scaffold, not compiled into production automatically. Review it and translate the evidenced decisions into actual Manifest and EngineSet/Dispatcher bindings as applicable; reuse only verified interfaces, add implementations for changed/new functions, and leave unknown or absent functions disabled. No new PCI ID, register mapping, class or firmware route is enabled by this tool.
+This emits the existing Rust Contract/Requirement types and an ordered requirement array (ORDER), plus the prospective TARGET_BOOT42 identity, in deterministic dependency order, omits absent domains, and refuses incomplete or baseline-changing plans. The output is a scaffold, not compiled into production automatically. Review it and translate the evidenced decisions into actual Manifest and EngineSet/Dispatcher bindings as applicable; reuse only verified interfaces, add implementations for changed/new functions, and leave unknown or absent functions disabled. No new PCI ID, register mapping, class or firmware route is enabled by this tool.
 
 Run the existing generators, original-driver oracles, host/kernel and physical qualification gates. Keep all existing architecture regressions green. A planning_complete report only means every declared decision has a rationale and hash-matched material and the additive baseline guard passed. It is not a silicon support claim. For a real release, record elapsed integration effort, changed modules, reused components, measured regressions and unresolved new behavior. Retain earlier generation plans and their source commits so later generations can use them as comparison references.
+
+## Connect extraction and compilation
+
+Retain the source-extracted class database JSON inside the repository, including
+explicit chip IDs and the source hashes. Attach a comparison to a plan without
+turning observations into reuse decisions:
+
+```sh
+python3 tools/generation_integration.py observe generation-plan.json \
+  --database analysis/generation-review/class-db.json > observed-plan.json
+python3 tools/generation_integration.py check observed-plan.json
+```
+
+The comparison retains ordered metadata equality, added and removed rows and
+unknown engine kinds. The checker revalidates the source hash and comparison.
+It still refuses incomplete decisions.
+
+After completing the evidence-backed plan, run:
+
+```sh
+python3 tools/generation_integration.py verify observed-plan.json
+```
+
+The command compiles generated contracts against the actual Rust core in an
+ephemeral offline Cargo project, validates the order through Manifest, and
+tests rejection of stale device identity and physical qualification in a
+synthetic context. No tracked source is overwritten. The default validation
+gates run a synthetic compiler regression as well. Actual providers, original
+behavior and physical compatibility remain distinct qualification work.
