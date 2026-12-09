@@ -20,3 +20,57 @@ Schema 1: `candidate_commit` is the full 40-character candidate commit. `archite
 The matrix rejects a first-open diagnostic that returned ENOTSUP even if the diagnostic itself passed, missing runtime-engine activation or failed first-open restoration/cleanup, failed parity, missing/mismatched artifacts, reused parity-report digests (even under different filenames), mixed revisions or host/firmware attestations, repeated architectures, and regressions found by the existing comparator. Any individually adverse pair beyond the comparator tolerance also blocks promotion until resolved; a favourable median cannot conceal an adverse run. A passing matrix is only an internally consistent caller-attested bundle, not independent proof, a complete capability matrix, or permission to use hardware. Maintainers still inspect the real source-to-module lineage, raw workload evidence and untested features.
 
 For the proposed component interfaces and synthetic integration example, see [hardware onboarding](COMPOSABLE_HARDWARE_ONBOARDING.md).
+
+## External tester handoff
+
+After authorized isolated testing, a tester can assemble one row from the
+original first-open, parity and matched performance JSON reports instead
+of writing the qualification matrix by hand. Keep raw performance artifacts
+and all reports. Agree on an artifact root and unique tester subdirectory
+names before capture: all report and raw-artifact paths are relative to
+the shared root, not to the JSON file's directory. Preserve that layout
+when copying bundles. Review the evidence for sensitive data before sharing.
+
+The following command is a template, not a hardware test invocation.
+Substitute the actual tested BOOT42 tuple and exact source commit. The
+host and firmware identifiers must be the sanitized identifiers actually
+recorded in the performance environment. The parity module digest must
+come from the actual tested module, not be guessed from another report.
+
+```sh
+python3 tools/assemble_qualification_evidence.py \
+  --artifact-dir captures --candidate-commit EXACT_COMMIT row \
+  --arch ARCH --implementation IMPL \
+  --first-open tester-a/first-open.json --parity tester-a/parity.json \
+  --performance tester-a/performance.json \
+  --host-id SANITIZED_HOST --firmware RECORDED_FIRMWARE_ID \
+  --parity-module-sha256 ACTUAL_MODULE_DIGEST --attest-report-linkage \
+  > captures/tester-a/fragment.json
+```
+
+The command hashes the source reports and calls the existing matrix checker.
+Its attestation flag means the operator explicitly affirms the recorded
+source/module/host/firmware link, not that the tool authenticated the link.
+A successful row has no row blockers but is still insufficient for a full
+matrix pass. The verdict is printed on stderr; a rejected row returns
+nonzero and emits no fragment on stdout. Preserve any failed original
+captures and report their blockers rather than modifying evidence to pass.
+
+After receiving fragments from at least two distinct architectures on the
+same exact candidate commit, the coordinator runs:
+
+```sh
+python3 tools/assemble_qualification_evidence.py \
+  --artifact-dir captures --candidate-commit EXACT_COMMIT combine \
+  tester-a/fragment.json tester-b/fragment.json > captures/matrix.json
+python3 tools/qualify_composable_hardware.py captures/matrix.json \
+  --artifact-dir captures
+```
+
+Combination retains each fragment's original report hashes, rechecks all
+raw evidence and rejects duplicate architectures or reused evidence using
+the existing gate. It emits a matrix only when the declared checks pass.
+No test command is executed, no driver binding or system setting is changed,
+and even a successful matrix is not independent physical attestation or
+permission to activate hardware. Maintainers must inspect the original
+test reports, coverage and source-to-module provenance.
