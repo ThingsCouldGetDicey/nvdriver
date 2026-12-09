@@ -1524,6 +1524,8 @@ impl Ga10xGpu {
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
         }
+        // GSP boot succeeded and the existing owner has obtained these facts.
+        unsafe { (*self.gsp).observe_startup(&pci, &info) };
         self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
         let arch = self.boot_id().arch_family();
         self.mem.v3 =
