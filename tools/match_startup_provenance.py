@@ -87,6 +87,8 @@ def match(directory, review_ref, current_ref):
     require(old["format"] == new["format"], "provenance format differs from reviewed capture")
     require(old.get("auxiliary_required") == new.get("auxiliary_required") and
             old["auxiliary"] == new["auxiliary"], "auxiliary inputs differ from reviewed capture")
+    require(old.get("catalog") == new.get("catalog"), "compiled RM catalog differs from reviewed capture")
+    require(old.get("extended") == new.get("extended"), "initialized topology or telemetry differs from reviewed capture")
     require(old["firmware"] == new["firmware"], "staged firmware differs from reviewed capture")
     # Exact conservative match, not an inference of equivalence from a family
     # or release. Even a variable heap/BAR value needs review, not a wildcard.
