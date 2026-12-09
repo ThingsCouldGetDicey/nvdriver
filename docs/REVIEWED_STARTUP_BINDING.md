@@ -29,3 +29,18 @@ limits, and a device lifetime/generation token. That evidence must be matched
 to real qualification records, not manufactured from family names, release
 strings or default digests. Current kernel startup remains on the existing
 compatibility selector; no reviewed plan is supplied by the live kernel today.
+
+Preparation now returns a single-use owned selection with its exact scope;
+execution consumes it and rechecks current scope before any provider call.
+The owner is responsible for holding the device lease during both operations.
+The side-effect-free comparison against the existing boot selector permits
+review of proposed differences without executing hardware twice. It is not
+an authorization or fallback decision. Failure after dispatch is returned to
+the existing cleanup owner, not retried with a different plan.
+
+Evidence timing matters: runlists and board telemetry collected after
+initialization cannot establish the same session's earlier pre-init scope.
+A future owner must distinguish immutable pre-start facts from post-start
+qualification observations, and must not reuse an earlier session's
+generation as proof of current hardware. There is no live reviewed producer
+or kernel activation in this patch.
