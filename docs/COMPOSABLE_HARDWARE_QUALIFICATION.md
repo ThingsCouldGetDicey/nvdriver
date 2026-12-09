@@ -109,3 +109,5 @@ Schema 1 is retained for older captures and explicitly reports
 `all_build_receipts_checked=false`; it cannot carry receipts that the gate
 silently ignores. Schema 2 passing is still only caller-attested evidence
 consistency, not proof of physical operation or a trusted build service.
+
+Build receipt validation additionally requires kmod/modinfo and independently reads the pinned module name, vermagic kernel release and PCI aliases without loading it. An inconsistent claimed kernel, unexpected module name or PCI autoload alias is rejected even if the receipt and audit have matching hashes. This is metadata consistency, not proof of kernel ABI compatibility.
