@@ -45,6 +45,7 @@ def qualify(matrix, directory):
     if not isinstance(rows, list):
         raise ValueError("architectures must be an array")
     results, passed_families, seen_arches, seen_artifacts = [], set(), set(), set()
+    seen_parity = set()
     for row in rows:
         arch, impl = row["arch"], row["implementation"]
         if type(arch) is not int or type(impl) is not int or not 0 <= arch <= 0x3f or not 0 <= impl <= 0xf:
@@ -56,6 +57,10 @@ def qualify(matrix, directory):
         try:
             first = checked_report(root, row["first_open"])
             parity = checked_report(root, row["parity"])
+            parity_digest = row["parity"]["sha256"]
+            if parity_digest in seen_parity:
+                reasons.append("parity report reused across architecture rows")
+            seen_parity.add(parity_digest)
             perf = checked_report(root, row["performance"])
             ident = from_inventory(first.get("inventory"), expect_arch=arch, expect_impl=impl)
             if not ident["passed"] or not ident.get("family"):
