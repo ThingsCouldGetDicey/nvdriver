@@ -1,0 +1,42 @@
+# Matching reviewed startup observations
+
+This read-only gate composes the existing #1065 qualification matrix with #1140
+raw startup observations. It does not authorize runtime activation. Use a
+reviewer-pinned digest of a reviewed JSON record, not a record synthesized
+from the fresh capture being checked.
+
+Schema 1 review record: `matrix` is the existing relative path/SHA256
+qualification matrix reference; `reference` is an envelope from the
+reviewed first-open session. A separate fresh capture envelope has
+`schema: 1`. Both envelopes contain `log` (relative path and SHA256 of the
+raw kernel log), sanitized `host_id`, `kernel`, `firmware` (same
+caller-attested firmware identity as matrix), `candidate_commit`,
+`module_sha256`, `bdf`, exact integer `attempt` and `generation`, and
+`lifetime` (capture-owner unique module-lifetime ID). The capture owner must
+actually link each log to the corresponding loaded module and session.
+A hash or a caller assertion does not independently authenticate that link.
+
+Run:
+
+```sh
+python3 tools/match_startup_provenance.py --artifact-dir captures \
+  --review reviewed.json --review-sha256 REVIEWER_PIN \
+  --current current.json --current-sha256 CAPTURE_ENVELOPE_DIGEST
+```
+
+The matrix must pass its existing two-architecture and raw artifact gates.
+The reference must match the first-open chip/revision, host, BDF, kernel,
+firmware identity and module digest. The fresh capture must have the same
+exact source/module identity and all observed facts/container hashes.
+The fresh attempt/generation are returned rather than copying the previous
+session's token. A distinct lifetime and log are required (a conservative
+anti-replay consistency check, not proof of freshness). Differences, even
+in potentially variable heap or BAR facts, require explicit review.
+
+A successful result is an observation match with activation_allowed=false.
+It intentionally cannot generate a qualified DeviceScope: full ABI, auxiliary
+firmware, actual board limits, topology and independently verified physical
+evidence are not yet represented. Do not wire this result to a Physical
+capability flag. No live GPU operations are performed.
+
+See [startup capture](STARTUP_PROVENANCE.md) and [qualification matrix](COMPOSABLE_HARDWARE_QUALIFICATION.md) for the preceding evidence requirements.
