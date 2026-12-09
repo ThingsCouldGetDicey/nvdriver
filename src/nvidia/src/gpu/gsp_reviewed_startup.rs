@@ -29,20 +29,57 @@ pub enum ReviewedError<E> {
     EvidenceMissing,
     Binding(BindError),
     InvalidStartup,
+    StaleScope,
     Provider(E),
 }
 
-/// Preflight the entire startup before calling even the first provider.
-/// Caller owns verified live evidence, device lifetime and cleanup. The
-/// manifest cannot authenticate evidence by itself. Never construct one
-/// from placeholders in the kernel. No new hardware admission is implied.
-pub fn execute_reviewed<E>(
+/// A single-use prepared selection. The plan is owned, with no borrowed
+/// provider pointers or mutable manifest entries surviving preflight.
+/// The owner must hold the device lease and supply independently verified
+/// current scope at execution. This type does not authenticate evidence.
+pub struct PreparedStartup {
+    scope: DeviceScope,
+    plan: StartupPlan,
+}
+
+impl PreparedStartup {
+    /// Compare to the legacy selector without invoking hardware providers.
+    /// A difference is a review finding, never an implicit fallback.
+    pub fn matches_existing(
+        &self,
+        current: DeviceScope,
+        gmc: bool,
+    ) -> Result<bool, ReviewedError<core::convert::Infallible>> {
+        if self.scope != current {
+            return Err(ReviewedError::StaleScope);
+        }
+        Ok(self.plan == StartupPlan::for_existing_boot(current.chip, gmc))
+    }
+
+    /// Consume the prepared selection, rechecking exact scope before any
+    /// provider call. The original owner still controls cleanup on error.
+    pub fn execute<E>(
+        self,
+        current: DeviceScope,
+        invoke: impl FnMut(Stage) -> Result<(), E>,
+    ) -> Result<(), ReviewedError<E>> {
+        if self.scope != current {
+            return Err(ReviewedError::StaleScope);
+        }
+        self.plan.execute(invoke).map_err(ReviewedError::Provider)
+    }
+}
+
+/// Preflight the entire startup without invoking any provider.
+/// Post-startup observations cannot authorize earlier stages. The caller
+/// must establish complete, current scope BEFORE preparation and execution.
+/// No new hardware admission or independent qualification is implied.
+pub fn prepare_reviewed<E>(
     scope: DeviceScope,
     manifest: &Manifest<'_>,
     order: &[Requirement],
     providers: &[Implementation<'_, Stage>],
-    invoke: impl FnMut(Stage) -> Result<(), E>,
-) -> Result<(), ReviewedError<E>> {
+) -> Result<PreparedStartup, ReviewedError<E>> {
     // A split-RM startup necessarily follows firmware boot. Reject missing
     // digest sentinels; nonzero hashes are not by themselves proof.
     let Firmware::Verified {
@@ -97,8 +134,19 @@ pub fn execute_reviewed<E>(
     if i != order.len() {
         return Err(ReviewedError::InvalidStartup);
     }
-    // The same executor used by boot_rm; no second lifecycle authority.
-    plan.execute(invoke).map_err(ReviewedError::Provider)
+    Ok(PreparedStartup { scope, plan })
+}
+
+/// Immediate prepare-and-execute convenience path. No legacy fallback on
+/// validation or provider failure.
+pub fn execute_reviewed<E>(
+    scope: DeviceScope,
+    manifest: &Manifest<'_>,
+    order: &[Requirement],
+    providers: &[Implementation<'_, Stage>],
+    invoke: impl FnMut(Stage) -> Result<(), E>,
+) -> Result<(), ReviewedError<E>> {
+    prepare_reviewed(scope, manifest, order, providers)?.execute(scope, invoke)
 }
 
 #[cfg(test)]
@@ -198,6 +246,94 @@ mod tests {
         Stage::CopyClassDatabase,
         Stage::Events,
     ];
+    #[test]
+    fn prepared_plan_rechecks_scope_and_compares_without_dispatch() {
+        // Synthetic reviewed scope; a compatible choice is not physical evidence.
+        let s = DeviceScope {
+            chip: BootId::decode(0, 0x1b210100),
+            ..scope()
+        };
+        let order = STAGES.map(requirement);
+        let entries = STAGES
+            .iter()
+            .enumerate()
+            .map(|(i, st)| {
+                let r = requirement(*st);
+                Candidate {
+                    scope: s,
+                    contract: Contract {
+                        component: r.component,
+                        version: r.version,
+                        requires: if i == 0 { &[] } else { &order[i - 1..i] },
+                    },
+                    capability: Capability::Compatible {
+                        activation: Activation::Disabled,
+                        qualification: Qualification::Physical,
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        let manifest = Manifest::new(s, &entries).unwrap();
+        let providers = STAGES
+            .iter()
+            .map(|st| Implementation {
+                scope: s,
+                requirement: requirement(*st),
+                provider: st,
+            })
+            .collect::<Vec<_>>();
+        let prepared = || prepare_reviewed::<i32>(s, &manifest, &order, &providers).unwrap();
+        let stale = DeviceScope {
+            generation: NonZeroU64::new(2).unwrap(),
+            ..s
+        };
+        assert_eq!(
+            prepared().matches_existing(stale, true),
+            Err(ReviewedError::StaleScope)
+        );
+        let matching = StartupPlan::for_existing_boot(s.chip, true);
+        let mut expected = Vec::new();
+        matching
+            .execute(|st| {
+                expected.push(st);
+                Ok::<(), i32>(())
+            })
+            .unwrap();
+        assert_eq!(expected, STAGES);
+        assert_eq!(prepared().matches_existing(s, true), Ok(true));
+        assert_eq!(prepared().matches_existing(s, false), Ok(false));
+        for changed in [
+            stale,
+            DeviceScope {
+                board_limits_digest: [9; 32],
+                ..s
+            },
+            DeviceScope {
+                topology_digest: [8; 32],
+                ..s
+            },
+        ] {
+            let mut calls = 0;
+            assert_eq!(
+                prepared().execute(changed, |_| {
+                    calls += 1;
+                    Ok::<(), i32>(())
+                }),
+                Err(ReviewedError::StaleScope)
+            );
+            assert_eq!(calls, 0);
+        }
+        let mut calls = Vec::new();
+        assert_eq!(
+            prepared().execute(s, |stage| {
+                calls.push(stage);
+                Ok::<(), i32>(())
+            }),
+            Ok(())
+        );
+        assert_eq!(calls, STAGES);
+    }
+
     #[test]
     fn reviewed_plan_uses_shared_executor_and_propagates_failure() {
         let s = scope();

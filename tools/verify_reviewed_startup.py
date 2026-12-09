@@ -24,7 +24,7 @@ use nv_rs_core::gpu::{
     capability_contract::{Activation, Capability, Qualification},
     chip_arch::BootId,
     component_manifest::{Candidate, DeviceScope, Firmware, Implementation, Manifest},
-    gsp_reviewed_startup::{execute_reviewed, requirement, ReviewedError},
+    gsp_reviewed_startup::{execute_reviewed, prepare_reviewed, requirement, ReviewedError},
     gsp_runtime_plan::{Bar1Setup, CopySetup, Stage, TelemetrySetup},
     gv100::load::access::PciAddress,
 };
@@ -69,6 +69,14 @@ fn main() {
         }
         assert_eq!(result, Ok(()));
         assert_eq!(calls, STAGES);
+        let prepared = prepare_reviewed::<i32>(scope, &manifest, ORDER, &providers).unwrap();
+        // Unknown synthetic chip is not silently treated as equivalent to
+        // the reviewed new choices.
+        assert_eq!(prepared.matches_existing(scope, true), Ok(false));
+        let expired = DeviceScope { generation: NonZeroU64::new(2).unwrap(), ..scope };
+        assert_eq!(prepared.execute(expired, |_| -> Result<(), i32> {
+            panic!("expired prepared plan must not dispatch")
+        }), Err(ReviewedError::StaleScope));
         let mut calls = Vec::new();
         let failed = execute_reviewed(scope, &manifest, ORDER, &providers, |stage| {
             calls.push(stage);
