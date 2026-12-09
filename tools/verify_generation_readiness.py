@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end synthetic generation-readiness regression. No physical GPU I/O."""
+import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -194,6 +196,9 @@ fn main() {
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="emit measured synthetic integration evidence")
+    args = parser.parse_args()
     root = ROOT
     base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     plan = generation.create(root, base, "17:2", "3f:1")
@@ -223,6 +228,9 @@ def main():
              interface=[1, 0], evidence=[ref], note="Synthetic provider, not real engine semantics",
              requires=[dict(kind=kind, instance=0, interface=[1, 0]) for kind in reused]))
         rendered = generation.render(root, plan)
+        # Keep the measurement scoped to these actual input and generated
+        # files, not a hypothetical implementation of a real future GPU.
+        (p / "plan.json").write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
         (p / "src").mkdir()
         (p / "src/contracts.rs").write_text(rendered)
         (p / "src/main.rs").write_text(RUST)
@@ -233,9 +241,45 @@ def main():
         result = subprocess.run([os.environ.get("CARGO", "cargo"), "run", "--quiet", "--offline",
             "--manifest-path", str(p / "Cargo.toml")], cwd=root, env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
             check=True, capture_output=True, text=True)
-        print(result.stdout.strip())
-        print("source_sha256=" + hashlib.sha256(rendered.encode()).hexdigest())
-        print("Scope: synthetic generated-provider integration only; no physical support asserted.")
+        output = result.stdout.strip()
+        observed = re.fullmatch(
+            r"generated contracts=(\d+), reused subsystem selectors=(\d+), simulated lifecycle callbacks=(\d+), unchanged historical route selections=(\d+)",
+            output)
+        if observed is None:
+            raise RuntimeError("missing measured Rust fixture counters")
+        contracts, selectors, callbacks, baseline = map(int, observed.groups())
+        files = {}
+        for name, role in (
+            ("class-db.json", "synthetic input"),
+            ("plan.json", "reviewed synthetic plan"),
+            ("src/main.rs", "authored Rust test harness"),
+            ("Cargo.toml", "test build scaffold"),
+            ("src/contracts.rs", "generated Rust contracts"),
+        ):
+            data = (p / name).read_bytes()
+            files[name] = {"role": role, "lines": len(data.splitlines()),
+                           "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        report = {
+            "schema": 1, "candidate_commit": base,
+            "generated_contracts": contracts,
+            "executed_reused_selectors": selectors,
+            "simulated_lifecycle_callbacks": callbacks,
+            "unchanged_historical_routes": baseline,
+            "plan_decisions": generation.check(root, plan)["decisions"],
+            "files": files,
+            "generated_rust_files": 1,
+            "generated_rust_lines": files["src/contracts.rs"]["lines"],
+            "production_subsystem_edits_for_fixture": 0,
+            "physical_support_asserted": False,
+            "real_generation_effort_reduction_measured": False,
+            "scope": "Synthetic integration harness only; no counterfactual or real-silicon engineering savings measured.",
+        }
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(output)
+            print("source_sha256=" + files["src/contracts.rs"]["sha256"])
+            print("Scope: synthetic generated-provider integration only; no physical support asserted.")
 
 
 if __name__ == "__main__":
