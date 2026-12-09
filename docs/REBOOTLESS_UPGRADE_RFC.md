@@ -131,6 +131,17 @@ the active production GPU or bypass AGENTS.md hardware rules.
   client/device pairs are separate. This does not establish ownership of
   shared NVIDIA control descriptors, DMA-BUFs, mappings or individual GPU
   resources, nor rule out transient changes between observations.
+  The [DRM fdinfo interface](https://docs.kernel.org/gpu/drm-usage-stats.html)
+  provides boot-local file-object identifiers. Repeated observations of
+  drm-client-id, drm-driver and matching drm-pdev are correlated with the
+  descriptor and process identity. Duplicate descriptors and shared holders
+  are counted separately from unique (PCI device, client ID) observations.
+  Missing fields, mismatched devices or changed IDs are unresolved. This
+  deliberately withholds association without drm-pdev even where a driver
+  supplies globally unique IDs. These observations are not persistent logical
+  handles across generations, and fdinfo cannot establish DRM mastership.
+  Restricted debugfs data is not accessed; the master/lease and connector
+  ownership contract remains outstanding.
   No observation can grant live activation through this interface.
 - `tools/live_upgrade_sessions.py`: optional local login membership observer
   (`live_upgrade_discovery.py --session-observations`). Uses documented

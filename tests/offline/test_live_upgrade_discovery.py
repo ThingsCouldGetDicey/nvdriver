@@ -209,6 +209,73 @@ class DiscoveryTests(unittest.TestCase):
         self.assertFalse(right["live_activation_supported"])
         self.assertNotIn(a.namespace,str(report))
 
+    def test_drm_file_identity_deduplicates_shared_references(self):
+        from live_upgrade_resources import Client, reconcile_drm_file_claims
+        self.put("proc/sys/kernel/random/boot_id","12345678-1234-1234-1234-123456789abc")
+        self.drm_pci_fixture("renderD128","0000:01:00.0",128)
+        self.drm_pci_fixture("renderD129","0000:02:00.0",129)
+        for pid in (22,33):
+            self.identity(pid,pid*10)
+            self.put(f"proc/{pid}/maps","")
+        for pid,fd,minor in ((22,1,128),(22,2,128),(33,1,128),(33,2,129)):
+            self.link(f"proc/{pid}/fd/{fd}",f"/dev/dri/renderD{minor}")
+            bdf = "0000:01:00.0" if minor == 128 else "0000:02:00.0"
+            self.put(f"proc/{pid}/fdinfo/{fd}",f"drm-driver: nvdriver\ndrm-client-id: 7\ndrm-pdev: {bdf}\n")
+        original=Path.stat
+        def metadata(path,*args,**kwargs):
+            if path.parent.name == "fd":
+                minor = int(path.readlink().name.removeprefix("renderD"))
+                return SimpleNamespace(st_mode=stat.S_IFCHR,st_rdev=os.makedev(226,minor))
+            return original(path,*args,**kwargs)
+        with patch.object(Path,"stat",metadata):
+            report, observed=d.observe_candidate_clients(self.proc,{(226,128),(226,129)},sysroot=self.sys)
+        a,b=Client("pid:[4026531836]",22,220),Client("pid:[4026531836]",33,330)
+        self.assertEqual(report["drm_file_reference_observations"],4)
+        self.assertEqual(report["drm_unique_file_objects"],2)
+        self.assertEqual(report["drm_shared_file_objects"],1)
+        self.assertEqual(len(observed.drm_file_pairs),3)
+        claims=((a,"0000:01:00.0",7),(b,"0000:01:00.0",7),(b,"0000:02:00.0",7))
+        self.assertTrue(reconcile_drm_file_claims(observed,claims)["observed_file_claims_matched"])
+        wrong=reconcile_drm_file_claims(observed,claims[:-1])
+        self.assertIn("observed_drm_file_claim_missing",wrong["blockers"])
+        self.assertFalse(wrong["display_ownership_verified"])
+
+    def test_drm_file_info_missing_malformed_or_wrong_pci(self):
+        from live_upgrade_discovery import parse_drm_file_info
+        good="drm-driver: nvdriver\ndrm-client-id: 7\ndrm-pdev: 0000:01:00.0\n"
+        self.assertEqual(parse_drm_file_info(good,"0000:01:00.0"),("nvdriver",7))
+        for bad in (None, "",good+"drm-client-id: 8\n",good.replace("7","-1"),
+                    good.replace("0000:01:00.0","0000:02:00.0"),good.replace("7","18446744073709551616")):
+            self.assertIsNone(parse_drm_file_info(bad,"0000:01:00.0"))
+
+    def test_drm_file_info_reuse_is_unresolved(self):
+        from live_upgrade_resources import reconcile_drm_file_claims
+        self.put("proc/sys/kernel/random/boot_id","12345678-1234-1234-1234-123456789abc")
+        self.drm_pci_fixture("renderD128","0000:01:00.0",128)
+        self.identity(22,101)
+        self.link("proc/22/fd/1","/dev/dri/renderD128")
+        self.put("proc/22/maps","")
+        original_stat=Path.stat
+        original_read=d.read_text
+        initial="drm-driver: nvdriver\ndrm-client-id: 7\ndrm-pdev: 0000:01:00.0\n"
+        def metadata(path,*args,**kwargs):
+            if path == self.proc / "22/fd/1":
+                return SimpleNamespace(st_mode=stat.S_IFCHR,st_rdev=os.makedev(226,128))
+            return original_stat(path,*args,**kwargs)
+        for later in (None,initial.replace("7","8"),initial.replace("nvdriver","other")):
+            with self.subTest(later=later):
+                readings=iter((initial,later))
+                def read(path):
+                    if path == self.proc/"22/fdinfo/1":
+                        return next(readings)
+                    return original_read(path)
+                with patch.object(Path,"stat",metadata),patch.object(d,"read_text",read):
+                    report,observed=d.observe_candidate_clients(self.proc,{(226,128)},sysroot=self.sys)
+                self.assertEqual(report["drm_device_reference_observations"],1)
+                self.assertEqual(report["drm_file_identity_gaps"],1)
+                self.assertEqual(observed.drm_file_pairs,())
+                self.assertIn("drm_file_observation_incomplete",reconcile_drm_file_claims(observed,())["blockers"])
+
     def test_drm_topology_alias_mismatch_and_change(self):
         self.drm_pci_fixture("renderD128", "0000:01:00.0",128)
         self.drm_pci_fixture("renderD129", "0000:02:00.0",129)

@@ -266,6 +266,30 @@ def observed_boot_id(proc):
     return value if value is not None and BOOT_ID.fullmatch(value) else None
 
 
+def parse_drm_file_info(raw, bdf):
+    """Parse documented fdinfo keys, requiring agreement with observed rdev."""
+    if not isinstance(raw, str):
+        return None
+    fields = {}
+    for line in raw.splitlines():
+        key, sep, value = line.partition(":")
+        if key in ("drm-driver", "drm-client-id", "drm-pdev"):
+            if not sep or key in fields:
+                return None
+            fields[key] = value.strip()
+    driver = fields.get("drm-driver", "")
+    value = fields.get("drm-client-id", "")
+    # Device-scoped IDs must carry drm-pdev; require it even for drivers
+    # with globally unique IDs so absent or contradictory PCI evidence
+    # cannot be promoted to a positive association.
+    if (not re.fullmatch(r"[A-Za-z0-9_.-]+", driver)
+            or fields.get("drm-pdev") != bdf
+            or not re.fullmatch(r"[0-9]{1,20}", value)):
+        return None
+    number = int(value)
+    return (driver, number) if number < 2**64 else None
+
+
 def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None):
     """Return aggregate public report and private structured candidate identities."""
     boot = observed_boot_id(proc)
@@ -274,8 +298,10 @@ def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None)
     drm_map, drm_gaps = drm_pci_device_map(sysroot) if sysroot is not None else ({}, 1)
     drm_refs = drm_metadata_gaps = 0
     candidate_pairs = []
+    candidate_files = []
+    file_refs = file_gaps = 0
 
-    def retain_identity(process, before, devices):
+    def retain_identity(process, before, devices, files):
         nonlocal identity_gaps
         after = read_client_identity(process)
         if before is None or before != after:
@@ -283,6 +309,7 @@ def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None)
         else:
             identities.append(before)
             candidate_pairs.extend((before, device) for device in sorted(devices))
+            candidate_files.extend((before, device, ident) for device, ident in sorted(files))
     processes, state = entries(proc)
     examined = inaccessible = vanished = holders = gpu_fds = dmabuf_fds = 0
     alias_fds = alias_stat_unavailable = 0
@@ -293,6 +320,7 @@ def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None)
             continue
         before = read_client_identity(process)
         process_devices = set()
+        process_files = set()
         # A mapping can keep an object alive after the descriptor is closed.
         # Observe maps independently, even when the fd directory is unavailable.
         g, d, bad, map_visibility = mapping_observations(process)
@@ -313,7 +341,7 @@ def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None)
             union += int(has_map)
             mapping_only += int(has_map)
             if has_map:
-                retain_identity(process, before, process_devices)
+                retain_identity(process, before, process_devices, process_files)
             continue
         examined += 1
         matched = False
@@ -353,6 +381,9 @@ def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None)
                 if number in drm_map:
                     # Reject an observed descriptor retarget/reuse. This is
                     # not an atomic snapshot or an open-file-description ID.
+                    fdinfo = process / "fdinfo" / descriptor.name
+                    first_id = parse_drm_file_info(read_text(fdinfo), drm_map[number])
+                    second_id = parse_drm_file_info(read_text(fdinfo), drm_map[number])
                     try:
                         again = descriptor.stat()
                         unchanged = (str(descriptor.readlink()) == target
@@ -363,13 +394,18 @@ def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None)
                     if unchanged:
                         process_devices.add(drm_map[number])
                         drm_refs += 1
+                        if first_id is not None and first_id == second_id:
+                            process_files.add((drm_map[number], first_id[1]))
+                            file_refs += 1
+                        else:
+                            file_gaps += 1
                     else:
                         drm_metadata_gaps += 1
         holders += int(matched)
         union += int(matched or has_map)
         mapping_only += int(has_map and not matched)
         if matched or has_map:
-            retain_identity(process, before, process_devices)
+            retain_identity(process, before, process_devices, process_files)
     if boot is None or boot != observed_boot_id(proc):
         boot = None
     # Duplicate namespace/PID records may reflect an inconsistent proc view.
@@ -387,9 +423,15 @@ def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None)
     stable_set = set(stable)
     pairs = tuple(sorted(set(pair for pair in candidate_pairs if pair[0] in stable_set))) if topology_consistent else ()
     attributed = {client for client, _ in pairs}
+    files = tuple(sorted(set(record for record in candidate_files if record[0] in stable_set))) if topology_consistent else ()
+    file_holders = {}
+    for client, device, ident in files:
+        file_holders.setdefault((device, ident), set()).add(client)
+    file_visibility_gaps = bool(not topology_consistent or file_gaps or drm_metadata_gaps
+                                or identity_gaps or set(pairs) - {(c, d) for c, d, _ in files})
     observation = CandidateObservation(boot, stable, union,
                                        gaps or bool(drm_metadata_gaps),
-                                       pairs, topology_consistent)
+                                       pairs, topology_consistent, files, file_visibility_gaps)
     # No process names, command lines, fd paths, addresses or identifiers
     # are emitted. The union counts observed candidates, not verified owners.
     # Mapping-only means no observed candidate fd, not proof of no fd.
@@ -418,6 +460,11 @@ def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None)
             "drm_descriptor_metadata_gaps": drm_metadata_gaps,
             "drm_device_reference_observations": drm_refs,
             "drm_client_device_pairs": len(pairs),
+            "drm_file_reference_observations": file_refs,
+            "drm_unique_file_objects": len(file_holders),
+            "drm_shared_file_objects": sum(len(owners) > 1 for owners in file_holders.values()),
+            "drm_file_identity_gaps": file_gaps,
+            "drm_file_observation_visibility_gaps": file_visibility_gaps,
             "drm_unattributed_candidate_processes": union - len(attributed),
             "all_clients_accounted_for": False}, observation
 

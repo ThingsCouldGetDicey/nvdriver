@@ -151,6 +151,8 @@ class CandidateObservation:
     visibility_gaps: bool
     drm_device_pairs: tuple[tuple[Client, str], ...] = ()
     drm_topology_consistent: bool = False
+    drm_file_pairs: tuple[tuple[Client, str, int], ...] = ()
+    drm_file_visibility_gaps: bool = True
 
     def validate(self):
         if (self.boot_id is not None and
@@ -175,6 +177,11 @@ class CandidateObservation:
             raise ValueError("device pair has no observed client")
         if pairs and not self.drm_topology_consistent:
             raise ValueError("device pairs require consistent topology")
+        files = validated_file_pairs(self.drm_file_pairs)
+        if type(self.drm_file_visibility_gaps) is not bool:
+            raise ValueError("invalid DRM file visibility")
+        if any((client, bdf) not in pairs for client, bdf, _ in files):
+            raise ValueError("DRM file has no observed device association")
 
 
 def reconcile_candidate_clients(observed, inventory):
@@ -271,3 +278,55 @@ def reconcile_drm_device_claims(observed, claims):
     return {"observed_pairs_missing": missing, "unverified_claimed_pairs": extra,
             "blockers": tuple(blockers), "ownership_complete": False,
             "live_activation_supported": False}
+
+def validated_file_pairs(pairs):
+    if type(pairs) is not tuple:
+        raise ValueError("immutable file pairs required")
+    result = set()
+    for pair in pairs:
+        if type(pair) is not tuple or len(pair) != 3:
+            raise ValueError("invalid DRM file pair")
+        client, bdf, file_id = pair
+        validated_device_pairs(((client, bdf),))
+        if type(file_id) is not int or not 0 <= file_id < 2**64 or pair in result:
+            raise ValueError("invalid or duplicate DRM file identity")
+        result.add(pair)
+    return result
+
+
+def reconcile_drm_file_claims(observed, claims):
+    """Cross-check a non-atomic, boot-local observed DRM file subset.
+
+    The same file object may have several holders. This does not establish
+    DRM mastership or identify the compositor's complete resources.
+    """
+    blockers = []
+    missing = extra = None
+    try:
+        if type(observed) is not CandidateObservation:
+            raise ValueError("structured observation required")
+        observed.validate()
+        seen = validated_file_pairs(observed.drm_file_pairs)
+        claimed = validated_file_pairs(claims)
+    except (TypeError, ValueError, AttributeError):
+        blockers.append("invalid_drm_file_evidence")
+    else:
+        missing, extra = len(seen - claimed), len(claimed - seen)
+        if missing:
+            blockers.append("observed_drm_file_claim_missing")
+        if extra:
+            blockers.append("unverified_drm_file_claim")
+        if not seen:
+            blockers.append("no_drm_file_identity_observed")
+        if (observed.visibility_gaps or observed.drm_file_visibility_gaps
+                or not observed.drm_topology_consistent or observed.boot_id is None):
+            blockers.append("drm_file_observation_incomplete")
+        if set(observed.clients) - {client for client, _, _ in seen}:
+            blockers.append("candidate_without_drm_file_identity")
+    matched = not blockers
+    blockers.extend(("compositor_and_drm_master_ownership_unverified",
+                     "exhaustive_resource_inventory_unverified",
+                     "functional_continuity_unverified"))
+    return {"observed_file_claims_matched": matched, "observed_file_claims_missing": missing,
+            "unverified_claimed_files": extra, "blockers": tuple(blockers),
+            "display_ownership_verified": False, "live_activation_supported": False}
