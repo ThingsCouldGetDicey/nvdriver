@@ -46,9 +46,9 @@ activation, not ordinary installation. Kernel upgrades are a separate problem.
 3. **Detach/activate:** future qualified adapter releases every relevant
    reference before replacing the module. Never force unload, reset PCI,
    kill clients, stop the display manager or silently reboot. Unknown
-   references or unsupported state preservation mean defer. Consider a
-   stable front-end / versioned backend architecture as a research direction,
-   not an implemented capability.
+   references or unsupported state preservation mean defer. The isolated
+   stable-frontend / versioned-backend host model below exercises logical
+   handle continuity, but is not a kernel or physical activation capability.
 4. **Restore:** reconstruct or rebind graphics resources and display state,
    validate driver identity and actual rendering/compute, check original
    client processes and unsaved-state fixtures. Commit only after validation.
@@ -78,6 +78,17 @@ the active production GPU or bypass AGENTS.md hardware rules.
 
 ## Implemented offline foundation
 
+- `tools/live_upgrade_frontend_model.rs`: standalone Rust host-only model
+  with frontend-owned stable logical handles, explicit shared owners and
+  outstanding work tickets, backend-local slot bindings, byte-buffer and
+  completion-counter state, and staged replacement with model readback
+  comparison. Exclusive serialized admission is represented by Rust mutable
+  ownership; a real frontend must implement admission and drain across all
+  kernel entry points. Failure before commit preserves the old in-memory
+  backend; this is not crash recovery, actual GPU migration, a stable DRM
+  fd or a loadable kernel module. The counter is not a GPU fence ABI.
+  No physical ownership or activation is authorized.
+  Run independently: `rustc --edition 2021 --test tools/live_upgrade_frontend_model.rs -o /path/on/test-storage/frontend-model && /path/on/test-storage/frontend-model`.
 - `tools/live_upgrade_transaction.py`: strict transition and evidence gates.
 - `tools/live_upgrade_journal.py`: exclusive journal creation, SQLite rollback
   journal and EXTRA synchronous commit (including rollback-journal unlink
