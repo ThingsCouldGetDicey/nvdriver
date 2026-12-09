@@ -57,6 +57,13 @@ def lines_v4(tu=False):
     ]
     return records
 
+def lines_v5():
+    records = [x.replace("provenance v4", "provenance v5") for x in lines_v4()]
+    i = next(i for i,x in enumerate(records) if "power limit" in x)
+    records.insert(i, PREFIX + "ga10x: provenance v5 prestart (attempt, policy version, selection bits, reserved) a 1 a 0")
+    records.append(PREFIX + "ga10x: provenance v5 poststart (attempt, reserved, reserved, reserved) a 0 0 0")
+    return records
+
 class ProvenanceTests(unittest.TestCase):
     def test_legacy_and_gmc_roles(self):
         for gmc in [0, 1]:
@@ -151,7 +158,7 @@ class ProvenanceTests(unittest.TestCase):
     def test_catalog_and_topology_reject_malformed(self):
         records = lines_v3()
         for altered in (records + [records[-1]],
-                        records + [PREFIX + "provenance v5 begin attempt=1 generation=1"],
+                        records + [PREFIX + "provenance v6 begin attempt=1 generation=1"],
                         [x.replace("values) a 38 1 2", "values) a 38 0 2") for x in records],
                         [x.replace("display fused off) a 0 1 0", "display fused off) a 0 2 0") for x in records]):
             with self.assertRaises(ValueError):
@@ -179,6 +186,34 @@ class ProvenanceTests(unittest.TestCase):
         self.assertTrue(row["capture_complete"], row["missing_or_inconsistent"])
         self.assertEqual(set(row["auxiliary"]), {"0"})
         self.assertNotIn("security", row["extended"])
+
+    def test_v5_separates_prestart_from_poststart(self):
+        records = lines_v5()
+        full, = parse("\n".join(records))
+        self.assertTrue(full["capture_complete"],full["missing_or_inconsistent"])
+        self.assertTrue(full["prestart_complete"])
+        i = next(i for i,x in enumerate(records) if "prestart (" in x)
+        partial, = parse("\n".join(records[:i+1]))
+        self.assertTrue(partial["prestart_complete"])
+        self.assertFalse(partial["capture_complete"])
+        self.assertEqual(partial["prestart_sha256"], full["prestart_sha256"])
+        changed, = parse("\n".join(x.replace("a 3 55 64","a 3 56 64") if "slowdown c" in x else x for x in records))
+        self.assertEqual(changed["prestart_sha256"],full["prestart_sha256"])
+        changed, = parse("\n".join(x.replace("a 1 a 0","a 1 b 0") if "prestart (" in x else x for x in records))
+        self.assertNotEqual(changed["prestart_sha256"],full["prestart_sha256"])
+
+    def test_v5_rejects_wrong_phase_and_incomplete_selection(self):
+        records = lines_v5()
+        i = next(i for i,x in enumerate(records) if "prestart (" in x)
+        for altered in (records[:i]+records[i+1:], records[:i]+[records[i+1],records[i]]+records[i+2:],
+                        records+[records[-2]], records[:i]+[records[i].replace("a 1 a 0","a 1 2 0")]+records[i+1:]):
+            with self.assertRaises(ValueError):
+                parse("\n".join(altered))
+        row, = parse("\n".join(x for x in records if "carveout wpr" not in x))
+        self.assertFalse(row["prestart_complete"])
+        self.assertFalse(row["capture_complete"])
+        row, = parse("\n".join(x.replace("a 1 a 0","a 1 8 0") if "prestart (" in x else x for x in records))
+        self.assertFalse(row["capture_complete"])
 
     def test_inconsistent_release(self):
         records = lines(1)

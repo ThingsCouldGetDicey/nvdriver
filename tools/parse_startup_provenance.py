@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 
-PREFIX = re.compile(r"\bnvidia_rs\s+([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]):\s+(?:ga10x: )?provenance v([1234]) (.+)$")
+PREFIX = re.compile(r"\bnvidia_rs\s+([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]):\s+(?:ga10x: )?provenance v([12345]) (.+)$")
 BEGIN = re.compile(r"begin attempt=([0-9]+) generation=([0-9]+)")
 STAGED = re.compile(r"staged attempt=([0-9]+) role=([01]) version=([0-9]+\.[0-9]+\.[0-9]+) size=([0-9]+) (?:sha256=([0-9a-fA-F]{64})|digest_error=(-[0-9]+))")
 AUX = re.compile(r"auxiliary attempt=([0-9]+) role=([0-6]) source=([0-2]) size=([0-9]+) (?:sha256=([0-9a-fA-F]{64})|digest_error=(-[0-9]+))")
@@ -25,6 +25,8 @@ V4_FIELDS = {
     "carveout wpr (attempt, wpr addr, wpr size, reserved)": "carveout_wpr",
     "carveout heap (attempt, heap addr, heap size, reserved)": "carveout_heap",
 }
+PRESTART = re.compile(r"prestart \(attempt, policy version, selection bits, reserved\) ([0-9a-f]{1,16}) 1 ([0-9a-f]{1,16}) 0")
+POSTSTART = re.compile(r"poststart \(attempt, reserved, reserved, reserved\) ([0-9a-f]{1,16}) 0 0 0")
 FIELDS = {
     "identity (attempt, chip, product, subsystem)": "identity",
     "revisions (attempt, boot42 revisions, pci rev, gmc)": "revisions",
@@ -105,7 +107,7 @@ def parse(raw):
                 if m := AUX_SET.fullmatch(record):
                     a, required = (bounded(int(x, 16)) for x in m.groups())
                     row = attempts[(bdf, a)]
-                    if required not in ((1, 63, 127) if version == 4 else (1, 15)) or row["facts"] or "auxiliary_required" in row or "0" not in row["firmware"]:
+                    if required not in ((1, 63, 127) if version >= 4 else (1, 15)) or row["facts"] or "auxiliary_required" in row or "0" not in row["firmware"]:
                         raise ValueError("invalid or out-of-order auxiliary set")
                     row["auxiliary_required"] = required
                     continue
@@ -118,8 +120,23 @@ def parse(raw):
                     raise ValueError("zero digest")
                 row["catalog"] = {"sha256": digest.lower()} if digest else {"digest_error": int(error)}
                 continue
+            if version == 5 and (m := PRESTART.fullmatch(record)):
+                a, bits = (bounded(int(v,16)) for v in m.groups())
+                row = attempts[(bdf,a)]
+                if "prestart" in row or set(row["facts"]) != set(FIELDS.values()) or "catalog" not in row:
+                    raise ValueError("duplicate or out-of-order prestart boundary")
+                if bits > 15 or bool(bits & 8) != bool(row["facts"]["revisions"][2]):
+                    raise ValueError("invalid prestart selection")
+                row["prestart"] = {"policy_version": 1, "selection_bits": bits}
+                continue
+            if version == 5 and (m := POSTSTART.fullmatch(record)):
+                row = attempts[(bdf,bounded(int(m.group(1),16)))]
+                if "prestart" not in row or row.get("poststart_complete"):
+                    raise ValueError("duplicate or out-of-order poststart boundary")
+                row["poststart_complete"] = True
+                continue
             if version >= 3:
-                for label, name in (V3_FIELDS | (V4_FIELDS if version == 4 else {})).items():
+                for label, name in (V3_FIELDS | (V4_FIELDS if version >= 4 else {})).items():
                     if record.startswith(label + " "):
                         values = record[len(label)+1:].split()
                         if len(values) != 4 or not all(re.fullmatch(r"[0-9a-f]{1,16}", v) for v in values):
@@ -128,6 +145,10 @@ def parse(raw):
                         row = attempts[(bdf, attempt)]
                         if set(row["facts"]) != set(FIELDS.values()) or "catalog" not in row:
                             raise ValueError("extended facts precede initial observation")
+                        if version == 5:
+                            pre = name in V4_FIELDS.values()
+                            if row.get("poststart_complete") or pre == ("prestart" in row):
+                                raise ValueError("observation outside its startup phase")
                         ext = row.setdefault("extended", {})
                         if name == "runlists":
                             if x not in range(0,64,8) or y > 255:
@@ -167,6 +188,8 @@ def parse(raw):
                         raise ValueError("invalid fact tuple")
                     attempt, *facts = [bounded(int(v, 16)) for v in values]
                     row = attempts[(bdf, attempt)]
+                    if version == 5 and "prestart" in row:
+                        raise ValueError("initial fact after prestart boundary")
                     if name in row["facts"]:
                         raise ValueError("duplicate fact")
                     if name == "identity":
@@ -204,11 +227,40 @@ def parse(raw):
             if required is None:
                 missing.append("auxiliary set")
             else:
-                expected = {str(i) for i in range(7 if row["format"] == 4 else 4) if required & (1 << i)}
+                expected = {str(i) for i in range(7 if row["format"] >= 4 else 4) if required & (1 << i)}
                 actual = set(row["auxiliary"])
                 missing += ["auxiliary role " + r for r in sorted(expected - actual)]
                 missing += ["unexpected auxiliary role " + r for r in sorted(actual - expected)]
             missing += ["auxiliary role " + r + " digest" for r, x in row["auxiliary"].items() if "sha256" not in x]
+        if row["format"] == 5:
+            # Pre-start projection intentionally excludes all facts discovered
+            # by the later providers. It is not a complete DeviceScope.
+            pre_missing = list(missing)
+            if "sha256" not in row.get("catalog", {}):
+                pre_missing.append("RM catalog digest")
+            if "prestart" not in row:
+                pre_missing.append("prestart boundary")
+            required = row.get("auxiliary_required")
+            ext = row.get("extended", {})
+            pre_ext = {k:v for k,v in ext.items() if k in V4_FIELDS.values()}
+            if required in (63,127):
+                pre_missing += sorted(set(V4_FIELDS.values()) - pre_ext.keys())
+                if "security" in pre_ext and bool(pre_ext["security"][2]) != (required == 127):
+                    pre_missing.append("generic loader role disagrees with descriptor selection")
+            elif required == 1 and pre_ext:
+                pre_missing.append("unexpected non-FMC security/carveout observations")
+            row["prestart_complete"] = not pre_missing
+            row["prestart_missing"] = pre_missing
+            if not pre_missing:
+                payload = {"domain": "nvdriver-prestart-v5", "bdf":row["bdf"],
+                           "facts":row["facts"], "firmware":row["firmware"],
+                           "auxiliary":row["auxiliary"], "auxiliary_required":required,
+                           "catalog":row["catalog"], "security_and_carveouts":pre_ext,
+                           "selection":row["prestart"]}
+                row["prestart_sha256"] = hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            missing = list(pre_missing)
+            if not row.get("poststart_complete"):
+                missing.append("poststart boundary")
         if row["format"] >= 3:
             if "sha256" not in row.get("catalog", {}):
                 missing.append("RM catalog digest")
@@ -219,7 +271,7 @@ def parse(raw):
             for first in range(0, 64, 8):
                 if str(first) not in ext.get("runlists", {}):
                     missing.append("runlist group " + str(first))
-        if row["format"] == 4:
+        if row["format"] >= 4:
             ext = row.get("extended", {})
             required = row.get("auxiliary_required")
             new_fields = set(V4_FIELDS.values())
@@ -230,8 +282,11 @@ def parse(raw):
                 missing += sorted(new_fields - ext.keys())
                 if "security" in ext and bool(ext["security"][2]) != (required == 127):
                     missing.append("generic loader role disagrees with descriptor selection")
+        if row["format"] == 5 and "prestart" in row and "policy" in row.get("extended", {}):
+            if bool(row["prestart"]["selection_bits"] & 2) != bool(row["extended"]["policy"][1]):
+                missing.append("copy policy differs from selected startup plan")
         row["capture_complete"] = not missing
-        row["missing_or_inconsistent"] = missing
+        row["missing_or_inconsistent"] = list(dict.fromkeys(missing))
         row["scope"] = "partial observed facts and staged-container hashes; not qualified DeviceScope"
         out.append(row)
     return out
