@@ -24,3 +24,5 @@ See the original qualification and onboarding guides. Preserve the original
 hardware admission tables and never use this fixture for GPU operations.
 
 The synthetic extension depends on all six reused selectors. The test verifies their outputs and checks that a different device generation cannot reuse the bound plan. It is an offline composition example, not a generated production hardware configuration or evidence that these particular interfaces coexist in any real GPU.
+
+The dependency-complete candidate also runs this fixture as the generation_readiness step of tools/validate_all.sh. The patch-only draft cannot run that step in isolation before its listed prerequisites are applied.
