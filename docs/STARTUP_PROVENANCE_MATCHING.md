@@ -40,3 +40,5 @@ evidence are not yet represented. Do not wire this result to a Physical
 capability flag. No live GPU operations are performed.
 
 See [startup capture](STARTUP_PROVENANCE.md) and [qualification matrix](COMPOSABLE_HARDWARE_QUALIFICATION.md) for the preceding evidence requirements.
+
+Version 2 matches the capture format, exact required auxiliary role mask and all auxiliary input sources, sizes and SHA-256 digests. A V1-to-V2 or V2-to-V1 comparison requires a new reviewed capture. Matching V1 remains limited to its original observations, never authorizes activation, and does not establish auxiliary compatibility.
