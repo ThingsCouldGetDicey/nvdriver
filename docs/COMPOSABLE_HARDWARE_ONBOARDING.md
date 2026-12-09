@@ -1,8 +1,7 @@
-# Adding hardware components: proposed epic #1034 workflow
+# Adding hardware components: epic #1034 workflow
 
 **Status:** the interfaces in #1052, #1061, #1062 and #1063 are merged.
-This does not imply support for a new GPU. The combined host fixture is available
-on the contributor fork, branch `epic-1034-composed-integration`. Physical
+This does not imply support for a new GPU. The combined host fixture accompanies this qualification contribution. Physical
 validation remains separate.
 
 ## 1. Identify what changed
@@ -70,7 +69,7 @@ resource management and fault/rollback behavior implemented.
 
 ## 4. Reproduce the host demonstration
 
-On the combined proposed branch, run these read-only/offline tests with build
+With the qualification contribution applied, run these read-only/offline tests with build
 outputs on the development storage device:
 
 ```sh
