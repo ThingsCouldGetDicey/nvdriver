@@ -172,6 +172,16 @@ def generation_signature(version: str) -> dict:
     return {name: sha256(path) if path.is_file() else None for name, path in files.items()}
 
 
+def class_selection_for_add(version: str, requested):
+    """Retain known selection; never silently discard an existing generation."""
+    final = DATA / version
+    retained = published_class_selection(version)
+    if retained is None and any((final / name).exists() for name in ("facts.json", "class-db.json")) and not requested:
+        die("class selection is not digest-verified; restore the recorded class database or explicitly "
+            "specify the intended chip selection with --class-chip before retrying")
+    return set(requested) | (retained or set())
+
+
 def published_class_selection(version: str):
     """Recover independently recorded class coverage even if RM tables are stale."""
     final = DATA / version
@@ -475,12 +485,7 @@ def cmd_add(args) -> int:
         with reading_data():
             expected_generation = generation_signature(version)
             published = published_generation_complete(version)
-            retained_chips = published_class_selection(version)
-            # An interrupted add can lose the record of class coverage. Never
-            # silently fall back to Ada-only in this case.
-            if retained_chips is None and (final / "class-db.json").exists() and not args.class_chip:
-                die("class selection is not digest-verified; restore the recorded class database or explicitly "
-                    "specify the intended chip selection with --class-chip before retrying")
+            extra_chips = class_selection_for_add(version, args.class_chip)
             if published:
                 for n in ("rmapi-tables-open.json", "sources.json"):
                     shutil.copy2(final / n, snapshot / n)
@@ -524,9 +529,6 @@ def cmd_add(args) -> int:
             sources["firmware"] = {p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)}
                                    for p in sorted(firmware_dir.glob("*_ga10x.bin"))}
         print("  class database")
-        extra_chips = set(args.class_chip)
-        if retained_chips is not None:
-            extra_chips.update(retained_chips)
         class_db = gmc_class_db.extract(tree, sorted(extra_chips))
         # Validate rendering before publishing the new profile generation.
         render_class_db(version, class_db)
