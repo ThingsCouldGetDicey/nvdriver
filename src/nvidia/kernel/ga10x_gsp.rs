@@ -41,6 +41,9 @@ unsafe extern "C" {
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
     fn nv_rs_provenance_begin(pci: *mut c_void, generation: u64) -> u64;
+    fn nv_rs_provenance_catalog_begin(pci: *mut c_void, attempt: u64) -> *mut c_void;
+    fn nv_rs_provenance_catalog_update(handle: *mut c_void, data: *const u8, size: usize);
+    fn nv_rs_provenance_catalog_end(pci: *mut c_void, attempt: u64, handle: *mut c_void);
     fn nv_rs_provenance_aux(pci: *mut c_void, attempt: u64, role: u32,
                             source: u32, data: *const u8, size: usize);
     fn nv_rs_provenance_staged(pci: *mut c_void, attempt: u64, role: u32,
@@ -1534,26 +1537,44 @@ impl Ga10xGsp {
                                         version.as_ptr(), version.len() as u32) };
     }
 
+    pub(crate) fn provenance_attempt(&self) -> u64 {
+        self.provenance_id
+    }
+
+    fn observe_catalog(&self) {
+        use nv_rs_core::rmapi::{abi::{self, Abi}, abi_catalog};
+        let id = self.provenance_id;
+        if id == 0 { return; }
+        let handle = unsafe { nv_rs_provenance_catalog_begin(self.pci, id) };
+        if handle.is_null() { return; }
+        let tables = abi::tables(if self.gmc { Abi::Gmc } else { Abi::R580 });
+        abi_catalog::visit(tables, |bytes| unsafe {
+            nv_rs_provenance_catalog_update(handle, bytes.as_ptr(), bytes.len())
+        });
+        unsafe { nv_rs_provenance_catalog_end(self.pci, id, handle) };
+    }
+
     /// Facts already read by the existing owner. These partial observations
     /// do not constitute a complete topology or board-limit digest.
     pub(crate) fn observe_startup(&self, pci: &PciInfo, info: &fw::StaticInfo) {
         let id = self.provenance_id;
         if id == 0 { return; }
+        self.observe_catalog();
         let chip = self.boot_id;
         let product = u64::from(pci.vendor) << 16 | u64::from(pci.device);
         let subsystem = u64::from(pci.subsystem_vendor) << 16 | u64::from(pci.subsystem_device);
-        self.note(b"provenance v2 identity (attempt, chip, product, subsystem)\0",
+        self.note(b"provenance v3 identity (attempt, chip, product, subsystem)\0",
                   id, u64::from(chip.chip_id), product, subsystem);
-        self.note(b"provenance v2 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
+        self.note(b"provenance v3 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
                   id, u64::from(chip.major_rev << 8 | chip.minor_rev << 4 | chip.minor_ext_rev),
                   u64::from(pci.revision), u64::from(self.gmc));
-        self.note(b"provenance v2 engine report (attempt, caps0, caps1, caps2)\0",
+        self.note(b"provenance v3 engine report (attempt, caps0, caps1, caps2)\0",
                   id, u64::from(info.engine_caps[0]), u64::from(info.engine_caps[1]), u64::from(info.engine_caps[2]));
-        self.note(b"provenance v2 memory (attempt, fb bytes, heap base, heap limit)\0",
+        self.note(b"provenance v3 memory (attempt, fb bytes, heap base, heap limit)\0",
                   id, info.fb_length, info.heap_base, info.heap_limit);
-        self.note(b"provenance v2 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
+        self.note(b"provenance v3 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
                   id, pci.bar_len[0], pci.bar_len[1], pci.bar_len[2]);
-        self.note(b"provenance v2 limits (attempt, pma bytes, max user va, split vas)\0",
+        self.note(b"provenance v3 limits (attempt, pma bytes, max user va, split vas)\0",
                   id, info.pma_total, pci.max_user_va, u64::from(info.split_vas));
     }
 
@@ -3435,7 +3456,7 @@ impl Ga10xGsp {
                     }
                 }
             }
-            self.note(b"provenance v2 auxiliary set (attempt, required roles, reserved, reserved)\0",
+            self.note(b"provenance v3 auxiliary set (attempt, required roles, reserved, reserved)\0",
                       self.provenance_id, if fmc { 1 } else { 15 }, 0, 0);
         }
         self.libos_init()?;
