@@ -12,19 +12,87 @@ const ENGINE_SEC2: u32 = 0x26;
 const ENGINE_COPY0: u32 = 9;
 const ENGINE_COPIES: u32 = 10;
 
-/// Whether the kernel side exposes engine `t` (`NV2080_ENGINE_TYPE`) of a TU1xx: in `GspStaticConfigInfo.engineCaps`,
-/// not SEC2 (no class on a TU1xx), and not a copy engine in `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask`.
+/// Existing engine advertisement policy, selected by the runtime's
+/// verified class database mode. No inferred engine availability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExposurePolicy {
+    LegacySplit,
+    ClassDatabase { stubbed_ce_mask: u32 },
+}
+
+/// One immutable view of the reported topology for a control reply.
+/// Never cache it across changes to the device's reported capabilities.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExposedEngines([u32; 3]);
+
+const COPY_MASK: u32 = (1 << ENGINE_COPIES) - 1;
+
+impl ExposedEngines {
+    pub const fn from_report(caps: &[u32; 3], policy: ExposurePolicy) -> Self {
+        let removed = match policy {
+            ExposurePolicy::LegacySplit => 1 << 0xd,
+            ExposurePolicy::ClassDatabase { stubbed_ce_mask } => {
+                (stubbed_ce_mask & COPY_MASK) << ENGINE_COPY0
+            }
+        };
+        Self([
+            caps[0] & !removed,
+            caps[1] & !(1 << (ENGINE_SEC2 - 32)),
+            caps[2],
+        ])
+    }
+
+    pub const fn contains(self, t: u32) -> bool {
+        t < 96 && self.0[(t / 32) as usize] >> (t % 32) & 1 != 0
+    }
+
+    pub const fn copy_mask(self) -> u32 {
+        (self.0[0] >> ENGINE_COPY0) & COPY_MASK
+    }
+}
+
+/// Compatibility accessor for the original class-database path.
 pub const fn engine_exposed(caps: &[u32; 3], stubbed_ce_mask: u32, t: u32) -> bool {
-    if t >= 96 || t == ENGINE_SEC2 {
-        return false;
+    ExposedEngines::from_report(caps, ExposurePolicy::ClassDatabase { stubbed_ce_mask }).contains(t)
+}
+
+/// Shape the existing 136-byte CE caps reply. Only the ten representable
+/// copy engines require policy decisions; clear the remaining 54 slots
+/// with the kernel-safe zero helper. Preserve any bytes beyond the ABI.
+pub fn filter_ce_caps(engines: ExposedEngines, assign_sysmem: bool, p: &mut [u8]) {
+    if p.len() < 0x88 {
+        return;
     }
-    if t >= ENGINE_COPY0
-        && t < ENGINE_COPY0 + ENGINE_COPIES
-        && stubbed_ce_mask >> (t - ENGINE_COPY0) & 1 != 0
-    {
-        return false;
+    let mask = engines.copy_mask();
+    let (mut present, mut rd, mut wr) = (0u64, None, None);
+    for i in 0..ENGINE_COPIES as usize {
+        if mask & (1 << i) == 0 {
+            p[2 * i] = 0;
+            p[2 * i + 1] = 0;
+            continue;
+        }
+        if p[2 * i] == 0 && p[2 * i + 1] == 0 {
+            continue;
+        }
+        present |= 1 << i;
+        if p[2 * i] & 1 == 0 {
+            if rd.is_none() {
+                rd = Some(i);
+            } else if wr.is_none() {
+                wr = Some(i);
+            }
+        }
     }
-    caps[(t / 32) as usize] >> (t % 32) & 1 != 0
+    crate::le::idx::zero(&mut p[2 * ENGINE_COPIES as usize..0x80]);
+    if assign_sysmem {
+        if let Some(i) = rd {
+            p[2 * i] |= 4;
+        }
+        if let Some(i) = wr {
+            p[2 * i] |= 8;
+        }
+    }
+    crate::le::idx::put_u64(p, 0x80, present);
 }
 
 /// `stubbedCeMask` with the copy engines of `engineCaps` that GSP-RM's device info table gave no runlist added
@@ -36,16 +104,21 @@ pub const fn stubbed_without_runlist(
     caps: &[u32; 3],
     runlist_valid: u64,
 ) -> u32 {
-    let mut mask = stubbed_ce_mask;
-    let mut i = 0;
-    while i < ENGINE_COPIES {
-        let t = ENGINE_COPY0 + i;
-        if caps[0] >> t & 1 != 0 && runlist_valid >> t & 1 == 0 {
-            mask |= 1 << i;
-        }
-        i += 1;
+    stubbed_ce_mask | (((caps[0] & !(runlist_valid as u32)) >> ENGINE_COPY0) & COPY_MASK)
+}
+
+/// The existing FIFO owner reports 64 flags, but this policy reads only
+/// the ten copy-engine flags. Non-copy entries never affect the result.
+pub fn stubbed_without_runlist_flags(
+    stubbed_ce_mask: u32,
+    caps: &[u32; 3],
+    valid: &[bool; 64],
+) -> u32 {
+    let mut runlists = 0u64;
+    for t in ENGINE_COPY0..ENGINE_COPY0 + ENGINE_COPIES {
+        runlists |= u64::from(valid[t as usize]) << t;
     }
-    mask
+    stubbed_without_runlist(stubbed_ce_mask, caps, runlists)
 }
 
 #[cfg(test)]
@@ -91,5 +164,137 @@ mod tests {
             stubbed_without_runlist(0, &[0x0000_0e02, 0, 0], 1 << 1),
             0b111
         );
+    }
+
+    #[test]
+    fn exposure_matches_previous_rules_for_every_report_bit() {
+        for seed in 0..96u32 {
+            let mut caps = [0; 3];
+            caps[(seed / 32) as usize] = 1 << (seed % 32);
+            for policy in [
+                ExposurePolicy::LegacySplit,
+                ExposurePolicy::ClassDatabase { stubbed_ce_mask: 0 },
+                ExposurePolicy::ClassDatabase {
+                    stubbed_ce_mask: 0x555,
+                },
+                ExposurePolicy::ClassDatabase {
+                    stubbed_ce_mask: u32::MAX,
+                },
+            ] {
+                let actual = ExposedEngines::from_report(&caps, policy);
+                for t in (0..100u32).chain([u32::MAX]) {
+                    let old = t < 96
+                        && t != 0x26
+                        && match policy {
+                            ExposurePolicy::LegacySplit => t != 0xd,
+                            ExposurePolicy::ClassDatabase { stubbed_ce_mask } => {
+                                !((9..19).contains(&t) && stubbed_ce_mask & (1 << (t - 9)) != 0)
+                            }
+                        }
+                        && caps[(t / 32) as usize] & (1 << (t % 32)) != 0;
+                    assert_eq!(actual.contains(t), old);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_copy_presence_and_runlist_combinations_match_reference() {
+        for present in 0..1024u32 {
+            let caps = [present << 9, 0, 0];
+            for run in 0..1024u32 {
+                let mut flags = [true; 64];
+                for i in 0..10 {
+                    flags[9 + i] = run & (1 << i) != 0;
+                }
+                let stubbed = 0xa5a5_0000 | ((present ^ run) & 0x155);
+                let mut old = stubbed;
+                for i in 0..10 {
+                    if present & (1 << i) != 0 && !flags[9 + i] {
+                        old |= 1 << i;
+                    }
+                }
+                assert_eq!(stubbed_without_runlist_flags(stubbed, &caps, &flags), old);
+                assert_eq!(
+                    stubbed_without_runlist(stubbed, &caps, u64::from(run) << 9),
+                    old
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn caps_reply_is_byte_identical_and_preserves_tail() {
+        for mask in 0..1024u32 {
+            for policy in [
+                ExposurePolicy::LegacySplit,
+                ExposurePolicy::ClassDatabase {
+                    stubbed_ce_mask: 0x155,
+                },
+            ] {
+                let caps = [mask << 9, u32::MAX, 0];
+                let exposed = ExposedEngines::from_report(&caps, policy);
+                for assign in [false, true] {
+                    for pattern in 0..4u8 {
+                        let mut a = [0xa5; 144];
+                        for i in 0..64 {
+                            a[2 * i] = match pattern {
+                                0 => 0,
+                                1 => 0xff,
+                                2 => i as u8,
+                                _ => 0x42,
+                            };
+                            a[2 * i + 1] = if pattern == 0 { 0 } else { 0x80 };
+                        }
+                        let mut b = a;
+                        let (mut present, mut rd, mut wr) = (0u64, None, None);
+                        for i in 0..64usize {
+                            let eligible = i < 10
+                                && (mask & (1 << i) != 0)
+                                && match policy {
+                                    ExposurePolicy::LegacySplit => i != 4,
+                                    ExposurePolicy::ClassDatabase { stubbed_ce_mask } => {
+                                        stubbed_ce_mask & (1 << i) == 0
+                                    }
+                                };
+                            if !eligible {
+                                a[2 * i] = 0;
+                                a[2 * i + 1] = 0;
+                                continue;
+                            }
+                            if a[2 * i] == 0 && a[2 * i + 1] == 0 {
+                                continue;
+                            }
+                            present |= 1 << i;
+                            if a[2 * i] & 1 == 0 {
+                                if rd.is_none() {
+                                    rd = Some(i);
+                                } else if wr.is_none() {
+                                    wr = Some(i);
+                                }
+                            }
+                        }
+                        if assign {
+                            if let Some(i) = rd {
+                                a[2 * i] |= 4;
+                            }
+                            if let Some(i) = wr {
+                                a[2 * i] |= 8;
+                            }
+                        }
+                        a[0x80..0x88].copy_from_slice(&present.to_le_bytes());
+                        filter_ce_caps(exposed, assign, &mut b);
+                        assert_eq!(a, b);
+                    }
+                }
+            }
+        }
+        let mut short = [0xa5; 135];
+        filter_ce_caps(
+            ExposedEngines::from_report(&[u32::MAX; 3], ExposurePolicy::LegacySplit),
+            true,
+            &mut short,
+        );
+        assert_eq!(short, [0xa5; 135]);
     }
 }
