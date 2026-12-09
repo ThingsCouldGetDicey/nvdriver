@@ -309,3 +309,7 @@ fn main() -> io::Result<()> {
         _ => Err(invalid()),
     }
 }
+
+#[cfg(test)]
+#[path = "live_upgrade_multi_client.rs"]
+mod multi_client;

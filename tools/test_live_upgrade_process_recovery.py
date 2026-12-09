@@ -226,6 +226,17 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(self.roundtrip(restarted,switch)["status"],"RECOVERY_REQUIRED")
         self.assertTrue(c.quarantined)
 
+    def test_status_ids_are_nonretained_polls(self):
+        c,j=self.fixture()
+        broker=SupervisorBroker(c,j,model.WORKERS[1])
+        poll=self.request("status",uuid.uuid4().hex)
+        self.assertEqual(broker.execute(poll)["status"],"UNKNOWN")
+        self.assertEqual(broker.execute(self.request("status",poll["id"]))["status"],"UNKNOWN")
+        receipt=broker.execute(dict(poll,action="begin",argument=None))
+        self.assertEqual(receipt["status"],"COMPLETED")
+        with self.assertRaisesRegex(ValueError,"collides"):
+            broker.execute(poll)
+
     def test_bounded_receipt_ledger_does_not_evict(self):
         from unittest.mock import patch
         c,j=self.fixture()

@@ -140,8 +140,10 @@ the active production GPU or bypass AGENTS.md hardware rules.
   Each request has an explicit ID; the supervisor completes and drains every
   observation and switch RPC independently of response delivery. Bounded,
   immutable in-memory receipts allow status lookup and identical-request
-  deduplication; conflicting IDs and a full ledger are rejected without
-  eviction or replay. The durable single-switch journal prevents redispatch
+  deduplication for retained begin/dispatch/reconcile requests; conflicting
+  retained IDs and a full ledger are rejected without eviction or replay.
+  Status requests are non-retained polls: their own IDs cannot be looked up
+  or deduplicated, and do not reserve IDs for future operations. The durable single-switch journal prevents redispatch
   even if the in-memory broker is replaced. Historical receipts do not prove
   current backend health. A fresh broker cannot recover old request IDs;
   it must reconcile the journal. Tests kill a disposable coordinator after
@@ -151,6 +153,27 @@ the active production GPU or bypass AGENTS.md hardware rules.
   death remain unresolved. No authenticated public interface, multi-client
   admission, power-loss guarantee, GPU migration or kernel continuity is
   established. Fault commands are fixture-only.
+- `tools/live_upgrade_multi_client.rs`: Rust test-only multi-client extension
+  of the scalar process model. Separate client socketpairs use frontend-assigned
+  identities and increasing per-connection request IDs. A serialized registry
+  tracks stable handles, explicit shared/private owners, and admitted work
+  tickets. Drain blocks new mutations and client registration while admitted
+  tickets may complete. It stages one separate replacement worker per logical
+  resource, checks every scalar snapshot and rechecks the original group
+  before committing under the same lock. Late staging failure preserves the
+  entire original group. A disconnected client with pending work or an
+  observed active-worker failure poisons the registry instead of guessing
+  completion. Tests exercise two concurrent client threads, three resources,
+  cross-owner denial, group replacement, post-switch work and last-owner
+  cleanup. This is a bounded fixture with serialized RPCs, not parallel GPU
+  execution, durable multi-client recovery or production kernel integration.
+  It does not implement a common hardware backend, real fences, DMA, DRM
+  file preservation, or atomic physical liveness. Run with explicit fixture
+  worker binaries built as above:
+  ```sh
+  rustc --edition 2021 --test -D warnings tools/live_upgrade_process_model.rs -o /path/on/test-storage/multi-test
+  NVDRIVER_MODEL_WORKER_1=/path/on/test-storage/worker1 NVDRIVER_MODEL_WORKER_2=/path/on/test-storage/worker2 /path/on/test-storage/multi-test --test-threads=1
+  ```
 - `tools/live_upgrade_transaction.py`: strict transition and evidence gates.
 - `tools/live_upgrade_journal.py`: exclusive journal creation, SQLite rollback
   journal and EXTRA synchronous commit (including rollback-journal unlink
