@@ -47,7 +47,18 @@ def validated_memberships(pairs):
         if not PID_NAMESPACE.fullmatch(client.namespace) or client in owners:
             raise ValueError("ambiguous membership")
         owners.add(client)
+    if len(consistent_memberships(pairs)) != len(pairs):
+        raise ValueError("conflicting session or seat observations")
     return set(pairs)
+
+
+def consistent_memberships(records):
+    seats, sessions = {}, {}
+    for _, session in records:
+        seats.setdefault(session.seat, set()).add(session.seat_active)
+        sessions.setdefault(session.session, set()).add(session)
+    return tuple(pair for pair in records
+                 if len(seats[pair[1].seat]) == 1 and len(sessions[pair[1].session]) == 1)
 
 
 @dataclass(frozen=True)
@@ -61,7 +72,8 @@ class MembershipObservation:
             raise ValueError("invalid session observation")
         self.candidates.validate()
         pairs = validated_memberships(self.memberships)
-        if any(client not in self.candidates.clients for client, _ in pairs):
+        owners = set(self.candidates.clients)
+        if any(client not in owners for client, _ in pairs):
             raise ValueError("unobserved client")
         seats = {}
         for _, session in pairs:
@@ -95,11 +107,8 @@ def observe_membership(observed, *, namespace, identity, lookup, boot):
                 continue
     if boot() != initial_boot:
         records.clear()
-    # Multiple reported active sessions on one seat are contradictory.
-    seat_sessions = {}
-    for _, session in records:
-        seat_sessions.setdefault(session.seat, set()).add(session.seat_active)
-    records = tuple(pair for pair in records if len(seat_sessions[pair[1].seat]) == 1)
+    # Different metadata for the same session or active seat is contradictory.
+    records = consistent_memberships(records)
     unresolved = observed.candidate_count - len(records)
     gaps = bool(observed.visibility_gaps or unresolved or not records)
     evidence = MembershipObservation(observed, records, gaps)

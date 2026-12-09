@@ -77,6 +77,12 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(report["unresolved_session_memberships"],2)
         self.assertFalse(reconcile_membership(evidence, ())["observed_memberships_matched"])
 
+    def test_conflicting_session_metadata_discarded(self):
+        self.reader.side_effect = lambda pid: self.desktop if pid == 22 else replace(self.desktop,kind="x11")
+        report,evidence=self.observe()
+        self.assertEqual(report["stable_session_memberships"],0)
+        self.assertEqual(evidence.memberships,())
+
     def test_boot_change_discards_membership(self):
         report,evidence = observe_membership(self.observed,namespace=NS,identity=self.identity,
                                              lookup=self.reader,boot=Mock(side_effect=[BOOT,"other"]))

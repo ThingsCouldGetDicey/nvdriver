@@ -276,6 +276,21 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertEqual(observed.drm_file_pairs,())
                 self.assertIn("drm_file_observation_incomplete",reconcile_drm_file_claims(observed,())["blockers"])
 
+    def test_extended_domain_and_canonical_device_claims(self):
+        from live_upgrade_resources import CandidateObservation, Client, reconcile_drm_device_claims, reconcile_drm_file_claims
+        self.drm_pci_fixture("renderD128","10000:01:00.0",128)
+        self.assertEqual(d.drm_pci_device_map(self.sys),({(226,128):"10000:01:00.0"},0))
+        a=Client("pid:[4026531836]",22,101)
+        boot="12345678-1234-1234-1234-123456789abc"
+        obs=CandidateObservation(boot,(a,),1,False,((a,"0000:01:00.0"),),True,((a,"0000:01:00.0",7),),False)
+        self.assertEqual(reconcile_drm_device_claims(obs,((a,"00000000:01:00.0"),))["observed_pairs_missing"],0)
+        self.assertTrue(reconcile_drm_file_claims(obs,((a,"00000000:01:00.0",7),))["observed_file_claims_matched"])
+        self.assertEqual(d.parse_drm_file_info("drm-driver: nvdriver\ndrm-client-id: 7\ndrm-pdev: 00000000:01:00.0\n","0000:01:00.0"),("nvdriver",7))
+        from dataclasses import replace
+        incomplete=replace(obs,candidate_count=2)
+        self.assertIn("drm_observation_incomplete",reconcile_drm_device_claims(incomplete,obs.drm_device_pairs)["blockers"])
+        self.assertIn("drm_file_observation_incomplete",reconcile_drm_file_claims(incomplete,obs.drm_file_pairs)["blockers"])
+
     def test_drm_topology_alias_mismatch_and_change(self):
         self.drm_pci_fixture("renderD128", "0000:01:00.0",128)
         self.drm_pci_fixture("renderD129", "0000:02:00.0",129)

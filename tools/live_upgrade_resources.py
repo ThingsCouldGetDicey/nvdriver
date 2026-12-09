@@ -173,7 +173,8 @@ class CandidateObservation:
         if type(self.drm_topology_consistent) is not bool:
             raise ValueError("invalid topology observation")
         pairs = validated_device_pairs(self.drm_device_pairs)
-        if any(client not in self.clients for client, _ in pairs):
+        owners = set(self.clients)
+        if any(client not in owners for client, _ in pairs):
             raise ValueError("device pair has no observed client")
         if pairs and not self.drm_topology_consistent:
             raise ValueError("device pairs require consistent topology")
@@ -226,7 +227,14 @@ def reconcile_candidate_clients(observed, inventory):
             "blockers": tuple(blockers), "ownership_complete": False,
             "live_activation_supported": False}
 
-PCI_IDENTITY = re.compile(r"(?:[0-9a-f]{4}|[0-9a-f]{8}):[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
+PCI_IDENTITY = re.compile(r"[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+
+
+def canonical_pci_identity(bdf):
+    if type(bdf) is not str or not PCI_IDENTITY.fullmatch(bdf):
+        raise ValueError("invalid PCI identity")
+    domain, bus, slot = bdf.lower().split(":")
+    return f"{int(domain, 16):04x}:{bus}:{slot}"
 
 
 def validated_device_pairs(pairs):
@@ -242,9 +250,10 @@ def validated_device_pairs(pairs):
         client.validate()
         if not PID_NAMESPACE.fullmatch(client.namespace):
             raise ValueError("invalid observed PID namespace")
-        if pair in result:
+        canonical = (client, canonical_pci_identity(bdf))
+        if canonical in result:
             raise ValueError("duplicate device pair")
-        result.add(pair)
+        result.add(canonical)
     return result
 
 
@@ -268,7 +277,8 @@ def reconcile_drm_device_claims(observed, claims):
             blockers.append("unverified_adapter_device_pair")
         if not seen:
             blockers.append("no_drm_device_pair_observed")
-        if observed.visibility_gaps or not observed.drm_topology_consistent:
+        if (observed.visibility_gaps or not observed.drm_topology_consistent
+                or len(observed.clients) != observed.candidate_count):
             blockers.append("drm_observation_incomplete")
         if set(observed.clients) - {client for client, _ in seen}:
             blockers.append("candidate_without_drm_association")
@@ -287,10 +297,10 @@ def validated_file_pairs(pairs):
         if type(pair) is not tuple or len(pair) != 3:
             raise ValueError("invalid DRM file pair")
         client, bdf, file_id = pair
-        validated_device_pairs(((client, bdf),))
-        if type(file_id) is not int or not 0 <= file_id < 2**64 or pair in result:
+        canonical = next(iter(validated_device_pairs(((client, bdf),)))) + (file_id,)
+        if type(file_id) is not int or not 0 <= file_id < 2**64 or canonical in result:
             raise ValueError("invalid or duplicate DRM file identity")
-        result.add(pair)
+        result.add(canonical)
     return result
 
 
@@ -319,7 +329,8 @@ def reconcile_drm_file_claims(observed, claims):
         if not seen:
             blockers.append("no_drm_file_identity_observed")
         if (observed.visibility_gaps or observed.drm_file_visibility_gaps
-                or not observed.drm_topology_consistent or observed.boot_id is None):
+                or not observed.drm_topology_consistent or observed.boot_id is None
+                or len(observed.clients) != observed.candidate_count):
             blockers.append("drm_file_observation_incomplete")
         if set(observed.clients) - {client for client, _, _ in seen}:
             blockers.append("candidate_without_drm_file_identity")

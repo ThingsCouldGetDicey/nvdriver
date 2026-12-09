@@ -11,7 +11,7 @@ import platform
 import re
 import shutil
 import stat
-from live_upgrade_resources import BOOT_ID, PCI_IDENTITY, PID_NAMESPACE, CandidateObservation, Client
+from live_upgrade_resources import BOOT_ID, PCI_IDENTITY, PID_NAMESPACE, CandidateObservation, Client, canonical_pci_identity
 
 PACKAGES = ("pacman", "apt-get", "dnf", "zypper", "nixos-rebuild",
             "rpm-ostree", "bootc", "xbps-install", "apk", "emerge")
@@ -156,7 +156,7 @@ def drm_pci_device_map(sysroot):
                 mapping.pop(number, None)
                 ambiguous.add(number)
                 raise ValueError("duplicate device number")
-            mapping[number] = bdf
+            mapping[number] = canonical_pci_identity(bdf)
         except (OSError, ValueError, RuntimeError):
             gaps += 1
     return mapping, gaps
@@ -282,9 +282,12 @@ def parse_drm_file_info(raw, bdf):
     # Device-scoped IDs must carry drm-pdev; require it even for drivers
     # with globally unique IDs so absent or contradictory PCI evidence
     # cannot be promoted to a positive association.
+    try:
+        same_device = canonical_pci_identity(fields.get("drm-pdev")) == canonical_pci_identity(bdf)
+    except ValueError:
+        same_device = False
     if (not re.fullmatch(r"[A-Za-z0-9_.-]+", driver)
-            or fields.get("drm-pdev") != bdf
-            or not re.fullmatch(r"[0-9]{1,20}", value)):
+            or not same_device or not re.fullmatch(r"[0-9]{1,20}", value)):
         return None
     number = int(value)
     return (driver, number) if number < 2**64 else None

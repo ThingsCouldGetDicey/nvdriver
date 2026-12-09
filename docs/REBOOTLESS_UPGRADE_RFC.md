@@ -134,8 +134,11 @@ the active production GPU or bypass AGENTS.md hardware rules.
   The [DRM fdinfo interface](https://docs.kernel.org/gpu/drm-usage-stats.html)
   provides boot-local file-object identifiers. Repeated observations of
   drm-client-id, drm-driver and matching drm-pdev are correlated with the
-  descriptor and process identity. Duplicate descriptors and shared holders
-  are counted separately from unique (PCI device, client ID) observations.
+  descriptor and process identity. The drm_file_reference_observations
+  counter counts each stable descriptor observation, including duplicates;
+  drm_unique_file_objects counts distinct (PCI device, client ID) pairs;
+  drm_shared_file_objects counts objects with more than one observed holder.
+  PCI domains are normalized to Linux's minimum-four-digit form.
   Missing fields, mismatched devices or changed IDs are unresolved. This
   deliberately withholds association without drm-pdev even where a driver
   supplies globally unique IDs. These observations are not persistent logical
