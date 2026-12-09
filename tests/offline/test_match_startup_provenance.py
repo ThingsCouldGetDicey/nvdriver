@@ -4,10 +4,11 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 import test_qualify_composable_hardware as matrix
 from test_startup_provenance import lines, lines_v2, lines_v3, lines_v4, lines_v5, D
-from match_startup_provenance import match
+from match_startup_provenance import match, signed_prestart_match
 from test_board_reference import XML, IDENTITY
 from capture_board_reference import parse as parse_board
 
@@ -161,6 +162,57 @@ class MatchTests(unittest.TestCase):
             self.run_match(review=reviewed,current=self.envelope("changed-v5",changed,8))
         with self.assertRaisesRegex(ValueError,"incomplete"):
             self.run_match(review=reviewed,current=self.envelope("unfinished-v5",records[:-1],8))
+
+    def test_signed_prestart_requires_pinned_reviewer_and_prior_complete_board_record(self):
+        # Disposable test key, never an actual reviewer credential.
+        def openssl(*args):
+            subprocess.run(["openssl", *args], cwd=self.root, check=True, capture_output=True)
+        openssl("genpkey", "-algorithm", "ED25519", "-out", "private.pem")
+        openssl("pkey", "-in", "private.pem", "-pubout", "-outform", "DER", "-out", "key.der")
+        key = self.raw("key.der", (self.root/"key.der").read_bytes())
+        records = [x.replace("a 3 55 64", "a 3 5c 61") if "slowdown c" in x else x for x in lines_v5()]
+        review = dict(self.review, schema=2, reference=self.envelope("review-signed", records))
+        review["board_reference"] = {"host_id": review["reference"]["host_id"],
+                                      "report": self.report("stock.json",parse_board(XML,IDENTITY))}
+        def sign(doc):
+            ref = self.report("signed.json",doc)
+            openssl("pkeyutl", "-sign","-inkey","private.pem","-rawin","-in","signed.json","-out","signed.sig")
+            return ref,self.raw("signed.sig",(self.root/"signed.sig").read_bytes())
+        ref,sig = sign(review)
+        i = next(i for i,x in enumerate(records) if "prestart (" in x)
+        prefix = [x.replace("generation=7","generation=8") for x in records[:i+1]]
+        current = self.envelope("current-signed",prefix,8)
+        def run(r=ref,c=current,k=key,signature=sig):
+            return signed_prestart_match(self.root,r,self.report("current.json",c),k,signature)
+        result = run()
+        self.assertTrue(result["prestart_match"])
+        self.assertTrue(result["review_signature_verified"])
+        self.assertFalse(result["poststart_verified"])
+        self.assertFalse(result["board_reference_checked"])
+        self.assertFalse(result["observation_match"])
+        self.assertFalse(result["activation_allowed"])
+        with self.assertRaisesRegex(ValueError,"digest mismatch"):
+            run(k=dict(key,sha256="0"*64))
+        openssl("genpkey","-algorithm","ED25519","-out","other.pem")
+        openssl("pkey","-in","other.pem","-pubout","-outform","DER","-out","other.der")
+        other = self.raw("other.der",(self.root/"other.der").read_bytes())
+        with self.assertRaisesRegex(ValueError,"signature verification failed"):
+            run(k=other)
+        changed = self.envelope("changed-signed",[x.replace("a 1 a 0","a 1 b 0") if "prestart (" in x else x for x in prefix],8)
+        with self.assertRaisesRegex(ValueError,"prestart selection or evidence differs"):
+            run(c=changed)
+        with self.assertRaisesRegex(ValueError,"prestart input must end"):
+            run(c=self.envelope("post-signed",[x.replace("generation=7","generation=8") for x in records],8))
+        modified = self.report("signed.json",dict(review,extra="changed"))
+        with self.assertRaisesRegex(ValueError,"signature verification failed"):
+            run(r=modified)
+        ref2,sig2 = sign(dict(review,schema=1,board_reference=None))
+        with self.assertRaises(ValueError):
+            run(r=ref2,signature=sig2)
+        bad = dict(review,reference=self.envelope("incomplete-reference",records[:-1]))
+        ref3,sig3 = sign(bad)
+        with self.assertRaisesRegex(ValueError,"incomplete startup"):
+            run(r=ref3,signature=sig3)
 
     def test_incomplete_and_replay(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):
