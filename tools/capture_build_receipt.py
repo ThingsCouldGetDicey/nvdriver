@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -59,6 +60,19 @@ def checked_path(root, ref):
     return path
 
 
+def module_metadata(path):
+    """Read the actual pinned module's metadata without loading it."""
+    tool = shutil.which("modinfo") or shutil.which("modinfo", path="/usr/sbin:/sbin")
+    require(tool is not None, "modinfo required for build receipt validation")
+    try:
+        fields = {field: subprocess.check_output(
+            [tool, "-F", field, str(path)], text=True, stderr=subprocess.PIPE,
+            timeout=15).strip() for field in ("name", "vermagic", "alias")}
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise ValueError("unable to read module metadata") from exc
+    return fields
+
+
 def validate(receipt, root, commit, module_sha256, kernel):
     require(type(receipt.get("schema")) is int and receipt["schema"] == 1,
             "invalid build receipt schema")
@@ -91,6 +105,13 @@ def validate(receipt, root, commit, module_sha256, kernel):
     require(audit.get("module_sha256") == module_sha256 and
             audit.get("object_sha256") == artifacts["rust_object"]["sha256"],
             "kernel audit binary digests mismatch")
+    fields = module_metadata(paths["module"])
+    require(fields["name"] == "nvidia_rs", "unexpected diagnostic module name")
+    words = fields["vermagic"].split()
+    require(bool(words) and words[0] == kernel, "module vermagic kernel mismatch")
+    require(not any(alias.lower().startswith("pci:") for alias in fields["alias"].splitlines()),
+            "diagnostic module advertises PCI aliases")
+    require(digest(paths["module"]) == module_sha256, "module changed during metadata read")
     require(receipt.get("activation_allowed") is False, "invalid activation claim")
 
 
