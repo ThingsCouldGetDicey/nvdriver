@@ -147,7 +147,9 @@ def check(root, plan):
     require(plan["baseline_sha256"] == expected["baseline_sha256"], "baseline digest mismatch")
     if "class_observation" in plan:
         supplied = plan["class_observation"]
-        require(supplied == observation(root, plan, supplied["evidence"]), "class observation mismatch")
+        require(json.dumps(supplied, sort_keys=True, allow_nan=False) ==
+                json.dumps(observation(root, plan, supplied["evidence"]), sort_keys=True, allow_nan=False),
+                "class observation mismatch")
     entries = {}
     for c in plan["components"]:
         key = component_id(c)
