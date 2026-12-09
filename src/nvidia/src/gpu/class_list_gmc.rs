@@ -154,19 +154,42 @@ pub fn chip_db(
     Some(row.classes)
 }
 
-/// Reviewed local class-list route. A source-defined database alone is
-/// not permission to use the CPU-RM filtering path for a new architecture.
-/// Keep the original AD10x gate here, at the selection boundary, so new
-/// chip tables can be extracted without accidentally activating them.
+/// Exact chips whose existing local class-list route is retained. This
+/// records dispatch policy, not a physical qualification certificate. New
+/// entries require review of class/report semantics and normal validation.
+pub const LOCAL_CLASS_CHIPS: &[u32] = &[0x192, 0x193, 0x194, 0x196, 0x197];
+
+/// Metadata and dispatch permission are intentionally separate. The caller
+/// supplies the reviewed allowlist; no chip is admitted by metadata alone.
+pub fn admitted_class_db(
+    databases: &[crate::profile::ChipClasses],
+    admitted: &[u32],
+    architecture: u32,
+    implementation: u32,
+) -> Option<&'static [(u32, Eng)]> {
+    if architecture == 0 || architecture & !0x3f0 != 0 || implementation > 0xf {
+        return None;
+    }
+    let chip = architecture | implementation;
+    if !admitted.contains(&chip) {
+        return None;
+    }
+    chip_db(databases, architecture, implementation)
+}
+
+/// Select the reviewed local route for the exact active profile and chip.
+/// Unknown chips continue to use the kernel caller's existing fallback.
 pub fn local_class_db(
     profile: &crate::profile::DriverProfile,
     architecture: u32,
     implementation: u32,
 ) -> Option<&'static [(u32, Eng)]> {
-    if architecture != 0x190 {
-        return None;
-    }
-    chip_db(profile.class_db, architecture, implementation)
+    admitted_class_db(
+        profile.class_db,
+        LOCAL_CLASS_CHIPS,
+        architecture,
+        implementation,
+    )
 }
 
 /// The class database of an AD10x chip from the active driver profile.
