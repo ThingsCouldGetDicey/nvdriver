@@ -35,7 +35,7 @@ python3 tools/parse_startup_provenance.py captured-kernel.log > observations.jso
 
 The parser correlates device BDF and attempt, validates required staged roles
 and fact fields, preserves digest failures and missing data, and refuses
-duplicates/ambiguous or malformed records. The input hash identifies the
+duplicates/ambiguous or malformed records with the identifiable nvidia_rs provenance v1 marker. Lines lacking that marker cannot be identified as provenance; a truncated or omitted log is not proof of completeness. The input hash identifies the
 capture; it does not authenticate it. A complete capture means only that
 this diagnostic's defined observation set was collected. It does not imply
 successful full startup, real hardware qualification, verified ABI/board

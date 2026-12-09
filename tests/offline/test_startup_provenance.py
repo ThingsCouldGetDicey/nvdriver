@@ -69,6 +69,11 @@ class ProvenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "out-of-order"):
                 parse("\n".join(altered))
 
+    def test_truncated_record_is_not_silently_ignored(self):
+        for tail in (PREFIX + "provenance v1 ", PREFIX + "provenance v1", "nvidia_rs broken: provenance v1 begin"):
+            with self.assertRaisesRegex(ValueError, "malformed provenance"):
+                parse("\n".join(lines() + [tail]))
+
     def test_inconsistent_release(self):
         records = lines(1)
         records[2] = records[2].replace("620.73.04", "620.85.02")
