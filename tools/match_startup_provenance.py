@@ -84,6 +84,9 @@ def match(directory, review_ref, current_ref):
                           ("module_sha256", first["module_sha256"]),
                           ("host_id", row["first_open_host_id"]), ("firmware", row["first_open_firmware"])):
         require(reference[key] == expected, f"reviewed capture {key} differs from matrix")
+    require(old["format"] == new["format"], "provenance format differs from reviewed capture")
+    require(old.get("auxiliary_required") == new.get("auxiliary_required") and
+            old["auxiliary"] == new["auxiliary"], "auxiliary inputs differ from reviewed capture")
     require(old["firmware"] == new["firmware"], "staged firmware differs from reviewed capture")
     # Exact conservative match, not an inference of equivalence from a family
     # or release. Even a variable heap/BAR value needs review, not a wildcard.
