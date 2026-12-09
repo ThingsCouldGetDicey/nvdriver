@@ -29,6 +29,8 @@ def parse(raw):
     for lineno, line in enumerate(raw.splitlines(), 1):
         match = PREFIX.search(line)
         if not match:
+            if re.search(r"\bnvidia_rs\b.*\bprovenance v1\b", line):
+                raise ValueError(f"line {lineno}: malformed provenance prefix or truncated record")
             continue
         bdf, record = match.groups()
         try:
