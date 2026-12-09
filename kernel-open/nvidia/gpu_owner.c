@@ -88,7 +88,7 @@ u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation)
     if (!attempt)
         return 0;
     dev_info(nv_rs_pci_device(pci),
-             "provenance v4 begin attempt=%llu generation=%llu\n",
+             "provenance v5 begin attempt=%llu generation=%llu\n",
              (unsigned long long)attempt, (unsigned long long)generation);
     return attempt;
 }
@@ -136,11 +136,11 @@ void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
     error = provenance_hash(fw->data, fw->size, digest);
     if (error) {
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v4 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
+                 "provenance v5 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
                  (unsigned long long)attempt, role, (int)version_len, version, fw->size, error);
     } else {
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v4 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
+                 "provenance v5 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
                  (unsigned long long)attempt, role, (int)version_len, version, fw->size, 32, digest);
     }
 }
@@ -158,11 +158,11 @@ void nv_rs_provenance_aux(struct nv_rs_pci *pci, u64 attempt, u32 role,
     error = provenance_hash(data, size, digest);
     if (error)
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v4 auxiliary attempt=%llu role=%u source=%u size=%zu digest_error=%d\n",
+                 "provenance v5 auxiliary attempt=%llu role=%u source=%u size=%zu digest_error=%d\n",
                  (unsigned long long)attempt, role, source, size, error);
     else
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v4 auxiliary attempt=%llu role=%u source=%u size=%zu sha256=%*phN\n",
+                 "provenance v5 auxiliary attempt=%llu role=%u source=%u size=%zu sha256=%*phN\n",
                  (unsigned long long)attempt, role, source, size, 32, digest);
 }
 
@@ -179,11 +179,11 @@ static void provenance_catalog_result(struct nv_rs_pci *pci, u64 attempt,
 {
     if (error)
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v4 catalog attempt=%llu digest_error=%d\n",
+                 "provenance v5 catalog attempt=%llu digest_error=%d\n",
                  (unsigned long long)attempt, error);
     else
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v4 catalog attempt=%llu sha256=%*phN\n",
+                 "provenance v5 catalog attempt=%llu sha256=%*phN\n",
                  (unsigned long long)attempt, 32, digest);
 }
 

@@ -2390,12 +2390,13 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
     if g.mem.info.engine_caps[0] == 0 {
         return;
     }
+    let engines = g.mem.exposed_engines();
     if cmd == 0x2080_0170 && p.len() >= 4 {
         let n = (fw::rd32(p, 0).unwrap_or(0) as usize).min((p.len() - 4) / 4);
         let mut k = 0usize;
         for i in 0..n {
             let t = fw::rd32(p, 4 + 4 * i).unwrap_or(0);
-            if g.mem.engine_exposed(t) {
+            if engines.contains(t) {
                 let _ = fw::wr32(p, 4 + 4 * k, t);
                 k += 1;
             }
@@ -2405,36 +2406,9 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
         }
         let _ = fw::wr32(p, 0, k as u32);
     } else if cmd == 0x2080_2a0a && p.len() >= 0x88 {
-        let (mut present, mut rd, mut wr) = (0u64, None, None);
-        for i in 0..64usize {
-            if i >= 10 || !g.mem.engine_exposed(9 + i as u32) {
-                p[2 * i] = 0;
-                p[2 * i + 1] = 0;
-                continue;
-            }
-            if p[2 * i] == 0 && p[2 * i + 1] == 0 {
-                continue;
-            }
-            present |= 1 << i;
-            if p[2 * i] & 0x01 == 0 {
-                if rd.is_none() {
-                    rd = Some(i);
-                } else if wr.is_none() {
-                    wr = Some(i);
-                }
-            }
-        }
-        // 615: `kceAssignCeCaps_GP100` (AD10x) adds the NVLink caps, SYSMEM_READ/WRITE among them, only with a
-        // KernelNvlink, which this board has not; stock answers e2 for the async CEs [O]
-        if !g.gmc() {
-            if let Some(i) = rd {
-                p[2 * i] |= 0x04; // SYSMEM_READ
-            }
-            if let Some(i) = wr {
-                p[2 * i] |= 0x08; // SYSMEM_WRITE
-            }
-        }
-        let _ = fw::wr64(p, 0x80, present);
+        // Preserve the 580 assignment policy; GMC does not synthesize
+        // SYSMEM_READ/WRITE flags. Existing firmware caps are authoritative.
+        nv_rs_core::gpu::gsp_split_turing::filter_ce_caps(engines, !g.gmc(), p);
     }
 }
 
