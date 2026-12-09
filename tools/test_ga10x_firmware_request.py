@@ -160,6 +160,7 @@ mod nv_rs_core {
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             @RELEASE_ENUM@
             @PATH_FUNCTION@
+            @CONTAINER_DECLARATIONS@
         }
     }
 }
@@ -951,6 +952,15 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
     method = extract_item(source, r"^[ \t]*fn gsprm_load\(")
     release = extract_item(image, r"^pub enum GspFwRelease\b")
     path = extract_item(image, r"^pub const fn firmware_filename_cstr_for_release\(")
+    # The shared path can use the original path table or the independent
+    # container descriptor proposed in #1107. Always extract real production
+    # declarations; never substitute a fake filename/probe implementation.
+    containers = []
+    if re.search(r"^pub enum FirmwareContainer\b", image, re.MULTILINE):
+        for pattern in (r"^pub enum FirmwareContainer\b", r"^impl FirmwareContainer\b",
+                        r"^pub struct FirmwareFiles\b", r"^macro_rules! files\b",
+                        r"^impl FirmwareFiles\b"):
+            containers.append(extract_item(image, pattern))
     methods = ["booter_build", "booter_build_from_blob"]
     methods += [name for name in ("booter_build_image", "booter_rebuild_for_release")
                 if re.search(rf"fn {name}\(", source)]
@@ -966,6 +976,7 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@IS_TURING@": extract_item(core, r"^pub const fn is_turing\("),
         "@USES_TU_FALCONS@": extract_item(core, r"^pub const fn uses_tu_falcons\("),
         "@RELEASE_ENUM@": release, "@PATH_FUNCTION@": path, "@LOAD_METHOD@": method,
+        "@CONTAINER_DECLARATIONS@": "\n".join(containers),
         "@BOOTER_METHODS@": "\n".join(extract_item(source, rf"^[ \t]*fn {name}\(") for name in methods),
         "@FW_ERROR@": extract_item(core, r"^pub enum Error\b"),
         "@HS_UCODE@": extract_item(core, r"^pub struct HsUcode\b"),
