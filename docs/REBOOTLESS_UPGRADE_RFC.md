@@ -132,6 +132,18 @@ the active production GPU or bypass AGENTS.md hardware rules.
   shared NVIDIA control descriptors, DMA-BUFs, mappings or individual GPU
   resources, nor rule out transient changes between observations.
   No observation can grant live activation through this interface.
+- `tools/live_upgrade_sessions.py`: optional local login membership observer
+  (`live_upgrade_discovery.py --session-observations`). Uses documented
+  [sd-login APIs](https://www.freedesktop.org/software/systemd/man/latest/sd-login.html)
+  to correlate PID session, seat, graphical type and active-seat state,
+  repeating observations and checking the process lifetime and boot. Only
+  same-namespace local PIDs are queried; unavailable library, unassigned
+  user-service clients, remote sessions, conflicting seat state and changed
+  observations remain unresolved. This does not infer membership from UID
+  or environment variables. CLI emits aggregate counts, not session IDs or
+  private process identities. Matching claims are a subset check, not proof
+  of display ownership, DRM mastership, leases, or resource completeness.
+  Non-systemd platforms remain unqualified. No activation is authorized.
 - `tools/live_upgrade_module_plan.py`: inspect staged module metadata using
   the real read-only kmod modinfo command, rechecking artifact identity
   before and after inspection. Derive a deterministic internal hard-dependency

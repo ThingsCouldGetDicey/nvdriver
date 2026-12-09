@@ -428,7 +428,7 @@ def client_inventory(proc, device_numbers=frozenset(), *, sysroot=None):
 
 
 def discover(*, root=Path("/"), sysroot=Path("/sys"), proc=Path("/proc"),
-             environ=None, which=shutil.which, uname=platform.uname):
+             environ=None, which=shutil.which, uname=platform.uname, session_observations=False):
     environ = os.environ if environ is None else environ
     info = uname()
     session_type = environ.get("XDG_SESSION_TYPE", "unknown").lower()
@@ -436,6 +436,16 @@ def discover(*, root=Path("/"), sysroot=Path("/sys"), proc=Path("/proc"),
         session_type = "unknown"
     packages = [name for name in PACKAGES if which(name)]
     device_numbers, device_observations = gpu_device_numbers(sysroot, root)
+    clients, observed = observe_candidate_clients(proc, device_numbers, sysroot=sysroot)
+    sessions = {"requested": False}
+    if session_observations:
+        if (root, sysroot, proc) != (Path("/"), Path("/sys"), Path("/proc")):
+            raise ValueError("local session observations require local paths")
+        from live_upgrade_sessions import observe_local_sessions
+        sessions, _ = observe_local_sessions(observed,
+                                             identity=lambda pid: read_client_identity(proc / str(pid)),
+                                             boot=lambda: observed_boot_id(proc))
+        sessions["requested"] = True
     return {
         "schema": 1, "os": info.system, "running_kernel": info.release,
         "architecture": info.machine, "distribution": distro(root),
@@ -446,7 +456,8 @@ def discover(*, root=Path("/"), sysroot=Path("/sys"), proc=Path("/proc"),
         "lockdown_hint": read_text(sysroot / "kernel/security/lockdown"),
         "efi_visibility": entries(sysroot / "firmware/efi")[1],
         "modules": module_inventory(sysroot), "drm": drm_inventory(sysroot),
-        "clients": client_inventory(proc, device_numbers, sysroot=sysroot),
+        "clients": clients,
+        "sessions": sessions,
         "gpu_device_number_observations": device_observations,
         "topology": topology_inventory(sysroot),
         "blockers": ["adapter_not_qualified", "all_gpu_clients_not_verified",
@@ -458,8 +469,11 @@ def discover(*, root=Path("/"), sysroot=Path("/sys"), proc=Path("/proc"),
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    print(json.dumps(discover(), indent=2, sort_keys=True))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--session-observations", action="store_true",
+                        help="also inspect local graphical login session membership (read-only)")
+    args = parser.parse_args()
+    print(json.dumps(discover(session_observations=args.session_observations), indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":
