@@ -38,6 +38,7 @@ pub enum Stage {
 
 /// Short-lived selection for an already booted device. It is not a cached
 /// DeviceScope or a substitute for firmware/topology/board evidence in Manifest.
+#[derive(Debug, Eq, PartialEq)]
 pub struct StartupPlan {
     v3: bool,
     copy: CopySetup,
