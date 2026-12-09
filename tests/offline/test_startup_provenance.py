@@ -30,6 +30,17 @@ def lines_v2(fmc=False):
     return [records[0], *aux, *records[1:3],
             PREFIX + f"ga10x: provenance v2 auxiliary set (attempt, required roles, reserved, reserved) a {1 if fmc else 15:x} 0 0", *records[3:]]
 
+def lines_v3():
+    records = [x.replace("provenance v2", "provenance v3") for x in lines_v2()]
+    i = next(i for i, x in enumerate(records) if "identity (attempt" in x)
+    records.insert(i, PREFIX + f"provenance v3 catalog attempt=10 sha256={D}")
+    records.append(PREFIX + "ga10x: provenance v3 power limit (attempt, policy, mw, reserved) a 8 34750 0")
+    for first in range(0, 64, 8):
+        records.append(PREFIX + f"ga10x: provenance v3 runlists (attempt, first engine, valid mask, values) a {first:x} 1 2")
+    records += [PREFIX + "ga10x: provenance v3 policy (attempt, stubbed ce, class db, display fused off) a 0 1 0",
+                PREFIX + "ga10x: provenance v3 telemetry (attempt, channels, slowdown c, shutdown c) a 3 55 64"]
+    return records
+
 class ProvenanceTests(unittest.TestCase):
     def test_legacy_and_gmc_roles(self):
         for gmc in [0, 1]:
@@ -98,6 +109,35 @@ class ProvenanceTests(unittest.TestCase):
         records = lines_v2()
         for altered in ([x.replace("role=3 source=2", "role=3 source=0") for x in records],
                         records + [records[1]], [records[0].replace("v2", "v1"), *records[1:]]):
+            with self.assertRaises(ValueError):
+                parse("\n".join(altered))
+
+    def test_catalog_and_topology_capture(self):
+        records = lines_v3()
+        row, = parse("\n".join(records))
+        self.assertTrue(row["capture_complete"])
+        self.assertEqual(row["catalog"]["sha256"], D)
+        self.assertEqual(len(row["extended"]["runlists"]), 8)
+        self.assertEqual(row["extended"]["power_limit"], [8, 0x34750, 0])
+        # Missing power is an unknown observation, not proof of zero watts.
+        row, = parse("\n".join(x for x in records if "power limit" not in x))
+        self.assertTrue(row["capture_complete"])
+        self.assertNotIn("power_limit", row["extended"])
+        with self.assertRaisesRegex(ValueError, "extended facts precede initial observation"):
+            parse("\n".join(x for x in records if "catalog attempt" not in x))
+        row, = parse("\n".join(x.replace("sha256=" + D, "digest_error=-12") if "catalog attempt" in x else x for x in records))
+        self.assertFalse(row["capture_complete"])
+        for field in ("first engine, valid mask, values) a 38", "stubbed ce", "slowdown c"):
+            with self.subTest(field=field):
+                row, = parse("\n".join(x for x in records if field not in x))
+                self.assertFalse(row["capture_complete"])
+
+    def test_catalog_and_topology_reject_malformed(self):
+        records = lines_v3()
+        for altered in (records + [records[-1]],
+                        records + [PREFIX + "provenance v4 begin attempt=1 generation=1"],
+                        [x.replace("values) a 38 1 2", "values) a 38 0 2") for x in records],
+                        [x.replace("display fused off) a 0 1 0", "display fused off) a 0 2 0") for x in records]):
             with self.assertRaises(ValueError):
                 parse("\n".join(altered))
 
