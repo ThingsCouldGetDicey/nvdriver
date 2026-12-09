@@ -16,6 +16,8 @@ REPLY = struct.Struct("<5Q")
 class Connection:
     def __init__(self, candidate=None):
         first, second = WORKERS
+        self.quarantined = False
+        self.expected_failure = False
         self.child = subprocess.Popen(
             [first, "--frontend", first, candidate or second],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -23,7 +25,12 @@ class Connection:
         )
 
     def call(self, op, handle=1, value=0, fault=0):
-        self.child.stdin.write(REQUEST.pack(op, handle, value, fault))
+        if self.quarantined:
+            raise RuntimeError("fixture transport quarantined")
+        packet = REQUEST.pack(op, handle, value, fault)
+        if self.child.stdin.write(packet) != len(packet):
+            self.quarantined = True
+            raise OSError("partial fixture request")
         deadline = time.monotonic() + 8
         data = bytearray()
         while len(data) < REPLY.size:
@@ -45,7 +52,7 @@ class Connection:
             self.child.wait()
         finally:
             self.child.stdout.close()
-        if self.child.returncode != 0:
+        if self.child.returncode != 0 and not self.expected_failure:
             raise RuntimeError("frontend failed")
 
 
@@ -87,6 +94,13 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(c.call(3,handle=2)[1],2)
         self.assertEqual(c.call(1)[3:],(88,2))
         print("rollback: exit, corrupt state, timeout, incompatible protocol; same original worker retained")
+
+    def test_old_worker_death_during_staging_blocks_commit(self):
+        c = self.connection()
+        before = c.call(2,value=77)
+        failed = c.call(3,handle=2,fault=5)
+        self.assertEqual(failed[:3],(2,1,before[2]))
+        self.assertEqual(c.call(1),failed)
 
     def test_wrong_worker_binary_rejected(self):
         c = self.connection(WORKERS[0])

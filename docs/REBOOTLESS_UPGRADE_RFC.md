@@ -98,8 +98,10 @@ the active production GPU or bypass AGENTS.md hardware rules.
   The old worker stays available until the candidate passes; a failed
   candidate is reaped. The test controller exercises exit during restore,
   corrupted state, a missing reply, incompatible protocol and wrong worker
-  identity. Loss of the active backend poisons the frontend, prohibiting
-  blind replay or stale rollback. This is serialized userspace IPC with one
+  identity. The old worker is read back again before committing or reporting
+  a rejected candidate. A failed active-backend RPC or mismatched old state
+  poisons the frontend, prohibiting blind replay or stale rollback. These
+  checks do not guarantee the worker stays alive between observations. This is serialized userspace IPC with one
   scalar buffer and completion counter, not a persistent kernel frontend,
   actual GPU memory or fence migration, concurrent admission, an authenticated
   external service, or durable recovery after frontend death. Candidate
@@ -111,6 +113,26 @@ the active production GPU or bypass AGENTS.md hardware rules.
   rustc --edition 2021 -D warnings --cfg backend_v2 tools/live_upgrade_process_model.rs -o /path/on/test-storage/worker2
   python3 -B tools/test_live_upgrade_process_model.py /path/on/test-storage/worker1 /path/on/test-storage/worker2
   ```
+- `tools/live_upgrade_process_recovery.py`: separate durable single-switch
+  experiment for the scalar IPC model, not a live upgrade adapter or a
+  replacement for the general SQLite transaction journal. A single-threaded
+  supervisor retains the original client pipes and lends exclusive access
+  to one forked coordinator. Exclusive, hash-linked records in a trusted
+  private directory are synced before dispatch and after the entire reply
+  is consumed. Reopen never sends a mutating request. A fresh readback
+  verifies boot, frontend process lifetime, pipe identities, active worker
+  process lifetime/executable SHA-256 and scalar state against the intent
+  and the drained reply. An interrupted in-flight request cannot establish
+  a clean frame boundary; it quarantines the fixture transport rather than
+  guessing or reading a possibly stale reply. Terminal records are
+  historical observations, not permission to operate a new connection.
+  Abrupt coordinator exit tests demonstrate both original and candidate
+  verification; frontend or active worker loss, inconsistent records and
+  changed state require recovery. This does not reconstruct a dead frontend,
+  preserve a connection after supervisor death, establish physical GPU
+  continuity, or qualify power-loss durability. Run the dedicated
+  `tools/test_live_upgrade_process_recovery.py` with the two compiled
+  workers and an existing trusted test-storage directory.
 - `tools/live_upgrade_transaction.py`: strict transition and evidence gates.
 - `tools/live_upgrade_journal.py`: exclusive journal creation, SQLite rollback
   journal and EXTRA synchronous commit (including rollback-journal unlink

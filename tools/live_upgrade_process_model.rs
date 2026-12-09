@@ -211,7 +211,7 @@ impl Frontend {
             return self.reply(ACTIVE_FAILED, (0, 0));
         }
         if op == 3 {
-            if handle != 2 || value != 0 || fault > 4 || self.backend.implementation != 1 {
+            if handle != 2 || value != 0 || fault > 5 || self.backend.implementation != 1 {
                 return self.reply(REJECTED, (0, 0));
             }
             // No external changes during staging. The old worker is retained
@@ -224,7 +224,14 @@ impl Frontend {
                 }
             };
             let staged = (|| -> io::Result<Backend> {
-                let mut candidate = Backend::spawn(&self.candidate, 2, fault)?;
+                // Fault 5 belongs only to this disposable frontend fixture.
+                // Simulate loss of the old worker after its snapshot.
+                if fault == 5 {
+                    self.backend.child.kill()?;
+                    self.backend.child.wait()?;
+                }
+                let mut candidate =
+                    Backend::spawn(&self.candidate, 2, if fault == 5 { 0 } else { fault })?;
                 if candidate.state_rpc([2, old.0, old.1, 0])? != old
                     || candidate.state_rpc([1, 0, 0, 0])? != old
                     || candidate.child.try_wait()?.is_some()
@@ -233,6 +240,13 @@ impl Frontend {
                 }
                 Ok(candidate)
             })();
+            // Even on a rejected candidate, don't claim that the original
+            // is intact if its last observed state is no longer available.
+            // This is a readback at the boundary, not an atomic liveness proof.
+            if self.backend.state_rpc([1, 0, 0, 0]).ok() != Some(old) {
+                self.poisoned = true;
+                return self.reply(ACTIVE_FAILED, (0, 0));
+            }
             match staged {
                 Ok(candidate) => {
                     // Serialized frontend ownership: no client RPC can race
