@@ -1609,16 +1609,11 @@ impl Ga10xGpu {
         }
         if self.mem.ce_class_db {
             self.ce_class_db();
-            let valid = self
-                .runlist_valid
-                .iter()
-                .enumerate()
-                .fold(0u64, |m, (i, &v)| m | u64::from(v) << i);
-            // a copy engine without a runlist has no work-submit token: not offered to clients
-            self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist(
+            // Only copy-engine flags affect copy-engine admission.
+            self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist_flags(
                 self.mem.ce_stubbed,
                 &self.mem.info.engine_caps,
-                valid,
+                &self.runlist_valid,
             );
             ga10x_gsp::note(
                 self.pci,
