@@ -147,7 +147,8 @@ def main():
             "chip_ids": {"GA102": 0x172, "FX101": 0x3f1},
             "unknown_engine_kinds": [["FX101", "ENG_SYNTHETIC"]]}))
         plan = generation.observe(root, plan, db)
-        assert generation.check(root, plan)["decisions"]["unknown"] == 11
+        if generation.check(root, plan)["decisions"]["unknown"] != 11:
+            raise RuntimeError("observation unexpectedly promoted unknown components")
         ref = plan["class_observation"]["evidence"]
         for c in plan["components"]:
             if c["kind"] == "memory":
