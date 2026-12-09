@@ -154,10 +154,25 @@ pub fn chip_db(
     Some(row.classes)
 }
 
+/// Reviewed local class-list route. A source-defined database alone is
+/// not permission to use the CPU-RM filtering path for a new architecture.
+/// Keep the original AD10x gate here, at the selection boundary, so new
+/// chip tables can be extracted without accidentally activating them.
+pub fn local_class_db(
+    profile: &crate::profile::DriverProfile,
+    architecture: u32,
+    implementation: u32,
+) -> Option<&'static [(u32, Eng)]> {
+    if architecture != 0x190 {
+        return None;
+    }
+    chip_db(profile.class_db, architecture, implementation)
+}
+
 /// The class database of an AD10x chip from the active driver profile.
-/// The existing kernel call-site's architecture gate remains unchanged.
+/// Compatibility accessor for callers that already know the Ada identity.
 pub fn ad10x_db(implementation: u32) -> Option<&'static [(u32, Eng)]> {
-    chip_db(crate::profile::current().class_db, 0x190, implementation)
+    local_class_db(crate::profile::current(), 0x190, implementation)
 }
 
 #[cfg(test)]

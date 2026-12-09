@@ -796,7 +796,7 @@ fn pass_through_gmc(
 /// `None`: not an AD10x (the caller forwards as before).
 #[inline(never)]
 fn class_list_gmc(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
-    use nv_rs_core::gpu::class_list_gmc::{ad10x_db, class_list_into, Engines, CLASSLIST_MAX};
+    use nv_rs_core::gpu::class_list_gmc::{local_class_db, class_list_into, Engines, CLASSLIST_MAX};
     struct Seen<'a> {
         fifo: &'a [bool],
         caps: &'a [u32],
@@ -812,10 +812,10 @@ fn class_list_gmc(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
         }
     }
     let id = g.boot_id();
-    if id.architecture != 0x190 || params.len() < 4 + 4 * CLASSLIST_MAX {
+    if params.len() < 4 + 4 * CLASSLIST_MAX {
         return None;
     }
-    let db = ad10x_db(id.implementation)?;
+    let db = local_class_db(nv_rs_core::profile::current(), id.architecture, id.implementation)?;
     let seen = Seen {
         fifo: &g.runlist_valid,
         caps: &g.mem.info.engine_caps,

@@ -254,3 +254,23 @@ fn repeated_emitted_class_skips_redundant_engine_queries() {
     assert_eq!(out, [0xf001]);
     assert_eq!(queries.get(), 2);
 }
+
+#[test]
+fn local_class_route_matches_previous_gate_for_all_boot42_tuples() {
+    for profile in crate::profile::PROFILES {
+        for arch in 0..64u32 {
+            for implementation in 0..16u32 {
+                let old = if arch == 0x19 {
+                    profile
+                        .class_db
+                        .iter()
+                        .find(|r| r.chip_id == 0x190 | implementation)
+                        .map(|r| r.classes)
+                } else {
+                    None
+                };
+                assert_eq!(local_class_db(profile, arch << 4, implementation), old);
+            }
+        }
+    }
+}
