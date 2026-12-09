@@ -60,3 +60,5 @@ have an active power cap inside the reported range. An unavailable
 candidate observation fails schema 2. The check remains limited to reported
 facts and never authorizes activation. VBIOS equivalence and independent
 host attestation are not established.
+
+Version 5 additionally matches the separately derived pre-start fingerprint (including the actual selected startup policy) and requires observed completion of both captures. It cannot authorize early startup from later observations or confer independent qualification.
