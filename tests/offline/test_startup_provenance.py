@@ -41,6 +41,22 @@ def lines_v3():
                 PREFIX + "ga10x: provenance v3 telemetry (attempt, channels, slowdown c, shutdown c) a 3 55 64"]
     return records
 
+def lines_v4(tu=False):
+    records = [x.replace("provenance v3", "provenance v4") for x in lines_v3()]
+    i = next(i for i,x in enumerate(records) if "auxiliary set" in x)
+    roles = [4,5,6] if tu else [4,5]
+    records[i:i] = [PREFIX + f"provenance v4 auxiliary attempt=10 role={r} source={0 if r == 6 else 2} size=128 sha256={D}" for r in roles]
+    records[i+len(roles)] = records[i+len(roles)].replace("a f 0 0", "a 7f 0 0" if tu else "a 3f 0 0")
+    i = next(i for i,x in enumerate(records) if "power limit" in x)
+    records[i:i] = [
+        PREFIX + f"ga10x: provenance v4 security (attempt, descriptor version, rom offset, generic loader) a {2 if tu else 3} 100 {int(tu)}",
+        PREFIX + "ga10x: provenance v4 carveout fb (attempt, fb size, vga addr, vga size) a 400000000 3fff00000 100000",
+        PREFIX + "ga10x: provenance v4 carveout frts (attempt, frts addr, frts size, reserved) a 3ffe00000 100000 0",
+        PREFIX + "ga10x: provenance v4 carveout wpr (attempt, wpr addr, wpr size, reserved) a 3f0000000 e00000 0",
+        PREFIX + "ga10x: provenance v4 carveout heap (attempt, heap addr, heap size, reserved) a 3f0100000 800000 0",
+    ]
+    return records
+
 class ProvenanceTests(unittest.TestCase):
     def test_legacy_and_gmc_roles(self):
         for gmc in [0, 1]:
@@ -135,11 +151,34 @@ class ProvenanceTests(unittest.TestCase):
     def test_catalog_and_topology_reject_malformed(self):
         records = lines_v3()
         for altered in (records + [records[-1]],
-                        records + [PREFIX + "provenance v4 begin attempt=1 generation=1"],
+                        records + [PREFIX + "provenance v5 begin attempt=1 generation=1"],
                         [x.replace("values) a 38 1 2", "values) a 38 0 2") for x in records],
                         [x.replace("display fused off) a 0 1 0", "display fused off) a 0 2 0") for x in records]):
             with self.assertRaises(ValueError):
                 parse("\n".join(altered))
+
+    def test_v4_security_regions_and_geometry_required(self):
+        for tu in (False, True):
+            records = lines_v4(tu)
+            row, = parse("\n".join(records))
+            self.assertTrue(row["capture_complete"], row["missing_or_inconsistent"])
+            self.assertEqual(len(row["auxiliary"]), 7 if tu else 6)
+            for label in ("role=4 ", "role=5 ", "security (", "carveout wpr"):
+                row, = parse("\n".join(x for x in records if label not in x))
+                self.assertFalse(row["capture_complete"])
+        row, = parse("\n".join(x for x in lines_v4(True) if "role=6 " not in x))
+        self.assertFalse(row["capture_complete"])
+        with self.assertRaisesRegex(ValueError, "invalid auxiliary source"):
+            parse("\n".join(x.replace("role=6 source=0","role=6 source=2") for x in lines_v4(True)))
+
+    def test_v4_fmc_keeps_only_applicable_auxiliary_inputs(self):
+        records = [x.replace("provenance v3", "provenance v4") for x in lines_v3()]
+        records = [x for x in records if not any(f"auxiliary attempt=10 role={r} " in x for r in (1,2,3))]
+        records = [x.replace("a f 0 0", "a 1 0 0") if "auxiliary set" in x else x for x in records]
+        row, = parse("\n".join(records))
+        self.assertTrue(row["capture_complete"], row["missing_or_inconsistent"])
+        self.assertEqual(set(row["auxiliary"]), {"0"})
+        self.assertNotIn("security", row["extended"])
 
     def test_inconsistent_release(self):
         records = lines(1)

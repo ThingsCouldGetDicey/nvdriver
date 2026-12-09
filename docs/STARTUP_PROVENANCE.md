@@ -85,3 +85,19 @@ begins with a new domain marker, so earlier catalog-only fingerprints cannot
 match it. This remains a selected definition fingerprint; it does not claim
 that all firmware fields, generated control handlers, or actual runtime
 requests are covered.
+
+## Version 4 selected FWSEC inputs and carveout observations
+
+Non-FMC capture records the two exact original VBIOS regions selected by
+the parsed FWSEC descriptor: V2 code/data or V3 combined image/signature
+table. Turing/GA100 also record the bundled generic Falcon loader code.
+These are input fingerprints, not signature verification or a digest of
+the patched image. An out-of-range diagnostic region simply leaves the
+capture incomplete. The existing boot and security policy are unchanged.
+
+The same capture records the parsed descriptor version/ROM offset and the
+owner's existing FB, VGA, FRTS, WPR2 and heap layout values after boot.
+These are observed/derived carveout geometry, not a complete board-limit
+attestation. V4 non-FMC capture requires all those records and the
+applicable auxiliary inputs; FMC retains the bootloader-only auxiliary set.
+The exact matcher compares these additional fields and format as before.
