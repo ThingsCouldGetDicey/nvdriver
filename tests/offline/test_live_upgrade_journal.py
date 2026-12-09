@@ -55,6 +55,47 @@ class JournalTests(unittest.TestCase):
         finally:
             other.close()
 
+    def test_creation_refuses_replaced_reserved_file(self):
+        from unittest.mock import patch
+        target = self.path.with_name("unrelated.db")
+        with sqlite3.connect(target) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE unrelated (value TEXT)")
+            db.execute("INSERT INTO unrelated VALUES ('preserve')")
+        db.close()
+        real_connect = sqlite3.connect
+        def replace_then_connect(*args, **kwargs):
+            self.path.rename(self.path.with_suffix(".reserved"))
+            target.rename(self.path)
+            return real_connect(*args, **kwargs)
+        with patch("live_upgrade_journal.sqlite3.connect", side_effect=replace_then_connect):
+            with self.assertRaisesRegex(ValueError, "journal file identity changed"):
+                self.create()
+        with real_connect(self.path) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(db.execute("SELECT value FROM unrelated").fetchone()[0], "preserve")
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE name='header'").fetchall(), [])
+        db.close()
+
+    def test_creation_refuses_shared_writable_directory(self):
+        shared = self.path.parent / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        self.path = shared / "transaction.db"
+        with self.assertRaisesRegex(ValueError, "trusted journal directory"):
+            self.create()
+        self.assertFalse(self.path.exists())
+
+    def test_creation_refuses_untrusted_ancestor(self):
+        shared = self.path.parent / "shared"
+        private = shared / "private"
+        private.mkdir(parents=True, mode=0o700)
+        shared.chmod(0o777)
+        self.path = private / "transaction.db"
+        with self.assertRaisesRegex(ValueError, "trusted journal directory"):
+            self.create()
+        self.assertFalse(self.path.exists())
+
     def test_unrelated_wal_database_is_not_converted(self):
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")

@@ -9,6 +9,7 @@ import os
 import re
 from pathlib import Path
 import sqlite3
+import stat
 from live_upgrade_transaction import Environment, Evidence, Event, Phase, Preflight, Transaction
 
 TERMINAL = frozenset((Phase.ABORTED, Phase.COMMITTED, Phase.ROLLED_BACK,
@@ -51,6 +52,37 @@ def validate_binding(binding):
     return binding
 
 
+def trusted_journal_path(path):
+    """Require a stable, caller-controlled journal directory.
+
+    Reject an obviously replaceable directory chain. The caller must ensure
+    ancestor ownership and namespace stability (including sticky ancestors).
+    Ancestor owners may be unmapped in a user namespace, so do not infer
+    trust from numeric ownership there. SQLite still opens by pathname.
+    """
+    parent = path.parent.resolve(strict=True)
+    uid = os.geteuid()
+    for directory in (parent, *parent.parents):
+        info = directory.stat()
+        if (not stat.S_ISDIR(info.st_mode)
+                or (info.st_mode & 0o022
+                    and (directory == parent or not info.st_mode & stat.S_ISVTX))):
+            raise ValueError("trusted journal directory required")
+        if directory == parent and info.st_uid != uid:
+            raise ValueError("trusted journal directory required")
+    return parent / path.name
+
+
+def check_reserved_file(path, reserved):
+    try:
+        current = path.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError("journal file identity changed") from exc
+    if (not stat.S_ISREG(current.st_mode)
+            or (current.st_dev, current.st_ino) != (reserved.st_dev, reserved.st_ino)):
+        raise ValueError("journal file identity changed")
+
+
 class Journal:
     """One local SQLite file per transaction, rollback journal + synchronous EXTRA.
 
@@ -70,11 +102,26 @@ class Journal:
                 validate_binding(binding)
                 if binding["kernel_release"] != environment.running_kernel or environment.target_kernel != environment.running_kernel:
                     raise ValueError("binding kernel mismatch")
+            self.path = trusted_journal_path(self.path)
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(fd)
-        # mode=rw forbids silently creating missing journals on resume.
-        self.db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True,
-                                  isolation_level=None, timeout=0)
+            try:
+                reserved = os.fstat(fd)
+                check_reserved_file(self.path, reserved)
+                self.db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True,
+                                          isolation_level=None, timeout=0)
+                try:
+                    check_reserved_file(self.path, reserved)
+                except BaseException:
+                    self.db.close()
+                    raise
+            finally:
+                # Close before beginning any SQLite transaction: closing
+                # another fd for this inode can release process-owned locks.
+                os.close(fd)
+        else:
+            # mode=rw forbids silently creating missing journals on resume.
+            self.db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True,
+                                      isolation_level=None, timeout=0)
         try:
             self.db.execute("PRAGMA synchronous=EXTRA")
             # Only a newly reserved file may have its persistent journal mode set.
