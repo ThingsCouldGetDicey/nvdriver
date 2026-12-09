@@ -11,7 +11,7 @@ import platform
 import re
 import shutil
 import stat
-from live_upgrade_resources import BOOT_ID, PID_NAMESPACE, CandidateObservation, Client
+from live_upgrade_resources import BOOT_ID, PCI_IDENTITY, PID_NAMESPACE, CandidateObservation, Client
 
 PACKAGES = ("pacman", "apt-get", "dnf", "zypper", "nixos-rebuild",
             "rpm-ostree", "bootc", "xbps-install", "apk", "emerge")
@@ -123,6 +123,45 @@ def topology_inventory(sysroot):
             "connectors": connectors, "topology_supported": False}
 
 
+def drm_pci_device_map(sysroot):
+    """Correlate a DRM rdev to an actual PCI sysfs device, not a filename.
+
+    Require both sysfs class and dev/char links to resolve to the same node
+    and the device link to agree with the PCI bus entry. Non-PCI and
+    ambiguous associations remain unresolved. No device is opened.
+    """
+    nodes, visibility = entries(sysroot / "class/drm")
+    mapping = {}
+    ambiguous = set()
+    gaps = int(visibility != "visible")
+    for node in nodes:
+        if not DRM.fullmatch(node.name):
+            continue
+        try:
+            raw = read_text(node / "dev")
+            if raw is None or not re.fullmatch(r"[0-9]+:[0-9]+", raw):
+                raise ValueError("invalid device number")
+            number = tuple(map(int, raw.split(":")))
+            if (sysroot / "dev/char" / raw).resolve(strict=True) != node.resolve(strict=True):
+                raise ValueError("inconsistent character device link")
+            device = (node / "device").resolve(strict=True)
+            bdf = device.name.lower()
+            if not PCI_IDENTITY.fullmatch(bdf) or (sysroot / "bus/pci/devices" / bdf).resolve(strict=True) != device:
+                raise ValueError("not a verified PCI device link")
+            vendor, cls = read_text(device / "vendor"), read_text(device / "class")
+            if (vendor is None or not re.fullmatch(r"0x[0-9a-fA-F]{4}", vendor)
+                    or cls is None or not re.fullmatch(r"0x(?:03|12)[0-9a-fA-F]{4}", cls)):
+                raise ValueError("not an identified PCI display/accelerator")
+            if number in mapping or number in ambiguous:
+                mapping.pop(number, None)
+                ambiguous.add(number)
+                raise ValueError("duplicate device number")
+            mapping[number] = bdf
+        except (OSError, ValueError, RuntimeError):
+            gaps += 1
+    return mapping, gaps
+
+
 def gpu_device_numbers(sysroot, root):
     """Visible device-number evidence only; never open a character device."""
     numbers = set()
@@ -227,19 +266,23 @@ def observed_boot_id(proc):
     return value if value is not None and BOOT_ID.fullmatch(value) else None
 
 
-def observe_candidate_clients(proc, device_numbers=frozenset()):
+def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None):
     """Return aggregate public report and private structured candidate identities."""
     boot = observed_boot_id(proc)
     identities = []
     identity_gaps = 0
+    drm_map, drm_gaps = drm_pci_device_map(sysroot) if sysroot is not None else ({}, 1)
+    drm_refs = drm_metadata_gaps = 0
+    candidate_pairs = []
 
-    def retain_identity(process, before):
+    def retain_identity(process, before, devices):
         nonlocal identity_gaps
         after = read_client_identity(process)
         if before is None or before != after:
             identity_gaps += 1
         else:
             identities.append(before)
+            candidate_pairs.extend((before, device) for device in sorted(devices))
     processes, state = entries(proc)
     examined = inaccessible = vanished = holders = gpu_fds = dmabuf_fds = 0
     alias_fds = alias_stat_unavailable = 0
@@ -249,6 +292,7 @@ def observe_candidate_clients(proc, device_numbers=frozenset()):
         if not process.name.isascii() or not process.name.isdecimal():
             continue
         before = read_client_identity(process)
+        process_devices = set()
         # A mapping can keep an object alive after the descriptor is closed.
         # Observe maps independently, even when the fd directory is unavailable.
         g, d, bad, map_visibility = mapping_observations(process)
@@ -269,7 +313,7 @@ def observe_candidate_clients(proc, device_numbers=frozenset()):
             union += int(has_map)
             mapping_only += int(has_map)
             if has_map:
-                retain_identity(process, before)
+                retain_identity(process, before, process_devices)
             continue
         examined += 1
         matched = False
@@ -282,31 +326,50 @@ def observe_candidate_clients(proc, device_numbers=frozenset()):
             except OSError:
                 inaccessible += 1
                 continue
-            if GPU_FD.match(target):
+            gpu_hint = bool(GPU_FD.match(target))
+            dmabuf_hint = "dmabuf" in target.lower() and target.startswith(("anon_inode:", "/dmabuf"))
+            if gpu_hint:
                 matched = True
                 gpu_fds += 1
-            elif "dmabuf" in target.lower() and target.startswith(("anon_inode:", "/dmabuf")):
+            elif dmabuf_hint:
                 matched = True
                 dmabuf_fds += 1
-            elif device_numbers:
-                # A bind mount or alternate path may name the same character
-                # device. Metadata inspection follows the existing proc fd
-                # link without opening the device or invoking its ioctls.
+            # For DRM attribution, even a familiar pathname is only a hint.
+            # Metadata follows the proc link without opening a device.
+            if (not gpu_hint and not dmabuf_hint and device_numbers) or (drm_map and not dmabuf_hint):
                 try:
                     info = descriptor.stat()
                 except OSError:
-                    alias_stat_unavailable += 1
+                    if not gpu_hint and not dmabuf_hint and device_numbers:
+                        alias_stat_unavailable += 1
+                    if drm_map:
+                        drm_metadata_gaps += 1
                     continue
-                if (stat.S_ISCHR(info.st_mode)
-                        and (os.major(info.st_rdev), os.minor(info.st_rdev)) in device_numbers):
+                number = (os.major(info.st_rdev), os.minor(info.st_rdev)) if stat.S_ISCHR(info.st_mode) else None
+                if not gpu_hint and not dmabuf_hint and (number in device_numbers or number in drm_map):
                     matched = True
                     gpu_fds += 1
                     alias_fds += 1
+                if number in drm_map:
+                    # Reject an observed descriptor retarget/reuse. This is
+                    # not an atomic snapshot or an open-file-description ID.
+                    try:
+                        again = descriptor.stat()
+                        unchanged = (str(descriptor.readlink()) == target
+                                     and stat.S_ISCHR(again.st_mode)
+                                     and again.st_rdev == info.st_rdev)
+                    except OSError:
+                        unchanged = False
+                    if unchanged:
+                        process_devices.add(drm_map[number])
+                        drm_refs += 1
+                    else:
+                        drm_metadata_gaps += 1
         holders += int(matched)
         union += int(matched or has_map)
         mapping_only += int(has_map and not matched)
         if matched or has_map:
-            retain_identity(process, before)
+            retain_identity(process, before, process_devices)
     if boot is None or boot != observed_boot_id(proc):
         boot = None
     # Duplicate namespace/PID records may reflect an inconsistent proc view.
@@ -318,7 +381,15 @@ def observe_candidate_clients(proc, device_numbers=frozenset()):
     stable = tuple(sorted(group[0] for group in groups.values() if len(group) == 1))
     gaps = bool(state != "visible" or inaccessible or vanished or alias_stat_unavailable
                 or maps_missing or maps_inaccessible or maps_malformed or identity_gaps or boot is None)
-    observation = CandidateObservation(boot, stable, union, gaps)
+    final_map, final_gaps = drm_pci_device_map(sysroot) if sysroot is not None else ({}, 1)
+    topology_consistent = (boot is not None and bool(drm_map)
+                           and drm_gaps == 0 and final_gaps == 0 and drm_map == final_map)
+    stable_set = set(stable)
+    pairs = tuple(sorted(set(pair for pair in candidate_pairs if pair[0] in stable_set))) if topology_consistent else ()
+    attributed = {client for client, _ in pairs}
+    observation = CandidateObservation(boot, stable, union,
+                                       gaps or bool(drm_metadata_gaps),
+                                       pairs, topology_consistent)
     # No process names, command lines, fd paths, addresses or identifiers
     # are emitted. The union counts observed candidates, not verified owners.
     # Mapping-only means no observed candidate fd, not proof of no fd.
@@ -341,13 +412,19 @@ def observe_candidate_clients(proc, device_numbers=frozenset()):
             "stable_candidate_identities": len(stable),
             "candidate_identity_gaps": identity_gaps,
             "candidate_boot_identity_observed": boot is not None,
-            "candidate_observation_visibility_gaps": gaps,
+            "candidate_observation_visibility_gaps": observation.visibility_gaps,
+            "drm_topology_consistent": topology_consistent,
+            "drm_topology_unresolved_observations": drm_gaps + final_gaps,
+            "drm_descriptor_metadata_gaps": drm_metadata_gaps,
+            "drm_device_reference_observations": drm_refs,
+            "drm_client_device_pairs": len(pairs),
+            "drm_unattributed_candidate_processes": union - len(attributed),
             "all_clients_accounted_for": False}, observation
 
 
-def client_inventory(proc, device_numbers=frozenset()):
+def client_inventory(proc, device_numbers=frozenset(), *, sysroot=None):
     # Do not expose private process identities in the CLI discovery report.
-    return observe_candidate_clients(proc, device_numbers)[0]
+    return observe_candidate_clients(proc, device_numbers, sysroot=sysroot)[0]
 
 
 def discover(*, root=Path("/"), sysroot=Path("/sys"), proc=Path("/proc"),
@@ -369,7 +446,7 @@ def discover(*, root=Path("/"), sysroot=Path("/sys"), proc=Path("/proc"),
         "lockdown_hint": read_text(sysroot / "kernel/security/lockdown"),
         "efi_visibility": entries(sysroot / "firmware/efi")[1],
         "modules": module_inventory(sysroot), "drm": drm_inventory(sysroot),
-        "clients": client_inventory(proc, device_numbers),
+        "clients": client_inventory(proc, device_numbers, sysroot=sysroot),
         "gpu_device_number_observations": device_observations,
         "topology": topology_inventory(sysroot),
         "blockers": ["adapter_not_qualified", "all_gpu_clients_not_verified",

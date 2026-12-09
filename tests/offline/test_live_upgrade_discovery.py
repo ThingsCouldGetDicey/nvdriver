@@ -161,6 +161,102 @@ class DiscoveryTests(unittest.TestCase):
         self.assertFalse(match["live_activation_supported"])
         self.assertNotIn(a.namespace, str(report))
 
+    def drm_pci_fixture(self, name, bdf, minor):
+        device = self.sys / "devices" / bdf
+        self.put(f"sys/devices/{bdf}/class", "0x030000")
+        self.put(f"sys/devices/{bdf}/vendor", "0x10de")
+        node = device / "drm" / name
+        self.put(f"sys/devices/{bdf}/drm/{name}/dev", f"226:{minor}")
+        self.link(f"sys/devices/{bdf}/drm/{name}/device", str(device))
+        self.link(f"sys/bus/pci/devices/{bdf}", str(device))
+        self.link(f"sys/class/drm/{name}", str(node))
+        self.link(f"sys/dev/char/226:{minor}", str(node))
+
+    def test_drm_device_association_uses_rdev_not_path_hint(self):
+        from live_upgrade_resources import Client, reconcile_drm_device_claims
+        boot = "12345678-1234-1234-1234-123456789abc"
+        self.put("proc/sys/kernel/random/boot_id", boot)
+        self.drm_pci_fixture("renderD128", "0000:01:00.0", 128)
+        self.drm_pci_fixture("renderD129", "0000:02:00.0", 129)
+        self.identity(22, 101)
+        self.identity(33, 202)
+        self.link("proc/22/fd/1", "/custom/alias")
+        self.link("proc/22/fd/2", "/dev/dri/renderD129")  # misleading path
+        self.link("proc/33/fd/1", "/dev/dri/renderD128")  # regular file
+        self.put("proc/22/maps", "")
+        self.put("proc/33/maps", "")
+        original = Path.stat
+        def metadata(path, *args, **kwargs):
+            if path in (self.proc / "22/fd/1", self.proc / "22/fd/2"):
+                return SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(226,128))
+            if path == self.proc / "33/fd/1":
+                return SimpleNamespace(st_mode=stat.S_IFREG, st_rdev=0)
+            return original(path,*args,**kwargs)
+        with patch.object(Path,"stat",metadata):
+            report, observed = d.observe_candidate_clients(self.proc, {(226,128),(226,129)}, sysroot=self.sys)
+        a = Client("pid:[4026531836]",22,101)
+        b = Client("pid:[4026531836]",33,202)
+        self.assertEqual(observed.drm_device_pairs, ((a,"0000:01:00.0"),))
+        self.assertEqual(report["drm_device_reference_observations"],2)
+        self.assertEqual(report["drm_client_device_pairs"],1)
+        self.assertEqual(report["drm_unattributed_candidate_processes"],1)
+        self.assertTrue(observed.drm_topology_consistent)
+        wrong = reconcile_drm_device_claims(observed, ((a,"0000:02:00.0"),))
+        self.assertIn("observed_drm_device_pair_missing",wrong["blockers"])
+        right = reconcile_drm_device_claims(observed, ((a,"0000:01:00.0"),))
+        self.assertEqual(right["observed_pairs_missing"],0)
+        self.assertFalse(right["ownership_complete"])
+        self.assertFalse(right["live_activation_supported"])
+        self.assertNotIn(a.namespace,str(report))
+
+    def test_drm_topology_alias_mismatch_and_change(self):
+        self.drm_pci_fixture("renderD128", "0000:01:00.0",128)
+        self.drm_pci_fixture("renderD129", "0000:02:00.0",129)
+        mapping, gaps = d.drm_pci_device_map(self.sys)
+        self.assertEqual(mapping,{(226,128):"0000:01:00.0",(226,129):"0000:02:00.0"})
+        self.assertEqual(gaps,0)
+        link = self.sys / "dev/char/226:128"
+        link.unlink()
+        link.symlink_to(self.sys / "class/drm/renderD129")
+        mapping,gaps=d.drm_pci_device_map(self.sys)
+        self.assertNotIn((226,128),mapping)
+        self.assertGreater(gaps,0)
+        self.put("proc/sys/kernel/random/boot_id","12345678-1234-1234-1234-123456789abc")
+        self.identity(22,101)
+        self.link("proc/22/fd/1","/dev/dri/renderD128")
+        self.put("proc/22/maps","")
+        original=Path.stat
+        def metadata(path,*args,**kwargs):
+            if path==self.proc/"22/fd/1":
+                return SimpleNamespace(st_mode=stat.S_IFCHR,st_rdev=os.makedev(226,128))
+            return original(path,*args,**kwargs)
+        with patch.object(Path,"stat",metadata), patch.object(d,"drm_pci_device_map",side_effect=[({(226,128):"0000:01:00.0"},0),({(226,128):"0000:02:00.0"},0)]):
+            report, observed=d.observe_candidate_clients(self.proc,{(226,128)},sysroot=self.sys)
+        self.assertFalse(observed.drm_topology_consistent)
+        self.assertEqual(observed.drm_device_pairs,())
+        self.assertEqual(report["drm_client_device_pairs"],0)
+
+    def test_drm_descriptor_retarget_discards_association(self):
+        self.drm_pci_fixture("renderD128", "0000:01:00.0", 128)
+        self.drm_pci_fixture("renderD129", "0000:02:00.0", 129)
+        self.put("proc/sys/kernel/random/boot_id","12345678-1234-1234-1234-123456789abc")
+        self.identity(22,101)
+        self.link("proc/22/fd/1","/dev/dri/renderD128")
+        self.put("proc/22/maps","")
+        original = Path.stat
+        observations = iter((128,129))
+        def metadata(path,*args,**kwargs):
+            if path == self.proc / "22/fd/1":
+                return SimpleNamespace(st_mode=stat.S_IFCHR,st_rdev=os.makedev(226,next(observations)))
+            return original(path,*args,**kwargs)
+        with patch.object(Path,"stat",metadata):
+            report, observed = d.observe_candidate_clients(self.proc,{(226,128),(226,129)},sysroot=self.sys)
+        self.assertEqual(observed.drm_device_pairs,())
+        self.assertTrue(observed.visibility_gaps)
+        self.assertEqual(report["drm_descriptor_metadata_gaps"],1)
+        self.assertEqual(report["drm_unattributed_candidate_processes"],1)
+        self.assertFalse(report["all_clients_accounted_for"])
+
     def test_identity_changes_during_scan_fail_closed(self):
         from dataclasses import replace
         from live_upgrade_resources import Client, Inventory, reconcile_candidate_clients

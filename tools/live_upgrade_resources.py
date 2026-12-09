@@ -149,6 +149,8 @@ class CandidateObservation:
     clients: tuple[Client, ...]
     candidate_count: int
     visibility_gaps: bool
+    drm_device_pairs: tuple[tuple[Client, str], ...] = ()
+    drm_topology_consistent: bool = False
 
     def validate(self):
         if (self.boot_id is not None and
@@ -166,6 +168,13 @@ class CandidateObservation:
                 raise ValueError("invalid observed PID namespace")
         if len({(c.namespace, c.pid) for c in self.clients}) != len(self.clients):
             raise ValueError("ambiguous observed client")
+        if type(self.drm_topology_consistent) is not bool:
+            raise ValueError("invalid topology observation")
+        pairs = validated_device_pairs(self.drm_device_pairs)
+        if any(client not in self.clients for client, _ in pairs):
+            raise ValueError("device pair has no observed client")
+        if pairs and not self.drm_topology_consistent:
+            raise ValueError("device pairs require consistent topology")
 
 
 def reconcile_candidate_clients(observed, inventory):
@@ -207,5 +216,58 @@ def reconcile_candidate_clients(observed, inventory):
     return {"observed_candidates_matched": matched,
             "observed_candidates_missing": missing,
             "adapter_clients_without_observed_gpu_evidence": extra,
+            "blockers": tuple(blockers), "ownership_complete": False,
+            "live_activation_supported": False}
+
+PCI_IDENTITY = re.compile(r"(?:[0-9a-f]{4}|[0-9a-f]{8}):[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
+
+
+def validated_device_pairs(pairs):
+    if type(pairs) is not tuple:
+        raise ValueError("immutable device pairs required")
+    result = set()
+    for pair in pairs:
+        if type(pair) is not tuple or len(pair) != 2:
+            raise ValueError("invalid device pair")
+        client, bdf = pair
+        if type(client) is not Client or type(bdf) is not str or not PCI_IDENTITY.fullmatch(bdf):
+            raise ValueError("invalid device identity")
+        client.validate()
+        if not PID_NAMESPACE.fullmatch(client.namespace):
+            raise ValueError("invalid observed PID namespace")
+        if pair in result:
+            raise ValueError("duplicate device pair")
+        result.add(pair)
+    return result
+
+
+def reconcile_drm_device_claims(observed, claims):
+    """Check observed DRM associations against adapter claims, not authorization."""
+    blockers = []
+    missing = extra = None
+    try:
+        if type(observed) is not CandidateObservation:
+            raise ValueError("structured observation required")
+        observed.validate()
+        seen = validated_device_pairs(observed.drm_device_pairs)
+        claimed = validated_device_pairs(claims)
+    except (TypeError, ValueError, AttributeError):
+        blockers.append("invalid_drm_device_evidence")
+    else:
+        missing, extra = len(seen - claimed), len(claimed - seen)
+        if missing:
+            blockers.append("observed_drm_device_pair_missing")
+        if extra:
+            blockers.append("unverified_adapter_device_pair")
+        if not seen:
+            blockers.append("no_drm_device_pair_observed")
+        if observed.visibility_gaps or not observed.drm_topology_consistent:
+            blockers.append("drm_observation_incomplete")
+        if set(observed.clients) - {client for client, _ in seen}:
+            blockers.append("candidate_without_drm_association")
+    blockers.extend(("exact_device_and_seat_ownership_unverified",
+                     "exhaustive_resource_inventory_unverified",
+                     "functional_continuity_unverified"))
+    return {"observed_pairs_missing": missing, "unverified_claimed_pairs": extra,
             "blockers": tuple(blockers), "ownership_complete": False,
             "live_activation_supported": False}

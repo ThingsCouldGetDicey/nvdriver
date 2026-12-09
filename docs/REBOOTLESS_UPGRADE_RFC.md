@@ -103,8 +103,10 @@ the active production GPU or bypass AGENTS.md hardware rules.
   at alternate paths using metadata only (no GPU opens or ioctls). Missing
   or inaccessible observations are not evidence of zero references. The
   read-only process maps scan adds candidate GPU/DMA-BUF-backed mappings,
-  including processes with no observed GPU descriptor; counts are deduplicated
-  across descriptors and mappings. Mapping-only is not proof that no descriptor
+  including processes with no observed GPU descriptor; the
+  candidate_fd_or_mapping_processes count is deduplicated across sources.
+  Descriptor and mapping counters count individual observations, not unique
+  resources or open-file descriptions. Mapping-only is not proof that no descriptor
   exists. Missing, inaccessible and malformed map observations are reported
   separately. Paths and virtual addresses are not emitted. The maps device
   column identifies the backing filesystem, not a character device's rdev.
@@ -120,6 +122,15 @@ the active production GPU or bypass AGENTS.md hardware rules.
   and boot mismatch. This is a non-atomic observation of a subset, not proof
   of quiescence, authoritative device/seat ownership or complete resource
   enumeration. Additional adapter-only clients require independent evidence.
+  DRM descriptor attribution uses character-device rdev metadata and checks
+  that sysfs class, dev/char and PCI device links agree. It checks the topology
+  before and after scanning, discards associations when it changes or is
+  unresolved, and cross-checks observed client/PCI pairs against adapter
+  claims. Filename hints cannot prove an association; a misleading path
+  cannot override rdev evidence. Counts of candidate references and unique
+  client/device pairs are separate. This does not establish ownership of
+  shared NVIDIA control descriptors, DMA-BUFs, mappings or individual GPU
+  resources, nor rule out transient changes between observations.
   No observation can grant live activation through this interface.
 - `tools/live_upgrade_module_plan.py`: inspect staged module metadata using
   the real read-only kmod modinfo command, rechecking artifact identity
