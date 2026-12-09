@@ -174,6 +174,33 @@ the active production GPU or bypass AGENTS.md hardware rules.
   rustc --edition 2021 --test -D warnings tools/live_upgrade_process_model.rs -o /path/on/test-storage/multi-test
   NVDRIVER_MODEL_WORKER_1=/path/on/test-storage/worker1 NVDRIVER_MODEL_WORKER_2=/path/on/test-storage/worker2 /path/on/test-storage/multi-test --test-threads=1
   ```
+- `tools/live_upgrade_common_backend.rs`: standalone Rust host-only common
+  worker experiment. One worker process manages up to 32 typed logical
+  objects: scalar buffers with write counters and monotonic completion
+  timelines. Two compiled worker variants store data in different
+  representations. A versioned fixed-size protocol uses strictly increasing
+  request IDs, bounded response deadlines and typed enumeration. The test
+  frontend independently maintains expected logical state, owner sets and
+  outstanding tickets; a complete ordered inventory readback is compared
+  against this registry, not solely against a worker's claimed success.
+  New work is refused while draining; existing tickets must finish before
+  switching. A candidate restores all objects and is checked for omitted,
+  extra, corrupted or wrong-type state, incompatible version, wrong reply
+  ID and exit during restore. The original is rechecked at the commit
+  boundary. Failure of the original poisons the fixture; failure of a
+  candidate preserves the verified original. Tests use concurrent client
+  threads through a serialized mutex, not actual DRM clients or a new
+  socket-facing multi-client service. This is a separate experiment from
+  the previous per-resource workers and durable scalar broker, not yet
+  integrated with either. It does not implement hardware fences, GPU
+  memory, kernel lifetime, power-loss recovery or physical liveness.
+  Run independently with explicitly built worker fixtures on test storage:
+  ```sh
+  rustc --edition 2021 -D warnings tools/live_upgrade_common_backend.rs -o /path/on/test-storage/common1
+  rustc --edition 2021 -D warnings --cfg backend_v2 tools/live_upgrade_common_backend.rs -o /path/on/test-storage/common2
+  rustc --edition 2021 --test -D warnings tools/live_upgrade_common_backend.rs -o /path/on/test-storage/common-test
+  NVDRIVER_COMMON_WORKER_1=/path/on/test-storage/common1 NVDRIVER_COMMON_WORKER_2=/path/on/test-storage/common2 /path/on/test-storage/common-test --test-threads=1
+  ```
 - `tools/live_upgrade_transaction.py`: strict transition and evidence gates.
 - `tools/live_upgrade_journal.py`: exclusive journal creation, SQLite rollback
   journal and EXTRA synchronous commit (including rollback-journal unlink
