@@ -1563,31 +1563,31 @@ impl Ga10xGsp {
         let chip = self.boot_id;
         let product = u64::from(pci.vendor) << 16 | u64::from(pci.device);
         let subsystem = u64::from(pci.subsystem_vendor) << 16 | u64::from(pci.subsystem_device);
-        self.note(b"provenance v4 identity (attempt, chip, product, subsystem)\0",
+        self.note(b"provenance v5 identity (attempt, chip, product, subsystem)\0",
                   id, u64::from(chip.chip_id), product, subsystem);
-        self.note(b"provenance v4 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
+        self.note(b"provenance v5 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
                   id, u64::from(chip.major_rev << 8 | chip.minor_rev << 4 | chip.minor_ext_rev),
                   u64::from(pci.revision), u64::from(self.gmc));
-        self.note(b"provenance v4 engine report (attempt, caps0, caps1, caps2)\0",
+        self.note(b"provenance v5 engine report (attempt, caps0, caps1, caps2)\0",
                   id, u64::from(info.engine_caps[0]), u64::from(info.engine_caps[1]), u64::from(info.engine_caps[2]));
-        self.note(b"provenance v4 memory (attempt, fb bytes, heap base, heap limit)\0",
+        self.note(b"provenance v5 memory (attempt, fb bytes, heap base, heap limit)\0",
                   id, info.fb_length, info.heap_base, info.heap_limit);
-        self.note(b"provenance v4 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
+        self.note(b"provenance v5 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
                   id, pci.bar_len[0], pci.bar_len[1], pci.bar_len[2]);
-        self.note(b"provenance v4 limits (attempt, pma bytes, max user va, split vas)\0",
+        self.note(b"provenance v5 limits (attempt, pma bytes, max user va, split vas)\0",
                   id, info.pma_total, pci.max_user_va, u64::from(info.split_vas));
         if !self.is_fmc_boot() {
-            self.note(b"provenance v4 security (attempt, descriptor version, rom offset, generic loader)\0",
+            self.note(b"provenance v5 security (attempt, descriptor version, rom offset, generic loader)\0",
                       id, if self.fwsec_is_v2 { 2 } else { 3 }, u64::from(self.vb.desc),
                       u64::from(self.tu_falcons()));
             let l = &self.layout;
-            self.note(b"provenance v4 carveout fb (attempt, fb size, vga addr, vga size)\0",
+            self.note(b"provenance v5 carveout fb (attempt, fb size, vga addr, vga size)\0",
                       id, l.fb_size, l.vga_addr, l.vga_size);
-            self.note(b"provenance v4 carveout frts (attempt, frts addr, frts size, reserved)\0",
+            self.note(b"provenance v5 carveout frts (attempt, frts addr, frts size, reserved)\0",
                       id, l.frts_addr, l.frts_size, 0);
-            self.note(b"provenance v4 carveout wpr (attempt, wpr addr, wpr size, reserved)\0",
+            self.note(b"provenance v5 carveout wpr (attempt, wpr addr, wpr size, reserved)\0",
                       id, l.wpr2_addr, l.wpr2_size, 0);
-            self.note(b"provenance v4 carveout heap (attempt, heap addr, heap size, reserved)\0",
+            self.note(b"provenance v5 carveout heap (attempt, heap addr, heap size, reserved)\0",
                       id, l.heap_addr, l.heap_size, 0);
         }
     }
@@ -3485,7 +3485,7 @@ impl Ga10xGsp {
                     }
                 }
             }
-            self.note(b"provenance v4 auxiliary set (attempt, required roles, reserved, reserved)\0",
+            self.note(b"provenance v5 auxiliary set (attempt, required roles, reserved, reserved)\0",
                       self.provenance_id, if fmc { 1 } else if self.tu_falcons() { 127 } else { 63 }, 0, 0);
         }
         self.libos_init()?;

@@ -70,6 +70,16 @@ impl StartupPlan {
         }
     }
 
+    /// Diagnostic encoding of the exact selected policy (version 1).
+    /// No hardware operations: bit 0 MMU v3, bit 1 copy class DB,
+    /// bit 2 Turing BAR1, bit 3 suppressed GMC telemetry.
+    pub const fn observation_bits(&self) -> u32 {
+        self.v3 as u32
+            | ((matches!(self.copy, CopySetup::ClassDatabase) as u32) << 1)
+            | ((matches!(self.bar1, Bar1Setup::Turing) as u32) << 2)
+            | ((matches!(self.telemetry, TelemetrySetup::SuppressedForGmc) as u32) << 3)
+    }
+
     /// Invoke real owner-supplied providers in dependency order. A required
     /// provider error stops immediately, returning the unchanged error to the
     /// existing boot owner; the owner performs cleanup/retention. Do not add
@@ -137,6 +147,36 @@ mod tests {
         }
         stages.push(Stage::Events);
         stages
+    }
+
+    #[test]
+    fn diagnostic_bits_match_executed_stage_choices() {
+        for a in 0..64 {
+            for i in 0..16 {
+                for gmc in [false, true] {
+                    let plan =
+                        StartupPlan::for_existing_boot(BootId::decode(0, a << 24 | i << 20), gmc);
+                    let observed = plan.observation_bits();
+                    let mut bits = 0;
+                    plan.execute(|stage| {
+                        match stage {
+                            Stage::Memory { v3, copy } => {
+                                bits |= u32::from(v3)
+                                    | (u32::from(copy == CopySetup::ClassDatabase) << 1);
+                            }
+                            Stage::Bar1(mode) => bits |= u32::from(mode == Bar1Setup::Turing) << 2,
+                            Stage::Telemetry(mode) => {
+                                bits |= u32::from(mode == TelemetrySetup::SuppressedForGmc) << 3
+                            }
+                            _ => {}
+                        }
+                        Ok::<(), i32>(())
+                    })
+                    .unwrap();
+                    assert_eq!(observed, bits);
+                }
+            }
+        }
     }
 
     #[test]

@@ -101,3 +101,23 @@ These are observed/derived carveout geometry, not a complete board-limit
 attestation. V4 non-FMC capture requires all those records and the
 applicable auxiliary inputs; FMC retains the bootloader-only auxiliary set.
 The exact matcher compares these additional fields and format as before.
+
+## Version 5 pre-start and post-start evidence
+
+V5 records the actual selected StartupPlan's versioned policy bits immediately
+before the split-RM executor runs. Bit 0 selects MMU v3, bit 1 the copy class
+database, bit 2 Turing BAR1 and bit 3 GMC telemetry suppression. A completion
+marker follows successful required initialization and the existing best-effort
+providers. It does not imply all optional facilities succeeded.
+
+The parser distinguishes prestart_complete from capture_complete. The former
+requires the initial observation set and boundary; the latter additionally
+requires the post-start observations and completion marker. A prestart_sha256
+covers the canonical initial facts, staged and auxiliary fingerprints, compiled
+catalog, applicable security/carveout observations, BDF and selected policy.
+It deliberately excludes the later runlist/power/thermal/policy reports and
+session attempt/generation so separately recorded sessions can be compared.
+The caller must still bind the log to its exact module lifetime and device
+lease. This snapshot is collected after GSP boot, not before firmware boot.
+It cannot be substituted for a full verified DeviceScope or independently
+authenticated physical qualification, and grants no activation permission.
