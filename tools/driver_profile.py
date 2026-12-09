@@ -161,6 +161,34 @@ def check_generation(version: str):
             f"overlapping `add`); run `add` for it again")
 
 
+def generation_signature(version: str) -> dict:
+    """Exact observed files, including an interrupted generation and absence.
+
+    Call under the reader or publisher lock. A stale extraction must not
+    overwrite a newly published generation of the same release.
+    """
+    files = generation_files(version)
+    files["facts"] = DATA / version / "facts.json"
+    return {name: sha256(path) if path.is_file() else None for name, path in files.items()}
+
+
+def published_class_selection(version: str):
+    """Recover independently recorded class coverage even if RM tables are stale."""
+    final = DATA / version
+    try:
+        record = json.loads((final / "facts.json").read_text()).get("generation")
+        path = final / "class-db.json"
+        if not isinstance(record, dict) or record.get("data/class-db.json") != sha256(path):
+            return None
+        data = json.loads(path.read_text())
+        if data["source_version"] != version:
+            return None
+        gmc_class_db.chip_ids(data)
+        return set(data["chips"]) - set(gmc_class_db.CHIPS)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def published_generation_complete(version: str) -> bool:
     """Whether the release's published tables and source records are those of its last completed `add`: both have
     the digest its facts.json generation record gives them (a publication that stopped part way leaves them
@@ -445,9 +473,16 @@ def cmd_add(args) -> int:
         snapshot = tmp / "published"
         snapshot.mkdir()
         with reading_data():
+            expected_generation = generation_signature(version)
             published = published_generation_complete(version)
+            retained_chips = published_class_selection(version)
+            # An interrupted add can lose the record of class coverage. Never
+            # silently fall back to Ada-only in this case.
+            if retained_chips is None and (final / "class-db.json").exists() and not args.class_chip:
+                die("class selection is not digest-verified; restore the recorded class database or explicitly "
+                    "specify the intended chip selection with --class-chip before retrying")
             if published:
-                for n in ("rmapi-tables-open.json", "sources.json", "class-db.json"):
+                for n in ("rmapi-tables-open.json", "sources.json"):
                     shutil.copy2(final / n, snapshot / n)
         if published:
             shutil.copy2(snapshot / "rmapi-tables-open.json", out / "rmapi-tables-open.json")
@@ -490,9 +525,8 @@ def cmd_add(args) -> int:
                                    for p in sorted(firmware_dir.glob("*_ga10x.bin"))}
         print("  class database")
         extra_chips = set(args.class_chip)
-        if published:
-            previous_db = json.loads((snapshot / "class-db.json").read_text())
-            extra_chips.update(set(previous_db["chips"]) - set(gmc_class_db.CHIPS))
+        if retained_chips is not None:
+            extra_chips.update(retained_chips)
         class_db = gmc_class_db.extract(tree, sorted(extra_chips))
         # Validate rendering before publishing the new profile generation.
         render_class_db(version, class_db)
@@ -552,7 +586,7 @@ def cmd_add(args) -> int:
         final.mkdir(parents=True, exist_ok=True)
         plan = [(f, vectors / f.name) for f in sorted(staged_vectors.iterdir())]
         plan += [(f, final / f.name) for f in sorted(out.iterdir(), key=lambda f: (f.name == "facts.json", f.name))]
-        publish_all(plan, tmp / "previous", version)
+        publish_all(plan, tmp / "previous", version, expected_generation)
     base = args.base or previous(version)
     if base:
         # the report first: generate() refuses a release that dropped NVKV keys nvdriver uses, and the report is
@@ -566,7 +600,7 @@ def cmd_add(args) -> int:
     return 0
 
 
-def publish_all(plan: list, saved: Path, version: str):
+def publish_all(plan: list, saved: Path, version: str, expected_generation: dict):
     """Publish each (staged, destination) pair in order; when one fails, the destinations already replaced get their
     previous content back (saved in `saved` first) and the new ones are removed, then the failure is raised.
 
@@ -582,6 +616,8 @@ def publish_all(plan: list, saved: Path, version: str):
         except BlockingIOError:
             print(f"  waiting for another `add` to finish publishing ({DATA.relative_to(ROOT)} is locked)")
             fcntl.flock(lock, fcntl.LOCK_EX)
+        if generation_signature(version) != expected_generation:
+            die(f"{version}: generation changed during extraction; rerun add against the current selection")
         done = []
         try:
             for i, (src, dst) in enumerate(plan):
