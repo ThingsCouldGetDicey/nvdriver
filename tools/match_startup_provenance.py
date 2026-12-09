@@ -7,6 +7,8 @@ complete DeviceScope. In particular it never produces a Physical flag.
 import argparse
 import hashlib
 import json
+import subprocess
+import tempfile
 from pathlib import Path
 
 from arch_gate import from_inventory
@@ -32,7 +34,7 @@ def checked_bytes(root, ref):
     return raw
 
 
-def scope(root, envelope):
+def scope(root, envelope, *, prestart_only=False):
     for key in ("host_id", "kernel", "firmware", "lifetime", "bdf"):
         value = envelope[key]
         require(isinstance(value, str) and bool(value.strip()), f"missing {key}")
@@ -48,26 +50,69 @@ def scope(root, envelope):
     require(len(chosen) == 1, "exact capture attempt not found")
     row = chosen[0]
     require(row["generation"] == envelope["generation"], "capture generation mismatch")
-    require(row["capture_complete"] is True, "incomplete startup observations")
+    if prestart_only:
+        require(row["format"] == 5 and row.get("prestart_complete") is True,
+                "incomplete or unsupported prestart observations")
+        from parse_startup_provenance import V4_FIELDS
+        require(not row.get("poststart_complete") and
+                set(row.get("extended", {})) <= set(V4_FIELDS.values()),
+                "prestart input must end before component execution observations")
+    else:
+        require(row["capture_complete"] is True, "incomplete startup observations")
     return row
 
 
 def match(directory, review_ref, current_ref):
     root = directory.resolve(strict=True)
-    # Both envelopes are bound to their actual bytes. The reviewed digest is
-    # an explicit input from the reviewer, not learned from a live capture.
-    review = checked_report(root, review_ref)
+    return _match(root, review_ref, checked_report(root, review_ref), current_ref)
+
+
+def signed_prestart_match(directory, review_ref, current_ref, key_ref, signature_ref):
+    """Verify a detached Ed25519 signature over the exact reviewed JSON bytes.
+
+    The key digest must be obtained independently from the trusted reviewer.
+    This verifies provenance of the approval, not the hardware observations.
+    """
+    root = directory.resolve(strict=True)
+    raw = checked_bytes(root, review_ref)
+    key = checked_bytes(root, key_ref)
+    signature = checked_bytes(root, signature_ref)
+    # Restrict to canonical Ed25519 SubjectPublicKeyInfo DER and raw signature.
+    require(len(key) == 44 and key.startswith(bytes.fromhex("302a300506032b6570032100")),
+            "Ed25519 DER public key required")
+    require(len(signature) == 64, "raw Ed25519 signature required")
+    # Use private copies of verified bytes, not mutable paths in the evidence
+    # directory. OpenSSL's Ed25519 one-shot operation requires regular files.
+    with tempfile.TemporaryDirectory(prefix="nv-review-") as tmp:
+        d = Path(tmp)
+        for name, data in (("review",raw), ("key",key), ("sig",signature)):
+            (d/name).write_bytes(data)
+        run = subprocess.run(["openssl","pkeyutl","-verify","-pubin","-keyform","DER",
+                              "-inkey",str(d/"key"),"-rawin","-in",str(d/"review"),
+                              "-sigfile",str(d/"sig")], capture_output=True, timeout=15)
+        require(run.returncode == 0, "review signature verification failed")
+    review = json.loads(raw)
+    require(isinstance(review, dict), "expected review object")
+    result = _match(root, review_ref, review, current_ref, prestart_only=True)
+    result["review_signature_verified"] = True
+    result["reviewer_key_sha256"] = key_ref["sha256"]
+    result["review_signature_sha256"] = signature_ref["sha256"]
+    return result
+
+
+def _match(root, review_ref, review, current_ref, *, prestart_only=False):
     current = checked_report(root, current_ref)
     require(type(review.get("schema")) is int and review["schema"] in (1, 2)
             and type(current.get("schema")) is int and current["schema"] == 1,
             "unsupported review or capture schema")
     require(review["schema"] == 2 or "board_reference" not in review,
             "board reference requires review schema 2")
+    require(not prestart_only or review["schema"] == 2, "signed prestart requires schema 2 board reference")
     matrix = checked_report(root, review["matrix"])
     result = qualify(matrix, root)
     require(result["passes_declared_checks"] is True, "qualification matrix did not pass")
     reference = review["reference"]
-    old, new = scope(root, reference), scope(root, current)
+    old, new = scope(root, reference), scope(root, current, prestart_only=prestart_only)
     for key in ("candidate_commit", "module_sha256", "host_id", "kernel", "firmware", "bdf"):
         require(reference[key] == current[key], f"{key} differs from reviewed capture")
     require(current["candidate_commit"] == matrix["candidate_commit"], "matrix commit mismatch")
@@ -93,12 +138,14 @@ def match(directory, review_ref, current_ref):
                 "incomplete prestart evidence")
         require(old["prestart_sha256"] == new["prestart_sha256"],
                 "prestart selection or evidence differs from reviewed capture")
-        require(old.get("poststart_complete") is True and new.get("poststart_complete") is True,
-                "startup completion not observed")
+        if not prestart_only:
+            require(old.get("poststart_complete") is True and new.get("poststart_complete") is True,
+                    "startup completion not observed")
     require(old.get("auxiliary_required") == new.get("auxiliary_required") and
             old["auxiliary"] == new["auxiliary"], "auxiliary inputs differ from reviewed capture")
     require(old.get("catalog") == new.get("catalog"), "compiled RM catalog differs from reviewed capture")
-    require(old.get("extended") == new.get("extended"), "initialized topology or telemetry differs from reviewed capture")
+    if not prestart_only:
+        require(old.get("extended") == new.get("extended"), "initialized topology or telemetry differs from reviewed capture")
     require(old["firmware"] == new["firmware"], "staged firmware differs from reviewed capture")
     # Exact conservative match, not an inference of equivalence from a family
     # or release. Even a variable heap/BAR value needs review, not a wildcard.
@@ -111,10 +158,16 @@ def match(directory, review_ref, current_ref):
         # Both the reviewed and fresh candidate observations must satisfy
         # the same independently pinned, caller-attested stock reference.
         compare_board(stock, old)
-        compare_board(stock, new)
-        board = {"board_reference_checked": True, "board_reference_sha256": pinned["report"]["sha256"],
-                 "reported_limits_consistent": True}
-    return {"schema": 1, "observation_match": True, **board, "candidate_commit": current["candidate_commit"],
+        if prestart_only:
+            board = {"reviewed_board_reference_checked": True, "board_reference_checked": False,
+                     "board_reference_sha256": pinned["report"]["sha256"]}
+        else:
+            compare_board(stock, new)
+            board = {"board_reference_checked": True, "board_reference_sha256": pinned["report"]["sha256"],
+                     "reported_limits_consistent": True}
+    return {"schema": 1, **({"prestart_match": True, "observation_match": False,
+                             "prestart_sha256": new["prestart_sha256"], "poststart_verified": False}
+                            if prestart_only else {"observation_match": True}), **board, "candidate_commit": current["candidate_commit"],
             "module_sha256": current["module_sha256"], "review_sha256": review_ref["sha256"],
             "matrix_sha256": review["matrix"]["sha256"], "capture_sha256": current["log"]["sha256"],
             "current_envelope_sha256": current_ref["sha256"],
@@ -130,11 +183,24 @@ def main():
     p.add_argument("--review-sha256", required=True, help="reviewer-supplied digest")
     p.add_argument("--current", required=True, help="relative fresh capture envelope")
     p.add_argument("--current-sha256", required=True)
+    p.add_argument("--prestart", action="store_true", help="signed prestart-only comparison")
+    p.add_argument("--reviewer-key", help="relative Ed25519 public key DER")
+    p.add_argument("--reviewer-key-sha256", help="independently trusted reviewer key pin")
+    p.add_argument("--signature", help="relative detached raw Ed25519 signature")
+    p.add_argument("--signature-sha256")
     a = p.parse_args()
     try:
-        result = match(a.artifact_dir, {"path": a.review, "sha256": a.review_sha256},
-                       {"path": a.current, "sha256": a.current_sha256})
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        review = {"path": a.review, "sha256": a.review_sha256}
+        current = {"path": a.current, "sha256": a.current_sha256}
+        signed = (a.reviewer_key,a.reviewer_key_sha256,a.signature,a.signature_sha256)
+        require(all(signed) if a.prestart else not any(signed), "prestart requires all signature and key pins")
+        if a.prestart:
+            result = signed_prestart_match(a.artifact_dir, review, current,
+                {"path":a.reviewer_key,"sha256":a.reviewer_key_sha256},
+                {"path":a.signature,"sha256":a.signature_sha256})
+        else:
+            result = match(a.artifact_dir, review, current)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
         print(json.dumps({"schema": 1, "observation_match": False, "activation_allowed": False,
                           "blocker": str(exc)}, indent=2))
         return 1

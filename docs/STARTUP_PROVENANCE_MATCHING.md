@@ -62,3 +62,33 @@ facts and never authorizes activation. VBIOS equivalence and independent
 host attestation are not established.
 
 Version 5 additionally matches the separately derived pre-start fingerprint (including the actual selected startup policy) and requires observed completion of both captures. It cannot authorize early startup from later observations or confer independent qualification.
+
+## Signed pre-start comparison
+
+The optional pre-start-only verifier requires a completed format-5 prior
+capture, schema-2 board reference, passing qualification matrix and detached
+Ed25519 signature over the exact reviewed JSON bytes. The reviewer public
+key must be a canonical 44-byte DER SubjectPublicKeyInfo; its SHA-256 pin
+must be obtained independently from the reviewer, not from the evidence
+bundle. Signature is the raw 64-byte Ed25519 signature. OpenSSL with
+Ed25519 support is required. No private key is needed by the verifier.
+
+Use the existing command with the additional arguments:
+
+    --prestart --reviewer-key reviewer.der --reviewer-key-sha256 TRUSTED_PIN
+    --signature review.sig --signature-sha256 SIGNATURE_DIGEST
+
+The current input must be a format-5 prefix ending at the pre-start
+boundary, before post-start observations. Its pre-start fingerprint must
+match the completed reviewed reference. The reviewed board reference is
+checked against the prior completed capture only. Fresh board/telemetry
+and startup completion are not verified by this comparison.
+
+A result contains prestart_match=true, review_signature_verified=true,
+poststart_verified=false, observation_match=false and activation_allowed=false.
+This is an offline reviewer-authenticity and observation-consistency
+check, not live kernel attestation, an authenticated device lease,
+evidence of physical execution or a production activation gate.
+The capture owner still must establish actual hardware provenance.
+Do not generate a signing key on behalf of a real reviewer or treat
+a synthetic test signature as a physical qualification.
