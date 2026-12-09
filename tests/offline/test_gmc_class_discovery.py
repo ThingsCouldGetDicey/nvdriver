@@ -1,5 +1,8 @@
 """Offline coverage for source-defined generation discovery."""
 import copy
+import json
+import hashlib
+from unittest.mock import patch
 import sys
 import tempfile
 from pathlib import Path
@@ -47,6 +50,47 @@ class DiscoveryTests(unittest.TestCase):
         old["chip_ids"]["FX101"] = 0x3f2
         delta = profile.class_db_delta_items("2", "1", data, old)
         self.assertTrue(any(i["id"] == "hardware:chip-id:FX101" and i["blocking"] for i in delta))
+
+    def test_interrupted_tables_preserve_independently_verified_class_coverage(self):
+        data_root = self.root / "profiles"
+        version = "2.0.0"
+        release = data_root / version
+        release.mkdir(parents=True)
+        db_file = release / "class-db.json"
+        db_file.write_text(json.dumps({"source_version": version, "chips": {"AD102": [], "GA102": []},
+                       "chip_ids": {"AD102": 0x192, "GA102": 0x172}, "engine_types": {}}))
+        (release / "sources.json").write_text("new partial publication")
+        (release / "rmapi-tables-open.json").write_text("tables")
+        digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+        (release / "facts.json").write_text(json.dumps({"generation": {
+            "data/class-db.json": digest(db_file),
+            "data/rmapi-tables-open.json": digest(release / "rmapi-tables-open.json"),
+            "data/sources.json": "old digest",
+        }}))
+        with patch.object(profile, "DATA", data_root):
+            self.assertFalse(profile.published_generation_complete(version))
+            self.assertEqual(profile.published_class_selection(version), {"GA102"})
+            db_file.write_text("{}")
+            self.assertIsNone(profile.published_class_selection(version))
+
+    def test_stale_publication_refuses_before_replacing_files(self):
+        data_root = self.root / "profiles"
+        version = "2.0.0"
+        release = data_root / version
+        release.mkdir(parents=True)
+        target = release / "class-db.json"
+        target.write_text("initial")
+        staged = self.root / "staged"
+        staged.write_text("stale candidate")
+        with patch.object(profile, "DATA", data_root), patch.object(profile, "PROFILE_DIR", self.root / "rust"):
+            signature = profile.generation_signature(version)
+            target.write_text("new coverage")
+            with self.assertRaisesRegex(SystemExit, "generation changed"):
+                profile.publish_all([(staged, target)], self.root / "rollback-stale", version, signature)
+            self.assertEqual(target.read_text(), "new coverage")
+            signature = profile.generation_signature(version)
+            profile.publish_all([(staged, target)], self.root / "rollback-current", version, signature)
+            self.assertEqual(target.read_text(), "stale candidate")
 
     def test_review_only_never_rendered_and_legacy_identity_preserved(self):
         data = {"chips":{"AD102":[]},"engine_types":{}}
