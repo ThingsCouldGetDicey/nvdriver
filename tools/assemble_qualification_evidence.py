@@ -24,7 +24,7 @@ def reference(root, name):
 
 
 def assemble_row(directory, commit, arch, impl, *, first_open, parity, performance,
-                 host_id, firmware, parity_module_sha256):
+                 host_id, firmware, parity_module_sha256, build_receipt=None):
     """Operator explicitly attests source/module/host/firmware linkage."""
     root = directory.resolve(strict=True)
     require(isinstance(commit, str) and COMMIT.fullmatch(commit), "exact candidate commit required")
@@ -41,7 +41,10 @@ def assemble_row(directory, commit, arch, impl, *, first_open, parity, performan
            "first_open_host_id": host_id, "parity_host_id": host_id,
            "first_open_firmware": firmware, "parity_firmware": firmware,
            "parity_module_sha256": parity_module_sha256}
-    matrix = {"schema": 1, "candidate_commit": commit, "architectures": [row]}
+    if build_receipt is not None:
+        row["build_receipt"] = reference(root, build_receipt)
+    matrix = {"schema": 2 if build_receipt is not None else 1,
+              "candidate_commit": commit, "architectures": [row]}
     return matrix, qualify(matrix, root)
 
 
@@ -51,14 +54,17 @@ def combine(directory, commit, fragments):
     require(isinstance(commit, str) and COMMIT.fullmatch(commit), "exact candidate commit required")
     require(bool(fragments), "at least one fragment required")
     rows = []
+    schema = None
     for name in fragments:
         fragment = checked_report(root, reference(root, name))
-        require(type(fragment.get("schema")) is int and fragment["schema"] == 1 and
+        require(type(fragment.get("schema")) is int and fragment["schema"] in (1, 2) and
                 fragment.get("candidate_commit") == commit, "fragment schema or candidate commit mismatch")
+        require(schema is None or schema == fragment["schema"], "mixed fragment schemas")
+        schema = fragment["schema"]
         entries = fragment.get("architectures")
         require(isinstance(entries, list) and len(entries) == 1, "each fragment must contain exactly one row")
         rows.append(entries[0])
-    matrix = {"schema": 1, "candidate_commit": commit, "architectures": rows}
+    matrix = {"schema": schema, "candidate_commit": commit, "architectures": rows}
     return matrix, qualify(matrix, root)
 
 
@@ -72,6 +78,7 @@ def main():
     row.add_argument("--implementation", type=lambda v: int(v, 0), required=True)
     for key in ("first-open", "parity", "performance", "host-id", "firmware", "parity-module-sha256"):
         row.add_argument("--" + key, required=True)
+    row.add_argument("--build-receipt", help="pinned audited build receipt; selects schema 2")
     row.add_argument("--attest-report-linkage", action="store_true", required=True,
                      help="affirm actual report linkage; not an independent attestation")
     merge = sub.add_parser("combine", help="revalidate single-row fragments against shared artifact root")
@@ -82,7 +89,7 @@ def main():
             matrix, verdict = assemble_row(args.artifact_dir, args.candidate_commit,
                 args.arch, args.implementation, first_open=args.first_open, parity=args.parity,
                 performance=args.performance, host_id=args.host_id, firmware=args.firmware,
-                parity_module_sha256=args.parity_module_sha256)
+                parity_module_sha256=args.parity_module_sha256, build_receipt=args.build_receipt)
             # A validated fragment is intentionally NOT a passing matrix.
             ok = not verdict["rows"][0]["blockers"]
         else:
