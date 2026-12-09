@@ -2392,19 +2392,7 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
     }
     let engines = g.mem.exposed_engines();
     if cmd == 0x2080_0170 && p.len() >= 4 {
-        let n = (fw::rd32(p, 0).unwrap_or(0) as usize).min((p.len() - 4) / 4);
-        let mut k = 0usize;
-        for i in 0..n {
-            let t = fw::rd32(p, 4 + 4 * i).unwrap_or(0);
-            if engines.contains(t) {
-                let _ = fw::wr32(p, 4 + 4 * k, t);
-                k += 1;
-            }
-        }
-        for i in k..n {
-            let _ = fw::wr32(p, 4 + 4 * i, 0);
-        }
-        let _ = fw::wr32(p, 0, k as u32);
+        nv_rs_core::gpu::gsp_split_turing::filter_engine_list(engines, p);
     } else if cmd == 0x2080_2a0a && p.len() >= 0x88 {
         // Preserve the 580 assignment policy; GMC does not synthesize
         // SYSMEM_READ/WRITE flags. Existing firmware caps are authoritative.
