@@ -110,7 +110,17 @@ the active production GPU or bypass AGENTS.md hardware rules.
   column identifies the backing filesystem, not a character device's rdev.
   Path hints cannot establish alias/anonymous mappings, leases, namespaces,
   open-file descriptions or all GPU clients. The output never grants
-  activation eligibility.
+  activation eligibility. A private structured candidate observation also
+  reads each candidate's process start tick and innermost PID namespace/PID
+  (using NSpid), checking identity before and after the descriptor/mapping scan
+  and checking boot identity across the scan. Missing, changed or ambiguous
+  identities remain explicit gaps; CLI output contains only aggregate counts.
+  `reconcile_candidate_clients` cross-checks an adapter inventory against these
+  independently observed candidates and refuses omitted or recycled owners
+  and boot mismatch. This is a non-atomic observation of a subset, not proof
+  of quiescence, authoritative device/seat ownership or complete resource
+  enumeration. Additional adapter-only clients require independent evidence.
+  No observation can grant live activation through this interface.
 - `tools/live_upgrade_module_plan.py`: inspect staged module metadata using
   the real read-only kmod modinfo command, rechecking artifact identity
   before and after inspection. Derive a deterministic internal hard-dependency

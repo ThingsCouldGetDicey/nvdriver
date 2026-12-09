@@ -121,6 +121,95 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(r["candidate_gpu_mappings"], 1)
         self.assertFalse(r["all_clients_accounted_for"])
 
+    def identity(self, pid, start, namespace=4026531836, inner=None):
+        # stat field 22 is the start tick; comm may contain spaces and ')'.
+        self.put(f"proc/{pid}/stat", f"{pid} (name with ) spaces) S " + "0 " * 18 + str(start) + "\n")
+        self.put(f"proc/{pid}/status", f"NSpid:\t{pid}" + (f"\t{inner}" if inner else "") + "\n")
+        self.link(f"proc/{pid}/ns/pid", f"pid:[{namespace}]")
+
+    def test_independent_client_census_refuses_omitted_or_recycled_owner(self):
+        from dataclasses import replace
+        from live_upgrade_resources import Client, Inventory, reconcile_candidate_clients
+        boot = "12345678-1234-1234-1234-123456789abc"
+        self.put("proc/sys/kernel/random/boot_id", boot)
+        self.identity(22, 101)
+        self.identity(33, 202, namespace=4026539999, inner=7)
+        self.link("proc/22/fd/1", "/dev/nvidiactl")
+        self.put("proc/22/maps", "")
+        self.link("proc/33/fd/1", "/dev/null")
+        self.put("proc/33/maps", "1000-2000 rw-s 00000000 00:06 1 /dev/nvidia0\n")
+        a = Client("pid:[4026531836]", 22, 101)
+        b = Client("pid:[4026539999]", 7, 202)
+        report, observed = d.observe_candidate_clients(self.proc)
+        self.assertEqual(observed.clients, tuple(sorted((a,b))))
+        self.assertEqual(report["stable_candidate_identities"], 2)
+        self.assertEqual(report["candidate_identity_gaps"], 0)
+        inventory = Inventory(boot, "fixture-session", (a,b), (), True)
+        # A matching logical digest alone accepted an omitted owner previously.
+        omitted = replace(inventory, clients=(a,))
+        omitted.fingerprint()
+        self.assertIn("observed_candidate_missing_from_inventory",
+                      reconcile_candidate_clients(observed, omitted)["blockers"])
+        recycled = replace(inventory, clients=(a,replace(b,start_ticks=203)))
+        self.assertIn("observed_candidate_missing_from_inventory",
+                      reconcile_candidate_clients(observed, recycled)["blockers"])
+        self.assertIn("observed_boot_mismatch",
+                      reconcile_candidate_clients(observed, replace(inventory,boot_id="other"))["blockers"])
+        match = reconcile_candidate_clients(observed, inventory)
+        self.assertTrue(match["observed_candidates_matched"])
+        self.assertFalse(match["ownership_complete"])
+        self.assertFalse(match["live_activation_supported"])
+        self.assertNotIn(a.namespace, str(report))
+
+    def test_identity_changes_during_scan_fail_closed(self):
+        from dataclasses import replace
+        from live_upgrade_resources import Client, Inventory, reconcile_candidate_clients
+        boot = "12345678-1234-1234-1234-123456789abc"
+        self.put("proc/sys/kernel/random/boot_id", boot)
+        self.identity(22, 101)
+        self.link("proc/22/fd/1", "/dev/nvidiactl")
+        self.put("proc/22/maps", "")
+        identity = Client("pid:[4026531836]",22,101)
+        with patch.object(d,"read_client_identity",side_effect=[identity,replace(identity,start_ticks=102)]):
+            report, observed = d.observe_candidate_clients(self.proc)
+        self.assertEqual(report["candidate_identity_gaps"],1)
+        self.assertEqual(observed.clients,())
+        inv=Inventory(boot,"session",(identity,),(),True)
+        self.assertIn("candidate_observation_incomplete",
+                      reconcile_candidate_clients(observed,inv)["blockers"])
+
+    def test_missing_boot_and_inconsistent_namespace_fail_closed(self):
+        from live_upgrade_resources import Inventory, reconcile_candidate_clients
+        boot = "12345678-1234-1234-1234-123456789abc"
+        self.identity(22, 101)
+        self.put("proc/22/status", "NSpid:\t99\t7\n")
+        self.link("proc/22/fd/1", "/dev/nvidiactl")
+        self.put("proc/22/maps", "")
+        report, observed = d.observe_candidate_clients(self.proc)
+        self.assertFalse(report["candidate_boot_identity_observed"])
+        self.assertEqual(report["candidate_identity_gaps"], 1)
+        self.assertEqual(observed.clients, ())
+        result = reconcile_candidate_clients(observed, Inventory(boot, "session", (), (), True))
+        self.assertIn("observed_boot_mismatch", result["blockers"])
+        self.assertIn("candidate_observation_incomplete", result["blockers"])
+        self.assertFalse(result["observed_candidates_matched"])
+
+    def test_empty_and_ambiguous_observations_do_not_certify_ownership(self):
+        from live_upgrade_resources import CandidateObservation, Client, Inventory, reconcile_candidate_clients
+        boot = "12345678-1234-1234-1234-123456789abc"
+        owner = Client("pid:[4026531836]",22,101)
+        inventory = Inventory(boot, "session", (owner,), (), True)
+        empty = reconcile_candidate_clients(CandidateObservation(boot, (), 0, False), inventory)
+        self.assertIn("no_candidate_identity_observed", empty["blockers"])
+        self.assertIn("adapter_only_clients_need_independent_evidence", empty["blockers"])
+        self.assertFalse(empty["observed_candidates_matched"])
+        bad = CandidateObservation(boot, (owner, owner), 2, False)
+        self.assertIn("invalid_candidate_or_adapter_inventory",
+                      reconcile_candidate_clients(bad, inventory)["blockers"])
+        bad = CandidateObservation(boot, (owner,), True, False)
+        self.assertIn("invalid_candidate_or_adapter_inventory",
+                      reconcile_candidate_clients(bad, inventory)["blockers"])
+
     def test_inaccessible_and_vanished_visibility_not_success(self):
         (self.proc / "2").mkdir()
         (self.proc / "3/fd").mkdir(parents=True)

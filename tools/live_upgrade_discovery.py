@@ -11,6 +11,7 @@ import platform
 import re
 import shutil
 import stat
+from live_upgrade_resources import BOOT_ID, PID_NAMESPACE, CandidateObservation, Client
 
 PACKAGES = ("pacman", "apt-get", "dnf", "zypper", "nixos-rebuild",
             "rpm-ostree", "bootc", "xbps-install", "apk", "emerge")
@@ -192,7 +193,53 @@ def mapping_observations(process):
     return gpu, dmabuf, malformed, visibility
 
 
-def client_inventory(proc, device_numbers=frozenset()):
+def read_client_identity(process):
+    """Read process lifetime and innermost PID namespace identity.
+
+    The proc directory number is in the proc mount's namespace, not
+    necessarily the process's own namespace. NSpid supplies the translation.
+    Unavailable or inconsistent observations are never guessed.
+    """
+    raw = read_text(process / "stat")
+    status = read_text(process / "status")
+    namespace = link_name(process / "ns/pid")
+    if raw is None or status is None or namespace is None or not PID_NAMESPACE.fullmatch(namespace):
+        return None
+    prefix, sep, tail = raw.rpartition(") ")
+    fields = tail.split()
+    if not sep or not prefix.startswith(process.name + " (") or len(fields) < 20:
+        return None
+    pids = [line.partition(":")[2].split() for line in status.splitlines() if line.startswith("NSpid:")]
+    if (len(pids) != 1 or not pids[0] or pids[0][0] != process.name
+            or any(not re.fullmatch(r"[1-9][0-9]*", pid) for pid in pids[0])
+            or not re.fullmatch(r"[0-9]+", fields[19])):
+        return None
+    try:
+        client = Client(namespace, int(pids[0][-1]), int(fields[19]))
+        client.validate()
+    except ValueError:
+        return None
+    return client
+
+
+def observed_boot_id(proc):
+    value = read_text(proc / "sys/kernel/random/boot_id")
+    return value if value is not None and BOOT_ID.fullmatch(value) else None
+
+
+def observe_candidate_clients(proc, device_numbers=frozenset()):
+    """Return aggregate public report and private structured candidate identities."""
+    boot = observed_boot_id(proc)
+    identities = []
+    identity_gaps = 0
+
+    def retain_identity(process, before):
+        nonlocal identity_gaps
+        after = read_client_identity(process)
+        if before is None or before != after:
+            identity_gaps += 1
+        else:
+            identities.append(before)
     processes, state = entries(proc)
     examined = inaccessible = vanished = holders = gpu_fds = dmabuf_fds = 0
     alias_fds = alias_stat_unavailable = 0
@@ -201,6 +248,7 @@ def client_inventory(proc, device_numbers=frozenset()):
     for process in processes:
         if not process.name.isascii() or not process.name.isdecimal():
             continue
+        before = read_client_identity(process)
         # A mapping can keep an object alive after the descriptor is closed.
         # Observe maps independently, even when the fd directory is unavailable.
         g, d, bad, map_visibility = mapping_observations(process)
@@ -220,6 +268,8 @@ def client_inventory(proc, device_numbers=frozenset()):
                 inaccessible += 1
             union += int(has_map)
             mapping_only += int(has_map)
+            if has_map:
+                retain_identity(process, before)
             continue
         examined += 1
         matched = False
@@ -255,6 +305,20 @@ def client_inventory(proc, device_numbers=frozenset()):
         holders += int(matched)
         union += int(matched or has_map)
         mapping_only += int(has_map and not matched)
+        if matched or has_map:
+            retain_identity(process, before)
+    if boot is None or boot != observed_boot_id(proc):
+        boot = None
+    # Duplicate namespace/PID records may reflect an inconsistent proc view.
+    # Retain no ambiguous identity, and count the discarded observations.
+    groups = {}
+    for client in identities:
+        groups.setdefault((client.namespace, client.pid), []).append(client)
+    identity_gaps += sum(len(group) for group in groups.values() if len(group) != 1)
+    stable = tuple(sorted(group[0] for group in groups.values() if len(group) == 1))
+    gaps = bool(state != "visible" or inaccessible or vanished or alias_stat_unavailable
+                or maps_missing or maps_inaccessible or maps_malformed or identity_gaps or boot is None)
+    observation = CandidateObservation(boot, stable, union, gaps)
     # No process names, command lines, fd paths, addresses or identifiers
     # are emitted. The union counts observed candidates, not verified owners.
     # Mapping-only means no observed candidate fd, not proof of no fd.
@@ -274,7 +338,16 @@ def client_inventory(proc, device_numbers=frozenset()):
             "mapping_missing_observations": maps_missing,
             "mapping_inaccessible_observations": maps_inaccessible,
             "mapping_malformed_rows": maps_malformed,
-            "all_clients_accounted_for": False}
+            "stable_candidate_identities": len(stable),
+            "candidate_identity_gaps": identity_gaps,
+            "candidate_boot_identity_observed": boot is not None,
+            "candidate_observation_visibility_gaps": gaps,
+            "all_clients_accounted_for": False}, observation
+
+
+def client_inventory(proc, device_numbers=frozenset()):
+    # Do not expose private process identities in the CLI discovery report.
+    return observe_candidate_clients(proc, device_numbers)[0]
 
 
 def discover(*, root=Path("/"), sysroot=Path("/sys"), proc=Path("/proc"),

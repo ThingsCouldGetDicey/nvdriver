@@ -137,3 +137,75 @@ def continuity_blockers(inventory, expected_sha256, *, functional_probe_passed):
     if functional_probe_passed is not True:
         blockers.append("functional_continuity_unverified")
     return tuple(blockers)
+
+BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+PID_NAMESPACE = re.compile(r"pid:\[[1-9][0-9]*\]")
+
+
+@dataclass(frozen=True)
+class CandidateObservation:
+    """Read-only, non-atomic proc observations. Never a complete GPU inventory."""
+    boot_id: str | None
+    clients: tuple[Client, ...]
+    candidate_count: int
+    visibility_gaps: bool
+
+    def validate(self):
+        if (self.boot_id is not None and
+                (type(self.boot_id) is not str or not BOOT_ID.fullmatch(self.boot_id))):
+            raise ValueError("invalid observed boot identity")
+        if (type(self.clients) is not tuple or type(self.candidate_count) is not int
+                or self.candidate_count < len(self.clients)
+                or type(self.visibility_gaps) is not bool):
+            raise ValueError("invalid candidate observation")
+        for client in self.clients:
+            if type(client) is not Client:
+                raise ValueError("invalid observed client")
+            client.validate()
+            if not PID_NAMESPACE.fullmatch(client.namespace):
+                raise ValueError("invalid observed PID namespace")
+        if len({(c.namespace, c.pid) for c in self.clients}) != len(self.clients):
+            raise ValueError("ambiguous observed client")
+
+
+def reconcile_candidate_clients(observed, inventory):
+    """Cross-check adapter inventory against independently observed candidates.
+
+    A matched subset is not proof of exhaustive enumeration, resource ownership,
+    an unchanged resource set, seat membership, or functional continuity.
+    Return counts only; never authorize a live transition.
+    """
+    blockers = []
+    missing = extra = None
+    matched = False
+    try:
+        if type(observed) is not CandidateObservation:
+            raise ValueError("structured observation required")
+        observed.validate()
+        validated_fingerprint(inventory)
+    except (TypeError, ValueError, AttributeError):
+        blockers.append("invalid_candidate_or_adapter_inventory")
+    else:
+        if observed.boot_id is None or observed.boot_id != inventory.boot_id:
+            blockers.append("observed_boot_mismatch")
+        if observed.visibility_gaps or len(observed.clients) != observed.candidate_count:
+            blockers.append("candidate_observation_incomplete")
+        seen, claimed = set(observed.clients), set(inventory.clients)
+        missing, extra = len(seen - claimed), len(claimed - seen)
+        if missing:
+            blockers.append("observed_candidate_missing_from_inventory")
+        if not seen:
+            blockers.append("no_candidate_identity_observed")
+        matched = not blockers
+        # Additional logical clients may be legitimate (e.g. a session
+        # participant without a GPU fd). They require independent evidence.
+        if extra:
+            blockers.append("adapter_only_clients_need_independent_evidence")
+    blockers.extend(("device_and_seat_ownership_unverified",
+                     "exhaustive_resource_inventory_unverified",
+                     "functional_continuity_unverified"))
+    return {"observed_candidates_matched": matched,
+            "observed_candidates_missing": missing,
+            "adapter_clients_without_observed_gpu_evidence": extra,
+            "blockers": tuple(blockers), "ownership_complete": False,
+            "live_activation_supported": False}
