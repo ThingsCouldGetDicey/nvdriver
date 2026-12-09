@@ -46,6 +46,21 @@ pub struct StartupPlan {
 }
 
 impl StartupPlan {
+    /// Internal construction from preflight-validated provider choices.
+    pub(super) const fn from_reviewed_choices(
+        v3: bool,
+        copy: CopySetup,
+        bar1: Bar1Setup,
+        telemetry: TelemetrySetup,
+    ) -> Self {
+        Self {
+            v3,
+            copy,
+            bar1,
+            telemetry,
+        }
+    }
+
     /// Preserve the existing family selectors exactly, including the old
     /// default for an unrecognized family. Actual admission is upstream.
     pub const fn for_existing_boot(boot: BootId, gmc: bool) -> Self {
@@ -74,7 +89,7 @@ impl StartupPlan {
     /// provider error stops immediately, returning the unchanged error to the
     /// existing boot owner; the owner performs cleanup/retention. Do not add
     /// rollback here, which would compete with that ownership.
-    pub fn execute<E>(self, mut provider: impl FnMut(Stage) -> Result<(), E>) -> Result<(), E> {
+    pub fn execute<E>(&self, mut provider: impl FnMut(Stage) -> Result<(), E>) -> Result<(), E> {
         provider(Stage::Memory {
             v3: self.v3,
             copy: self.copy,
