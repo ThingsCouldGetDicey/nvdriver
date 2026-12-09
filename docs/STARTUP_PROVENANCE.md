@@ -76,3 +76,12 @@ V3 completeness requires the catalog digest and all runlist groups, policy
 and telemetry records in addition to V2 inputs. V1/V2 remain parseable,
 but the version must be matched exactly to reviewed records. No capture
 format grants activation or substitutes for actual physical qualification.
+
+The compiled interface digest now includes the existing UVM base and extended
+route tables, per-file legacy overrides, the selected profile's UVM overlay
+and removals, and explicit compiled queue, GSP argument, GMC, high-security
+request, RM allocation, channel, RUSD and framing layout fields. The stream
+begins with a new domain marker, so earlier catalog-only fingerprints cannot
+match it. This remains a selected definition fingerprint; it does not claim
+that all firmware fields, generated control handlers, or actual runtime
+requests are covered.
