@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 from arch_gate import from_inventory
+from capture_board_reference import compare as compare_board
 from parse_startup_provenance import parse
 from qualify_composable_hardware import checked_report, qualify, HEX, COMMIT
 
@@ -57,9 +58,11 @@ def match(directory, review_ref, current_ref):
     # an explicit input from the reviewer, not learned from a live capture.
     review = checked_report(root, review_ref)
     current = checked_report(root, current_ref)
-    require(type(review.get("schema")) is int and review["schema"] == 1
+    require(type(review.get("schema")) is int and review["schema"] in (1, 2)
             and type(current.get("schema")) is int and current["schema"] == 1,
-            "schema 1 required")
+            "unsupported review or capture schema")
+    require(review["schema"] == 2 or "board_reference" not in review,
+            "board reference requires review schema 2")
     matrix = checked_report(root, review["matrix"])
     result = qualify(matrix, root)
     require(result["passes_declared_checks"] is True, "qualification matrix did not pass")
@@ -93,7 +96,18 @@ def match(directory, review_ref, current_ref):
     # Exact conservative match, not an inference of equivalence from a family
     # or release. Even a variable heap/BAR value needs review, not a wildcard.
     require(old["facts"] == new["facts"], "observed identity/topology/limits differ from reviewed capture")
-    return {"schema": 1, "observation_match": True, "candidate_commit": current["candidate_commit"],
+    board = {"board_reference_checked": False}
+    if review["schema"] == 2:
+        pinned = review["board_reference"]
+        require(pinned["host_id"] == reference["host_id"], "stock reference host differs from matrix")
+        stock = checked_report(root, pinned["report"])
+        # Both the reviewed and fresh candidate observations must satisfy
+        # the same independently pinned, caller-attested stock reference.
+        compare_board(stock, old)
+        compare_board(stock, new)
+        board = {"board_reference_checked": True, "board_reference_sha256": pinned["report"]["sha256"],
+                 "reported_limits_consistent": True}
+    return {"schema": 1, "observation_match": True, **board, "candidate_commit": current["candidate_commit"],
             "module_sha256": current["module_sha256"], "review_sha256": review_ref["sha256"],
             "matrix_sha256": review["matrix"]["sha256"], "capture_sha256": current["log"]["sha256"],
             "current_envelope_sha256": current_ref["sha256"],

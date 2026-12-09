@@ -46,3 +46,17 @@ Version 2 matches the capture format, exact required auxiliary role mask and all
 Version 3 additionally requires exact equality of the compiled RM catalog digest and all initialized runlist, policy and telemetry observations, including the presence or absence of a power-limit observation. This is conservative evidence consistency, not a complete ABI/topology/board safety qualification. A changed observed limit requires a new reviewed record.
 
 Version 4 also compares the selected FWSEC input regions, applicable generic Falcon loader, descriptor selection and observed framebuffer carveout geometry through the existing exact auxiliary and extended-field equality checks. No match authorizes activation; missing required observations remain incomplete.
+
+## Schema 2 reviewed board references
+
+Schema 1 remains observation-only and reports board_reference_checked=false.
+For the additional stock-board check, set the review record schema to 2
+and include board_reference: {"host_id": "...", "report": {"path": "...",
+"sha256": "..."}}. The capture envelope remains schema 1. The caller must
+attest that the separately acquired [stock reference](BOARD_REFERENCE.md)
+belongs to the same reviewed host and board. Both old and fresh candidate
+observations must match the stock PCI identity, thermal thresholds and
+have an active power cap inside the reported range. An unavailable
+candidate observation fails schema 2. The check remains limited to reported
+facts and never authorizes activation. VBIOS equivalence and independent
+host attestation are not established.
