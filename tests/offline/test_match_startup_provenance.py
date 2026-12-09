@@ -1,0 +1,107 @@
+"""Synthetic fixtures exercise matching logic, not physical qualification."""
+import copy
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import test_qualify_composable_hardware as matrix
+from test_startup_provenance import lines, D
+from match_startup_provenance import match
+
+class MatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        # Reuse the existing matrix fixture producer, not another gate.
+        self.matrix = matrix.MatrixTests("test_two_architectures_required")
+        self.matrix.root = self.root
+        a = self.matrix.row(0x19, 3, bdf="0000:0d:00.0")
+        a = self.matrix.modify_report(a, "first_open", lambda d: d["inventory"].update({"000a00": "19310100"}))
+        b = self.matrix.row(0x17, 2)
+        self.matrix_doc = {"schema": 1, "candidate_commit": matrix.COMMIT, "architectures": [a,b]}
+        self.review = {"schema": 1, "matrix": self.report("matrix.json", self.matrix_doc),
+                       "reference": self.envelope("reference", lines(1))}
+        self.current = self.envelope("current", [s.replace("generation=7", "generation=8") for s in lines(1)], 8)
+
+    def report(self, name, obj):
+        return self.raw(name, json.dumps(obj).encode())
+
+    def raw(self, name, data):
+        (self.root / name).write_bytes(data)
+        return {"path": name, "sha256": hashlib.sha256(data).hexdigest()}
+
+    def envelope(self, lifetime, records, generation=7):
+        return {"schema": 1, "log": self.raw(lifetime + ".log", "\n".join(records).encode()),
+                "lifetime": lifetime, "bdf": "0000:0d:00.0", "attempt": 10, "generation": generation,
+                "candidate_commit": matrix.COMMIT, "module_sha256": matrix.MODULE,
+                "host_id": "fixture-host_id", "kernel": "fixture", "firmware": "fixture-firmware"}
+
+    def run_match(self, review=None, current=None):
+        return match(self.root, self.report("review.json", self.review if review is None else review),
+                     self.report("current.json", self.current if current is None else current))
+
+    def test_match_only_never_authorizes_activation(self):
+        out = self.run_match()
+        self.assertTrue(out["observation_match"])
+        self.assertIs(out["activation_allowed"], False)
+        self.assertEqual(out["generation"], 8)
+        self.assertNotIn("DeviceScope", out)
+
+    def test_exact_metadata_and_attempt(self):
+        for key, value in (("candidate_commit","c"*40),("module_sha256","d"*64),
+                           ("host_id","other"),("kernel","other"),("firmware","other"),
+                           ("bdf","0000:0e:00.0"),("generation",7),("attempt",True)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.run_match(current=dict(self.current, **{key:value}))
+
+    def test_firmware_and_every_fact_tuple_mismatch(self):
+        records = [s.replace("generation=7", "generation=8") for s in lines(1)]
+        for i in range(1, len(records)):
+            alt = list(records)
+            if i <= 2:
+                alt[i] = alt[i].replace(D, "cd"*32)
+            else:
+                # Change the middle fact field (valid hexadecimal remains).
+                words = alt[i].rsplit(" ", 3)
+                words[2] = "1" if words[2] != "1" else "2"
+                alt[i] = " ".join(words)
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                self.run_match(current=self.envelope("changed", alt, 8))
+
+    def test_incomplete_and_replay(self):
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.run_match(current=self.envelope("incomplete", lines(1)[:-1]))
+        with self.assertRaisesRegex(ValueError, "replay"):
+            self.run_match(current=dict(self.review["reference"]))
+        with self.assertRaisesRegex(ValueError, "replay"):
+            self.run_match(current=dict(self.current, lifetime="reference"))
+
+    def test_digest_pin_and_path_escape(self):
+        ref = self.report("review.json", self.review)
+        current = self.report("current.json", self.current)
+        (self.root/"review.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            match(self.root, ref, current)
+        bad = copy.deepcopy(self.current)
+        bad["log"]["path"] = "/etc/passwd"
+        with self.assertRaisesRegex(ValueError, "relative"):
+            self.run_match(current=bad)
+
+    def test_matrix_gate_and_first_open_binding(self):
+        bad = copy.deepcopy(self.review)
+        doc = copy.deepcopy(self.matrix_doc)
+        doc["architectures"].pop()
+        bad["matrix"] = self.report("one.json", doc)
+        with self.assertRaisesRegex(ValueError, "matrix did not pass"):
+            self.run_match(review=bad)
+        doc = copy.deepcopy(self.matrix_doc)
+        doc["architectures"][0] = self.matrix.modify_report(doc["architectures"][0], "first_open",
+            lambda d: d["inventory"].update({"000a00": "19320100"}))
+        bad["matrix"] = self.report("revision.json", doc)
+        with self.assertRaisesRegex(ValueError, "revision differs"):
+            self.run_match(review=bad)
+
+if __name__ == "__main__":
+    unittest.main()
