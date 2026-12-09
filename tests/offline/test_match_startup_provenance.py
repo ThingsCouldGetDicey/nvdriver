@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import test_qualify_composable_hardware as matrix
-from test_startup_provenance import lines, lines_v2, lines_v3, D
+from test_startup_provenance import lines, lines_v2, lines_v3, lines_v4, D
 from match_startup_provenance import match
 
 class MatchTests(unittest.TestCase):
@@ -105,6 +105,22 @@ class MatchTests(unittest.TestCase):
             self.run_match(review=reviewed, current=self.envelope("missing-power", [x for x in records if "power limit" not in x], 8))
         with self.assertRaisesRegex(ValueError, "format differs"):
             self.run_match(review=reviewed, current=self.envelope("older-format", [x.replace("generation=7", "generation=8") for x in lines_v2()], 8))
+
+    def test_v4_security_and_carveout_must_match(self):
+        reviewed = dict(self.review, reference=self.envelope("review-v4", lines_v4()))
+        records = [s.replace("generation=7", "generation=8") for s in lines_v4()]
+        self.assertTrue(self.run_match(review=reviewed, current=self.envelope("new-v4", records, 8))["observation_match"])
+        for label, old, new, error in (
+            ("role=4 ", D, "ef" * 32, "auxiliary inputs differ"),
+            ("role=5 ", D, "cd" * 32, "auxiliary inputs differ"),
+            ("descriptor version", "3 100 0", "3 101 0", "topology or telemetry differs"),
+            ("carveout wpr", "e00000 0", "e01000 0", "topology or telemetry differs"),
+        ):
+            changed = [x.replace(old,new) if label in x else x for x in records]
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError,error):
+                self.run_match(review=reviewed,current=self.envelope("changed-v4",changed,8))
+        with self.assertRaisesRegex(ValueError,"format differs"):
+            self.run_match(review=reviewed,current=self.envelope("older-v3",[x.replace("generation=7","generation=8") for x in lines_v3()],8))
 
     def test_incomplete_and_replay(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):

@@ -44,3 +44,5 @@ See [startup capture](STARTUP_PROVENANCE.md) and [qualification matrix](COMPOSAB
 Version 2 matches the capture format, exact required auxiliary role mask and all auxiliary input sources, sizes and SHA-256 digests. A V1-to-V2 or V2-to-V1 comparison requires a new reviewed capture. Matching V1 remains limited to its original observations, never authorizes activation, and does not establish auxiliary compatibility.
 
 Version 3 additionally requires exact equality of the compiled RM catalog digest and all initialized runlist, policy and telemetry observations, including the presence or absence of a power-limit observation. This is conservative evidence consistency, not a complete ABI/topology/board safety qualification. A changed observed limit requires a new reviewed record.
+
+Version 4 also compares the selected FWSEC input regions, applicable generic Falcon loader, descriptor selection and observed framebuffer carveout geometry through the existing exact auxiliary and extended-field equality checks. No match authorizes activation; missing required observations remain incomplete.
