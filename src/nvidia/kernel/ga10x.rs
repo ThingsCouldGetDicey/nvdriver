@@ -1524,6 +1524,8 @@ impl Ga10xGpu {
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
         }
+        // GSP boot succeeded and the existing owner has obtained these facts.
+        unsafe { (*self.gsp).observe_startup(&pci, &info) };
         use nv_rs_core::gpu::gsp_runtime_plan::{Bar1Setup, CopySetup, Stage, StartupPlan, TelemetrySetup};
         let plan = StartupPlan::for_existing_boot(self.boot_id(), self.gmc());
         plan.execute(|stage| {
