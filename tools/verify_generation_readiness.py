@@ -18,18 +18,25 @@ use nv_rs_core::{
     gpu::{
         bringup::ExecutedStatus,
         capability_contract::{Activation, Capability, Qualification},
-        chip_arch::BootId,
+        chip_arch::{ArchFamily, BootId, primary_classes},
+        display::{DisplayLayout, DisplayProfile, MediaEngineProfile, MediaLayout},
+        gsp_image::{FirmwareContainer, FirmwareFiles, GspFwRelease},
+        multi_gpu::{nvlink_protocol_line_rate_mbps, nvlink_uvm_type},
+        nvlink::{NvlinkProfile, NvlinkVersion, encode_caps, CAPS_PARAMS_BYTES},
         class_list_gmc::{admitted_class_db, class_list, local_class_db, Eng, Engines, ReportedEngine, LOCAL_CLASS_CHIPS},
         component_manifest::{BindError, BoundPlan, Candidate, DeviceScope, Firmware, Implementation, Manifest, Policy},
         engine_set::{Binding, Bodies, Callback, Class, Construction, Dispatcher, EngineSet, List, Order, Slot},
         gv100::load::access::PciAddress,
     },
+    mmu::vram::{VramSizing, read_vram_bytes},
     profile::{ChipClasses, PROFILES},
+    uvm::interface_abi::{UvmClassProfile, UvmLinkType},
 };
 include!("contracts.rs");
 
 #[derive(Default)]
-struct Context { ready: bool, callbacks: usize }
+struct Context { selected: u32, callbacks: usize }
+const ALL_REUSED: u32 = 0b111111;
 type Provider = fn(&mut Context);
 
 struct Evidence(bool);
@@ -48,9 +55,53 @@ impl Bodies for SimulatedBodies {
     fn is_present(&mut self, _: &Callback) -> Result<bool, NvStatus> { Err(NvStatus::NOT_SUPPORTED) }
     fn gpu_slot_128(&mut self, _: u32) -> Result<bool, NvStatus> { Ok(true) }
 }
-fn memory(ctx: &mut Context) { assert!(!ctx.ready); ctx.ready = true; }
+fn memory(ctx: &mut Context) {
+    let mut reads = Vec::new();
+    let size = read_vram_bytes(VramSizing::FbSizeMbWithGa100Fallback, |r| {
+        reads.push(r);
+        (r == 0x1183a4).then_some(4096)
+    });
+    assert_eq!(size, Some(4u64 << 30));
+    assert_eq!(reads, [0x1183a4]);
+    ctx.selected |= 1;
+}
+fn firmware(ctx: &mut Context) {
+    let f = FirmwareFiles::for_container(FirmwareContainer::Ga10x, GspFwRelease::V620_73_04);
+    assert_eq!(f.image, "nvidia/620.73.04/gsp_ga10x.bin");
+    assert_eq!(f.image_cstr.last(), Some(&0));
+    assert_eq!(f.ucodes_cstr, Some(&b"nvidia/620.73.04/ucodes_ga10x.bin\0"[..]));
+    ctx.selected |= 2;
+}
+fn compute(ctx: &mut Context) {
+    let p = UvmClassProfile::from_primary(primary_classes(ArchFamily::Ada, 2), None, 1);
+    assert_eq!(p.as_tuple(), (0xc56f, 0xc7b5, 0xc9c0, 1));
+    ctx.selected |= 4;
+}
+fn display(ctx: &mut Context) {
+    // The representative family labels here belong to the existing
+    // metadata fixtures, not to the prospective device's BootId.
+    let p = DisplayProfile::for_layout(ArchFamily::Ampere, DisplayLayout::NvC670);
+    assert_eq!(p.disp_class, 0xc670);
+    assert_eq!(p.max_windows, 8);
+    ctx.selected |= 8;
+}
+fn media(ctx: &mut Context) {
+    let p = MediaEngineProfile::for_layout(ArchFamily::Turing, MediaLayout::Tu10x);
+    assert_eq!(p.nvdec_class, 0xc4b0);
+    assert_eq!(p.nvenc_class, Some(0xc4b7));
+    ctx.selected |= 16;
+}
+fn interconnect(ctx: &mut Context) {
+    let p = NvlinkProfile::for_protocol(NvlinkVersion::V3_1, 3, false).unwrap();
+    assert_eq!(nvlink_uvm_type(p.version), UvmLinkType::NvLink3);
+    assert_eq!(nvlink_protocol_line_rate_mbps(p.version, 3), 75_000);
+    let mut out = [0; CAPS_PARAMS_BYTES];
+    assert_eq!(encode_caps(p, 0, 0, &mut out), NvStatus::OK);
+    assert_eq!(&out[8..], &[0; CAPS_PARAMS_BYTES - 8]);
+    ctx.selected |= 32;
+}
 fn extension(ctx: &mut Context) {
-    assert!(ctx.ready);
+    assert_eq!(ctx.selected, ALL_REUSED);
     static ROWS: [(u32, Eng); 2] = [(0xf001, Eng::Gpu), (0xf002, Eng::Reported(ReportedEngine::Caps(80)))];
     let identity = BootId::decode(0, TARGET_BOOT42);
     let rows = [ChipClasses { name: "synthetic", chip_id: identity.chip_id, classes: &ROWS }];
@@ -90,7 +141,7 @@ fn main() {
         firmware: Firmware::VerifiedNoFirmware,
         topology_digest: [1; 32], board_limits_digest: [2; 32],
     };
-    assert_eq!(CONTRACTS.len(), 2);
+    assert_eq!(CONTRACTS.len(), 7);
     let candidates = CONTRACTS.iter().map(|c| Candidate {
         scope, contract: *c,
         capability: Capability::Compatible { activation: Activation::Disabled, qualification: Qualification::Offline },
@@ -98,10 +149,20 @@ fn main() {
     let m = Manifest::new(scope, &candidates).unwrap();
     let memory_provider: Provider = memory;
     let extension_provider: Provider = extension;
+    let firmware_provider: Provider = firmware;
+    let compute_provider: Provider = compute;
+    let display_provider: Provider = display;
+    let media_provider: Provider = media;
+    let interconnect_provider: Provider = interconnect;
     let providers = ORDER.iter().map(|r| Implementation {
         scope, requirement: *r,
         provider: match r.component.kind {
             ComponentKind::Memory => &memory_provider,
+            ComponentKind::Firmware => &firmware_provider,
+            ComponentKind::Compute => &compute_provider,
+            ComponentKind::Display => &display_provider,
+            ComponentKind::Media => &media_provider,
+            ComponentKind::Interconnect => &interconnect_provider,
             ComponentKind::Extension { namespace: 1, kind: 42 } => &extension_provider,
             _ => panic!("unexpected synthetic contract"),
         }
@@ -110,6 +171,7 @@ fn main() {
     let mut ctx = Context::default();
     for r in b.order(scope).unwrap() { b.provider(scope, *r).unwrap()(&mut ctx); }
     assert_eq!(ctx.callbacks, 4);
+    assert_eq!(ctx.selected, ALL_REUSED);
     let stale = DeviceScope { generation: NonZeroU64::new(2).unwrap(), ..scope };
     assert_eq!(b.provider(stale, ORDER[0]), Err(BindError::ForeignScope));
     assert!(BoundPlan::new(&m, scope, ORDER, ORDER, Policy::PhysicallyQualified, &providers).is_err());
@@ -126,7 +188,7 @@ fn main() {
             }
         }
     }
-    println!("generated contracts={}, simulated lifecycle callbacks={}, unchanged historical route selections={}", CONTRACTS.len(), ctx.callbacks, baseline_cases);
+    println!("generated contracts={}, reused subsystem selectors={}, simulated lifecycle callbacks={}, unchanged historical route selections={}", CONTRACTS.len(), ctx.selected.count_ones(), ctx.callbacks, baseline_cases);
 }
 '''
 
@@ -150,15 +212,16 @@ def main():
         if generation.check(root, plan)["decisions"]["unknown"] != 11:
             raise RuntimeError("observation unexpectedly promoted unknown components")
         ref = plan["class_observation"]["evidence"]
+        reused = ("memory", "firmware", "compute", "display", "media", "interconnect")
         for c in plan["components"]:
-            if c["kind"] == "memory":
+            if c["kind"] in reused:
                 c.update(decision="reuse", interface=[1, 0], reference_interface=[1, 0],
                          evidence=[ref], note="Synthetic provider reuse, not physical evidence")
             else:
                 c.update(decision="absent", evidence=[ref], note="Not part of this deliberately minimal synthetic fixture")
         plan["components"].append(dict(kind="extension:1:42", instance=0, decision="new",
              interface=[1, 0], evidence=[ref], note="Synthetic provider, not real engine semantics",
-             requires=[dict(kind="memory", instance=0, interface=[1, 0])]))
+             requires=[dict(kind=kind, instance=0, interface=[1, 0]) for kind in reused]))
         rendered = generation.render(root, plan)
         (p / "src").mkdir()
         (p / "src/contracts.rs").write_text(rendered)
