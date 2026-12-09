@@ -89,6 +89,28 @@ the active production GPU or bypass AGENTS.md hardware rules.
   fd or a loadable kernel module. The counter is not a GPU fence ABI.
   No physical ownership or activation is authorized.
   Run independently: `rustc --edition 2021 --test tools/live_upgrade_frontend_model.rs -o /path/on/test-storage/frontend-model && /path/on/test-storage/frontend-model`.
+- `tools/live_upgrade_process_model.rs`: disposable, single-client Rust
+  process experiment. The frontend keeps its original client pipes open
+  and uses a private Unix socketpair to each separately spawned worker.
+  Two separately compiled variants use different in-memory representations
+  of one logical buffer. A fixed-size protocol version handshake, bounded
+  worker reply deadline and snapshot/restore/readback check precede commit.
+  The old worker stays available until the candidate passes; a failed
+  candidate is reaped. The test controller exercises exit during restore,
+  corrupted state, a missing reply, incompatible protocol and wrong worker
+  identity. Loss of the active backend poisons the frontend, prohibiting
+  blind replay or stale rollback. This is serialized userspace IPC with one
+  scalar buffer and completion counter, not a persistent kernel frontend,
+  actual GPU memory or fence migration, concurrent admission, an authenticated
+  external service, or durable recovery after frontend death. Candidate
+  binaries are trusted explicit test fixtures; fault commands are not a
+  production interface. No physical display or client continuity is claimed.
+  Run on disposable test storage:
+  ```sh
+  rustc --edition 2021 -D warnings tools/live_upgrade_process_model.rs -o /path/on/test-storage/worker1
+  rustc --edition 2021 -D warnings --cfg backend_v2 tools/live_upgrade_process_model.rs -o /path/on/test-storage/worker2
+  python3 -B tools/test_live_upgrade_process_model.py /path/on/test-storage/worker1 /path/on/test-storage/worker2
+  ```
 - `tools/live_upgrade_transaction.py`: strict transition and evidence gates.
 - `tools/live_upgrade_journal.py`: exclusive journal creation, SQLite rollback
   journal and EXTRA synchronous commit (including rollback-journal unlink
