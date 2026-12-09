@@ -37,6 +37,16 @@ class BuildReceiptTests(unittest.TestCase):
     def capture(self):
         return capture(self.repo,self.root,self.commit,"fixture",self.names)
 
+    def test_digest_streaming_without_python311_helper(self):
+        import hashlib
+        from unittest.mock import patch
+        from capture_build_receipt import digest
+        data = bytes(range(256)) * 10001
+        path = self.root / "large"
+        path.write_bytes(data)
+        with patch.object(hashlib, "file_digest", None, create=True):
+            self.assertEqual(digest(path), hashlib.sha256(data).hexdigest())
+
     def test_clean_source_and_pinned_binaries(self):
         receipt = self.capture()
         validate(receipt,self.root,self.commit,self.audit["module_sha256"],"fixture")
