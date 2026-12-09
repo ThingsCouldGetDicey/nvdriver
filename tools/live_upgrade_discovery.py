@@ -155,19 +155,71 @@ def gpu_device_numbers(sysroot, root):
                      "unresolved_observations": unresolved}
 
 
+# /proc/PID/maps reports the backing filesystem device number, not the
+# character device rdev. Never compare its device column to GPU major/minor.
+MAP_ROW = re.compile(r"([0-9a-fA-F]+)-([0-9a-fA-F]+) [r-][w-][x-][ps] "
+                     r"[0-9a-fA-F]+ [0-9a-fA-F]+:[0-9a-fA-F]+ [0-9]+(?:[ \t]+(.*))?")
+GPU_MAP = re.compile(r"/dev/(?:dri/(?:card[0-9]+|renderD[0-9]+)|"
+                     r"nvidia(?:[0-9]+|ctl|-uvm(?:-tools)?|-modeset|-rs(?:-[A-Za-z0-9_-]+)?|"
+                     r"-caps/nvidia-cap[0-9]+))")
+
+
+def mapping_observations(process):
+    """Count path-based mapping hints, never return addresses or paths.
+
+    A missing/inaccessible maps file is not an empty mapping list. Preserve
+    observations made before a read failure, but report incomplete visibility.
+    Aliased or anonymous device mappings may remain invisible.
+    """
+    gpu = dmabuf = malformed = 0
+    visibility = "visible"
+    try:
+        with (process / "maps").open(encoding="utf-8", errors="surrogateescape") as stream:
+            for line in stream:
+                row = MAP_ROW.fullmatch(line.rstrip("\n"))
+                if row is None or int(row[1], 16) >= int(row[2], 16):
+                    malformed += 1
+                    continue
+                target = (row[3] or "").removesuffix(" (deleted)")
+                if GPU_MAP.fullmatch(target):
+                    gpu += 1
+                elif target == "/dmabuf" or target.startswith("/dmabuf:"):
+                    dmabuf += 1
+    except FileNotFoundError:
+        visibility = "missing"
+    except OSError:
+        visibility = "inaccessible"
+    return gpu, dmabuf, malformed, visibility
+
+
 def client_inventory(proc, device_numbers=frozenset()):
     processes, state = entries(proc)
     examined = inaccessible = vanished = holders = gpu_fds = dmabuf_fds = 0
     alias_fds = alias_stat_unavailable = 0
+    mapped = gpu_maps = dmabuf_maps = union = mapping_only = 0
+    maps_visible = maps_missing = maps_inaccessible = maps_malformed = 0
     for process in processes:
         if not process.name.isascii() or not process.name.isdecimal():
             continue
+        # A mapping can keep an object alive after the descriptor is closed.
+        # Observe maps independently, even when the fd directory is unavailable.
+        g, d, bad, map_visibility = mapping_observations(process)
+        gpu_maps += g
+        dmabuf_maps += d
+        maps_malformed += bad
+        maps_visible += int(map_visibility == "visible")
+        maps_missing += int(map_visibility == "missing")
+        maps_inaccessible += int(map_visibility == "inaccessible")
+        has_map = bool(g or d)
+        mapped += int(has_map)
         descriptors, visibility = entries(process / "fd")
         if visibility != "visible":
             if visibility == "missing":
                 vanished += 1
             else:
                 inaccessible += 1
+            union += int(has_map)
+            mapping_only += int(has_map)
             continue
         examined += 1
         matched = False
@@ -201,14 +253,27 @@ def client_inventory(proc, device_numbers=frozenset()):
                     gpu_fds += 1
                     alias_fds += 1
         holders += int(matched)
-    # No process names, command lines, fd paths, or identifiers are emitted.
-    # Bind-mount aliases, namespaces, VMAs, leases and hidden clients may be
-    # invisible. Even a completely readable /proc is not proof of quiescence.
+        union += int(matched or has_map)
+        mapping_only += int(has_map and not matched)
+    # No process names, command lines, fd paths, addresses or identifiers
+    # are emitted. The union counts observed candidates, not verified owners.
+    # Mapping-only means no observed candidate fd, not proof of no fd.
+    # Aliases, anonymous mappings, namespaces, leases and hidden clients may
+    # remain invisible. A completely readable /proc is not proof of quiescence.
     return {"visibility": state, "processes_examined": examined,
             "inaccessible_observations": inaccessible, "vanished_observations": vanished,
             "candidate_holder_processes": holders, "candidate_gpu_fds": gpu_fds,
             "candidate_dmabuf_fds": dmabuf_fds, "candidate_device_alias_fds": alias_fds,
             "alias_stat_unavailable": alias_stat_unavailable,
+            "candidate_mapped_processes": mapped,
+            "candidate_gpu_mappings": gpu_maps,
+            "candidate_dmabuf_mappings": dmabuf_maps,
+            "candidate_fd_or_mapping_processes": union,
+            "mapping_only_candidate_processes": mapping_only,
+            "mapping_visible_observations": maps_visible,
+            "mapping_missing_observations": maps_missing,
+            "mapping_inaccessible_observations": maps_inaccessible,
+            "mapping_malformed_rows": maps_malformed,
             "all_clients_accounted_for": False}
 
 

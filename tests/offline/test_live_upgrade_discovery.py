@@ -81,6 +81,46 @@ class DiscoveryTests(unittest.TestCase):
         self.assertFalse(r["all_clients_accounted_for"])
         self.assertNotIn("/home/user/private", str(r))
 
+    def test_gpu_mappings_without_open_gpu_descriptors(self):
+        self.link("proc/22/fd/1", "/dev/null")
+        self.put("proc/22/maps",
+                 "1000-2000 rw-s 00000000 00:06 1 /dev/nvidia0 (deleted)\n"
+                 "2000-3000 rw-s 00000000 00:06 2 /dev/dri/renderD128\n"
+                 "3000-4000 rw-s 00000000 00:06 3 /dmabuf\n"
+                 "4000-5000 r--p 00000000 08:01 4 /home/user/private file\n")
+        self.link("proc/33/fd/2", "/dev/nvidiactl")
+        self.put("proc/33/maps", "1000-2000 rw-s 00000000 00:06 1 /dev/nvidia0\n")
+        self.put("proc/44/maps", "1000-2000 rw-s 00000000 00:06 1 /dev/nvidia0\n")
+        r = self.report()["clients"]
+        self.assertEqual(r["candidate_holder_processes"], 1)
+        self.assertEqual(r["candidate_mapped_processes"], 3)
+        self.assertEqual(r["candidate_gpu_mappings"], 4)
+        self.assertEqual(r["candidate_dmabuf_mappings"], 1)
+        self.assertEqual(r["candidate_fd_or_mapping_processes"], 3)
+        self.assertEqual(r["mapping_only_candidate_processes"], 2)
+        self.assertFalse(r["all_clients_accounted_for"])
+        self.assertNotIn("private file", str(r))
+        self.assertNotIn("1000-2000", str(r))
+
+    def test_mapping_visibility_and_malformed_records(self):
+        self.link("proc/22/fd/1", "/dev/null")
+        self.put("proc/22/maps", "malformed row\n1000-2000 rw-s 00000000 00:06 1 /dev/nvidia0\n")
+        self.link("proc/33/fd/1", "/dev/null")
+        self.put("proc/33/maps", "1000-2000 rw-p 00000000 00:00 0\n")
+        self.link("proc/44/fd/1", "/dev/null")
+        original = Path.open
+        def open_file(path, *args, **kwargs):
+            if path == self.proc / "33/maps":
+                raise PermissionError("fixture inaccessible")
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "open", open_file):
+            r = self.report()["clients"]
+        self.assertEqual(r["mapping_inaccessible_observations"], 1)
+        self.assertEqual(r["mapping_missing_observations"], 1)
+        self.assertEqual(r["mapping_malformed_rows"], 1)
+        self.assertEqual(r["candidate_gpu_mappings"], 1)
+        self.assertFalse(r["all_clients_accounted_for"])
+
     def test_inaccessible_and_vanished_visibility_not_success(self):
         (self.proc / "2").mkdir()
         (self.proc / "3/fd").mkdir(parents=True)

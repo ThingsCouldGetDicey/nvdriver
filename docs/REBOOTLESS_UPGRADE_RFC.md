@@ -101,9 +101,15 @@ the active production GPU or bypass AGENTS.md hardware rules.
   DRM node and connector ownership, and candidate GPU/DMA-BUF descriptors.
   Match known character-device major/minor identities for visible descriptors
   at alternate paths using metadata only (no GPU opens or ioctls). Missing
-  or inaccessible observations are not evidence of zero references. Neither
-  path nor device-number matching can establish all mappings, leases,
-  namespaces, open-file descriptions or GPU clients. The output never grants
+  or inaccessible observations are not evidence of zero references. The
+  read-only process maps scan adds candidate GPU/DMA-BUF-backed mappings,
+  including processes with no observed GPU descriptor; counts are deduplicated
+  across descriptors and mappings. Mapping-only is not proof that no descriptor
+  exists. Missing, inaccessible and malformed map observations are reported
+  separately. Paths and virtual addresses are not emitted. The maps device
+  column identifies the backing filesystem, not a character device's rdev.
+  Path hints cannot establish alias/anonymous mappings, leases, namespaces,
+  open-file descriptions or all GPU clients. The output never grants
   activation eligibility.
 - `tools/live_upgrade_module_plan.py`: inspect staged module metadata using
   the real read-only kmod modinfo command, rechecking artifact identity
