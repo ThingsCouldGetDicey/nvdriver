@@ -104,6 +104,7 @@ pub mod gsp_clk_offset;
 pub mod gsp_gmc;
 pub mod gsp_image;
 pub mod gsp_pointer_controls;
+pub mod gsp_reviewed_startup;
 pub mod gsp_rpc;
 pub mod gsp_rpc_codec;
 pub mod gsp_runtime_plan;
