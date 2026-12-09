@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import test_qualify_composable_hardware as matrix
-from test_startup_provenance import lines, lines_v2, D
+from test_startup_provenance import lines, lines_v2, lines_v3, D
 from match_startup_provenance import match
 
 class MatchTests(unittest.TestCase):
@@ -86,6 +86,25 @@ class MatchTests(unittest.TestCase):
         fmc = [s.replace("generation=7", "generation=8") for s in lines_v2(True)]
         with self.assertRaisesRegex(ValueError, "auxiliary inputs differ"):
             self.run_match(review=reviewed, current=self.envelope("different-roles", fmc, 8))
+
+    def test_catalog_and_extended_topology_must_match(self):
+        reviewed = dict(self.review, reference=self.envelope("review-v3", lines_v3()))
+        records = [s.replace("generation=7", "generation=8") for s in lines_v3()]
+        self.assertTrue(self.run_match(review=reviewed, current=self.envelope("new-v3", records, 8))["observation_match"])
+        for label, old, new, error in (
+            ("catalog attempt", D, "ef" * 32, "catalog differs"),
+            ("first engine, valid mask, values) a 38", "38 1 2", "38 1 3", "topology or telemetry differs"),
+            ("stubbed ce", "a 0 1 0", "a 1 1 0", "topology or telemetry differs"),
+            ("slowdown c", "a 3 55 64", "a 3 56 64", "topology or telemetry differs"),
+            ("power limit", "34750", "34751", "topology or telemetry differs"),
+        ):
+            changed = [x.replace(old, new) if label in x else x for x in records]
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, error):
+                self.run_match(review=reviewed, current=self.envelope("changed-v3", changed, 8))
+        with self.assertRaisesRegex(ValueError, "topology or telemetry differs"):
+            self.run_match(review=reviewed, current=self.envelope("missing-power", [x for x in records if "power limit" not in x], 8))
+        with self.assertRaisesRegex(ValueError, "format differs"):
+            self.run_match(review=reviewed, current=self.envelope("older-format", [x.replace("generation=7", "generation=8") for x in lines_v2()], 8))
 
     def test_incomplete_and_replay(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):

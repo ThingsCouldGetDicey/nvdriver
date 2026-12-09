@@ -88,7 +88,7 @@ u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation)
     if (!attempt)
         return 0;
     dev_info(nv_rs_pci_device(pci),
-             "provenance v2 begin attempt=%llu generation=%llu\n",
+             "provenance v3 begin attempt=%llu generation=%llu\n",
              (unsigned long long)attempt, (unsigned long long)generation);
     return attempt;
 }
@@ -136,11 +136,11 @@ void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
     error = provenance_hash(fw->data, fw->size, digest);
     if (error) {
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v2 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
+                 "provenance v3 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
                  (unsigned long long)attempt, role, (int)version_len, version, fw->size, error);
     } else {
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v2 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
+                 "provenance v3 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
                  (unsigned long long)attempt, role, (int)version_len, version, fw->size, 32, digest);
     }
 }
@@ -158,12 +158,92 @@ void nv_rs_provenance_aux(struct nv_rs_pci *pci, u64 attempt, u32 role,
     error = provenance_hash(data, size, digest);
     if (error)
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v2 auxiliary attempt=%llu role=%u source=%u size=%zu digest_error=%d\n",
+                 "provenance v3 auxiliary attempt=%llu role=%u source=%u size=%zu digest_error=%d\n",
                  (unsigned long long)attempt, role, source, size, error);
     else
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v2 auxiliary attempt=%llu role=%u source=%u size=%zu sha256=%*phN\n",
+                 "provenance v3 auxiliary attempt=%llu role=%u source=%u size=%zu sha256=%*phN\n",
                  (unsigned long long)attempt, role, source, size, 32, digest);
+}
+
+/* A short-lived diagnostic streaming SHA-256 context. The Rust caller
+ * always ends a successful begin, including after an update error. */
+struct provenance_catalog {
+    struct crypto_shash *tfm;
+    struct shash_desc *desc;
+    int error;
+};
+
+static void provenance_catalog_result(struct nv_rs_pci *pci, u64 attempt,
+                                      int error, const u8 *digest)
+{
+    if (error)
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v3 catalog attempt=%llu digest_error=%d\n",
+                 (unsigned long long)attempt, error);
+    else
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v3 catalog attempt=%llu sha256=%*phN\n",
+                 (unsigned long long)attempt, 32, digest);
+}
+
+void *nv_rs_provenance_catalog_begin(struct nv_rs_pci *pci, u64 attempt)
+{
+    int error = -EOPNOTSUPP;
+    if (!attempt || !pci)
+        return NULL;
+#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
+    struct provenance_catalog *c = kzalloc(sizeof(*c), GFP_KERNEL);
+    if (!c) {
+        error = -ENOMEM;
+    } else {
+        c->tfm = crypto_alloc_shash("sha256", 0, 0);
+        if (IS_ERR(c->tfm)) {
+            error = PTR_ERR(c->tfm);
+        } else {
+            c->desc = kmalloc(sizeof(*c->desc) + crypto_shash_descsize(c->tfm), GFP_KERNEL);
+            if (!c->desc) {
+                error = -ENOMEM;
+            } else {
+                c->desc->tfm = c->tfm;
+                error = crypto_shash_init(c->desc);
+                if (!error)
+                    return c;
+                kfree(c->desc);
+            }
+            crypto_free_shash(c->tfm);
+        }
+        kfree(c);
+    }
+#endif
+    provenance_catalog_result(pci, attempt, error, NULL);
+    return NULL;
+}
+
+void nv_rs_provenance_catalog_update(void *handle, const u8 *data, size_t size)
+{
+#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
+    struct provenance_catalog *c = handle;
+    if (c && !c->error && size)
+        c->error = size > UINT_MAX ? -EOVERFLOW :
+            crypto_shash_update(c->desc, data, (unsigned int)size);
+#endif
+}
+
+void nv_rs_provenance_catalog_end(struct nv_rs_pci *pci, u64 attempt, void *handle)
+{
+#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
+    struct provenance_catalog *c = handle;
+    u8 digest[32];
+    if (!c)
+        return;
+    if (!c->error)
+        c->error = crypto_shash_final(c->desc, digest);
+    provenance_catalog_result(pci, attempt, c->error, digest);
+    kfree(c->desc);
+    crypto_free_shash(c->tfm);
+    kfree(c);
+#endif
 }
 
 static bool open_trace;
