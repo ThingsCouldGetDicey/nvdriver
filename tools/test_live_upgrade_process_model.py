@@ -16,6 +16,7 @@ REPLY = struct.Struct("<5Q")
 class Connection:
     def __init__(self, candidate=None):
         first, second = WORKERS
+        self.owner_pid = os.getpid()
         self.quarantined = False
         self.expected_failure = False
         self.child = subprocess.Popen(
@@ -24,26 +25,36 @@ class Connection:
             bufsize=0,
         )
 
+    def require_owner(self):
+        if os.getpid() != self.owner_pid:
+            raise RuntimeError("raw transport belongs to supervisor")
+
     def call(self, op, handle=1, value=0, fault=0):
+        self.require_owner()
         if self.quarantined:
             raise RuntimeError("fixture transport quarantined")
-        packet = REQUEST.pack(op, handle, value, fault)
-        if self.child.stdin.write(packet) != len(packet):
+        try:
+            packet = REQUEST.pack(op, handle, value, fault)
+            if self.child.stdin.write(packet) != len(packet):
+                self.quarantined = True
+                raise OSError("partial fixture request")
+            deadline = time.monotonic() + 8
+            data = bytearray()
+            while len(data) < REPLY.size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([self.child.stdout], [], [], remaining)[0]:
+                    raise TimeoutError("frontend reply deadline")
+                part = os.read(self.child.stdout.fileno(), REPLY.size - len(data))
+                if not part:
+                    raise EOFError("frontend connection closed")
+                data.extend(part)
+            return REPLY.unpack(data)
+        except BaseException:
             self.quarantined = True
-            raise OSError("partial fixture request")
-        deadline = time.monotonic() + 8
-        data = bytearray()
-        while len(data) < REPLY.size:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([self.child.stdout], [], [], remaining)[0]:
-                raise TimeoutError("frontend reply deadline")
-            part = os.read(self.child.stdout.fileno(), REPLY.size - len(data))
-            if not part:
-                raise EOFError("frontend connection closed")
-            data.extend(part)
-        return REPLY.unpack(data)
+            raise
 
     def close(self):
+        self.require_owner()
         self.child.stdin.close()
         try:
             self.child.wait(timeout=8)

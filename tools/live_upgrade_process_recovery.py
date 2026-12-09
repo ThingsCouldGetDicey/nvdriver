@@ -1,7 +1,8 @@
 """Durable intent/reconciliation for the disposable scalar IPC model only.
 
 The supervisor retains exclusive ownership of the original client transport,
-and lends it to one coordinator at a time. A lost frontend or an ambiguous
+and performs every request/reply itself. Coordinators use a separate broker.
+A lost frontend or an ambiguous
 in-flight frame requires recovery; this code never sends a switch on reopen.
 Records are exclusive, synced files in a private trusted directory. Partial
 or inconsistent records fail closed. No kernel or live driver operations.
@@ -47,12 +48,14 @@ def identity(pid):
 
 
 def transport_identity(connection):
+    connection.require_owner()
     return [[info.st_dev, info.st_ino] for info in
             (os.fstat(connection.child.stdin.fileno()), os.fstat(connection.child.stdout.fileno()))]
 
 
 def observe(connection):
     """Fresh read-only RPC with independently checked process/exe identities."""
+    connection.require_owner()
     boot = observed_boot_id(PROC)
     frontend = identity(connection.child.pid)
     reply = connection.call(1)
@@ -233,6 +236,7 @@ class SwitchJournal:
             os.close(directory)
 
     def begin(self, connection, target):
+        connection.require_owner()
         before = observe(connection)
         if before["reply"][1] != 1:
             raise ValueError("expected original backend")
@@ -243,6 +247,7 @@ class SwitchJournal:
                                "before": before, "target_sha256": target_hash})
 
     def dispatch(self, connection, fault=0, *, stop_after_send=False):
+        connection.require_owner()
         records, _ = self.load()
         if tuple(records) != ("intent",) or observe(connection) != records["intent"]["before"]:
             raise ValueError("stale intent or unexpected connection")
@@ -251,6 +256,7 @@ class SwitchJournal:
             # Fixture injection only: request sent, reply not drained.
             from test_live_upgrade_process_model import REQUEST
             packet = REQUEST.pack(3, 2, 0, fault)
+            connection.quarantined = True
             if connection.child.stdin.write(packet) != len(packet):
                 raise OSError("partial fixture request")
             return
@@ -259,6 +265,7 @@ class SwitchJournal:
 
     def reconcile(self, connection):
         """Never dispatch a mutation. Only a clean, retained pipe may be read."""
+        connection.require_owner()
         try:
             records, _ = self.load()
             if "intent" not in records:

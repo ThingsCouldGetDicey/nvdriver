@@ -116,15 +116,16 @@ the active production GPU or bypass AGENTS.md hardware rules.
 - `tools/live_upgrade_process_recovery.py`: separate durable single-switch
   experiment for the scalar IPC model, not a live upgrade adapter or a
   replacement for the general SQLite transaction journal. A single-threaded
-  supervisor retains the original client pipes and lends exclusive access
-  to one forked coordinator. Exclusive, hash-linked records in a trusted
+  supervisor exclusively owns and drains the original client pipes;
+  a coordinator never receives raw transport ownership. Exclusive,
+  hash-linked records in a trusted
   private directory are synced before dispatch and after the entire reply
   is consumed. Reopen never sends a mutating request. A fresh readback
   verifies boot, frontend process lifetime, pipe identities, active worker
   process lifetime/executable SHA-256 and scalar state against the intent
-  and the drained reply. An interrupted in-flight request cannot establish
-  a clean frame boundary; it quarantines the fixture transport rather than
-  guessing or reading a possibly stale reply. Terminal records are
+  and the drained reply. If the supervisor itself loses the frame boundary
+  (including a failed observation RPC), it quarantines the fixture transport
+  rather than guessing or reading a possibly stale reply. Terminal records are
   historical observations, not permission to operate a new connection.
   Abrupt coordinator exit tests demonstrate both original and candidate
   verification; frontend or active worker loss, inconsistent records and
@@ -133,6 +134,23 @@ the active production GPU or bypass AGENTS.md hardware rules.
   continuity, or qualify power-loss durability. Run the dedicated
   `tools/test_live_upgrade_process_recovery.py` with the two compiled
   workers and an existing trusted test-storage directory.
+- `tools/live_upgrade_process_broker.py`: a single-threaded supervisor-owned
+  correlated request experiment. Trusted forked coordinators close their
+  inherited copies of the raw pipes and use private Unix packet sockets.
+  Each request has an explicit ID; the supervisor completes and drains every
+  observation and switch RPC independently of response delivery. Bounded,
+  immutable in-memory receipts allow status lookup and identical-request
+  deduplication; conflicting IDs and a full ledger are rejected without
+  eviction or replay. The durable single-switch journal prevents redispatch
+  even if the in-memory broker is replaced. Historical receipts do not prove
+  current backend health. A fresh broker cannot recover old request IDs;
+  it must reconcile the journal. Tests kill a disposable coordinator after
+  the observation or switch request is sent and before its reply is drained,
+  then verify the exact correlated result and subsequent client operations.
+  The supervisor must survive; lost raw transport, supervisor or frontend
+  death remain unresolved. No authenticated public interface, multi-client
+  admission, power-loss guarantee, GPU migration or kernel continuity is
+  established. Fault commands are fixture-only.
 - `tools/live_upgrade_transaction.py`: strict transition and evidence gates.
 - `tools/live_upgrade_journal.py`: exclusive journal creation, SQLite rollback
   journal and EXTRA synchronous commit (including rollback-journal unlink
@@ -227,8 +245,11 @@ the active production GPU or bypass AGENTS.md hardware rules.
   session, PID namespace, PID, process start tick), resource owners, stable
   logical IDs, kinds and state digests. Reject incomplete inventories,
   duplicate identities, recycled PIDs and unexpected/missing/changed
-  resources. The contract describes cooperating adapters and synthetic
-  fixtures, not a way to read arbitrary GPU contexts. Restoration also
+  resources relative to the supplied baseline. A true completeness flag
+  does not independently establish exhaustive client or resource enumeration;
+  cooperating adapters must prove baseline completeness independently.
+  The contract describes synthetic fixtures, not a way to read arbitrary
+  GPU contexts. Restoration also
   requires independent functional continuity evidence, not just equal hashes.
 - `tools/live_upgrade_simulation.py`: bind the old and new selected-artifact
   manifests to a journal, verify both identities before the simulated
@@ -236,7 +257,9 @@ the active production GPU or bypass AGENTS.md hardware rules.
   before simulated effects, refuses to restart a nonfresh transaction, and
   records rollback only from independent synthetic observation. A version-1
   unbound journal and version-2 generation-only journal remain readable
-  but are rejected by the session-bound simulator. Version 3 additionally
+  but are rejected by the session-bound simulator. The current version-5
+  transaction-bound reconciliation also rejects versions 1–4, which lack
+  the required transaction identity. Version 3 additionally
   binds a digest of the expected client/resource inventory, checked before
   quiescence and before recording restored/committed or rolled-back state.
   These hashes are integrity labels, not signed evidence. The synthetic

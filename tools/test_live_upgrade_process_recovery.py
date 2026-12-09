@@ -3,12 +3,15 @@ import argparse
 import os
 from pathlib import Path
 import signal
+import socket
+import uuid
 import tempfile
 import time
 import unittest
 
 import test_live_upgrade_process_model as model
-from live_upgrade_process_recovery import SwitchJournal, observe
+from live_upgrade_process_recovery import SwitchJournal, observe, encode
+from live_upgrade_process_broker import SupervisorBroker
 
 STORAGE = None
 
@@ -24,31 +27,217 @@ class RecoveryTests(unittest.TestCase):
         return c, journal
 
     def interrupted(self, c, journal, boundary, fault=0):
-        # Single-threaded supervisor owns the original pipes. The temporary
-        # coordinator inherits them; the supervisor does not touch them until
-        # waitpid confirms its death. No arbitrary mid-frame recovery claimed.
-        pid = os.fork()
-        if pid == 0:
+        # No coordinator receives raw pipe ownership. Each submits a
+        # packet to the surviving supervisor and exits without the reply.
+        broker = SupervisorBroker(c, journal, model.WORKERS[1])
+        self.abandon(c, broker, "begin")
+        if boundary == "inflight":
+            # Legacy ambiguous transport fault is injected exclusively by
+            # the supervisor to verify conservative quarantine still works.
+            journal.dispatch(c, fault, stop_after_send=True)
+        elif boundary != "intent":
+            self.abandon(c, broker, "dispatch", fault)
+        if boundary == "terminal":
+            self.abandon(c, broker, "reconcile")
+
+    def abandon(self, c, broker, action, argument=None):
+        request = {"id": uuid.uuid4().hex, "action": action, "argument": argument}
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with parent, child:
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    parent.close()
+                    # Close inherited copies, not the supervisor's descriptors.
+                    c.child.stdin.close()
+                    c.child.stdout.close()
+                    raw = encode(request)
+                    if child.send(raw) != len(raw):
+                        os._exit(74)
+                    os._exit(73)
+                except BaseException:
+                    os._exit(74)
+            child.close()
+            deadline = time.monotonic() + 10
+            while True:
+                reaped, status = os.waitpid(pid, os.WNOHANG)
+                if reaped:
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 73)
+                    break
+                if time.monotonic() >= deadline:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    self.fail("coordinator did not terminate")
+                time.sleep(0.01)
+            response = broker.serve_one(parent)
+        self.assertEqual(response["status"], "COMPLETED")
+        self.assertEqual(response["id"], request["id"])
+        return request, response
+
+    def request(self, action, argument=None):
+        return {"id": uuid.uuid4().hex, "action": action, "argument": argument}
+
+    def roundtrip(self, broker, request):
+        import json
+        parent, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with parent, peer:
+            peer.settimeout(5)
+            peer.sendall(encode(request))
+            response = broker.serve_one(parent)
+            self.assertEqual(json.loads(peer.recv(16384)),response)
+            self.assertEqual(response["id"],request["id"])
+            return response
+
+    def die_during_rpc(self, c, broker, request):
+        # The child is still alive when the supervisor sends the raw RPC.
+        # Kill only our own fixture coordinator immediately before the
+        # supervisor drains the frontend reply.
+        from unittest.mock import patch
+        parent, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with parent, peer:
+            pid=os.fork()
+            if pid==0:
+                try:
+                    parent.close()
+                    c.child.stdin.close()
+                    c.child.stdout.close()
+                    peer.sendall(encode(request))
+                    peer.recv(16384)
+                    os._exit(74)
+                except BaseException:
+                    os._exit(75)
+            peer.close()
+            real_select=model.select.select
+            real_call=c.call
+            target_op=3 if request["action"]=="dispatch" else 1
+            active_op=None
+            killed=False
+            reaped=False
+            def track_call(op,*args,**kwargs):
+                nonlocal active_op
+                active_op=op
+                try:
+                    return real_call(op,*args,**kwargs)
+                finally:
+                    active_op=None
+            def kill_before_drain(*args, **kwargs):
+                nonlocal killed,reaped
+                if not killed and active_op==target_op:
+                    os.kill(pid,signal.SIGKILL)
+                    killed=True
+                    _,status=os.waitpid(pid,0)
+                    reaped=True
+                    self.assertEqual(os.waitstatus_to_exitcode(status),-signal.SIGKILL)
+                return real_select(*args, **kwargs)
             try:
-                journal.begin(c, model.WORKERS[1])
-                if boundary != "intent":
-                    journal.dispatch(c, fault, stop_after_send=boundary == "inflight")
-                if boundary == "terminal":
-                    journal.reconcile(c)
+                with patch.object(c,"call",side_effect=track_call), patch.object(model.select,"select",side_effect=kill_before_drain):
+                    response=broker.serve_one(parent)
+                self.assertTrue(killed)
+                self.assertEqual(response["id"],request["id"])
+                return response
+            finally:
+                if not reaped:
+                    try: os.kill(pid,signal.SIGKILL)
+                    except ProcessLookupError: pass
+                    os.waitpid(pid,0)
+
+    def test_correlated_lost_observation_and_switch_replies(self):
+        from unittest.mock import patch
+        c,j=self.fixture()
+        broker=SupervisorBroker(c,j,model.WORKERS[1])
+        begin=self.request("begin")
+        original=self.die_during_rpc(c,broker,begin)
+        self.assertEqual(original["status"],"COMPLETED")
+        # An abandoned observation no longer leaves an unread backend reply.
+        status=self.roundtrip(broker,self.request("status",begin["id"]))
+        self.assertEqual(status["status"],"FOUND")
+        self.assertEqual(status["result"],original)
+        self.assertEqual(c.call(1)[3:],(987,1))
+        switch=self.request("dispatch",0)
+        reply=self.die_during_rpc(c,broker,switch)
+        self.assertEqual(reply["status"],"COMPLETED")
+        self.assertEqual(reply["result"]["reply"][1],2)
+        with patch.object(c,"call",side_effect=AssertionError("lookup or duplicate must not call frontend")):
+            self.assertEqual(self.roundtrip(broker,self.request("status",switch["id"]))["result"],reply)
+            self.assertEqual(self.roundtrip(broker,switch),reply)
+            with self.assertRaisesRegex(ValueError,"different operation"):
+                broker.execute(dict(switch,argument=2))
+        result=self.roundtrip(broker,self.request("reconcile"))
+        self.assertEqual(result["result"]["status"],"CANDIDATE_VERIFIED")
+        self.assertEqual(c.call(2,value=12)[3:],(12,2))
+        self.assertEqual(c.call(1)[3:],(12,2))
+        print("coordinator SIGKILL during observation and switch dispatch: exact correlated results recovered; next write=12:2")
+
+    def test_correlated_lost_reconciliation_reply(self):
+        c,j=self.fixture()
+        broker=SupervisorBroker(c,j,model.WORKERS[1])
+        self.roundtrip(broker,self.request("begin"))
+        self.roundtrip(broker,self.request("dispatch",2))
+        req=self.request("reconcile")
+        result=self.die_during_rpc(c,broker,req)
+        self.assertEqual(result["result"]["status"],"ORIGINAL_VERIFIED")
+        self.assertEqual(self.roundtrip(broker,self.request("status",req["id"]))["result"],result)
+        self.assertEqual(c.call(2,value=12)[3:],(12,2))
+        self.assertEqual(c.call(1)[3:],(12,2))
+
+    def test_coordinator_cannot_call_raw_transport(self):
+        c,j=self.fixture()
+        pid=os.fork()
+        if pid==0:
+            try:
+                c.call(1)
+            except RuntimeError:
                 os._exit(73)
-            except BaseException:
-                os._exit(74)
-        deadline = time.monotonic() + 15
-        while True:
-            reaped, status = os.waitpid(pid, os.WNOHANG)
-            if reaped:
-                self.assertEqual(os.waitstatus_to_exitcode(status), 73)
-                return
-            if time.monotonic() >= deadline:
-                os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
-                self.fail("coordinator did not terminate")
-            time.sleep(0.01)
+            os._exit(74)
+        _,status=os.waitpid(pid,0)
+        self.assertEqual(os.waitstatus_to_exitcode(status),73)
+        self.assertEqual(c.call(2,value=12)[3:],(12,2))
+
+    def test_unknown_lookup_and_packet_validation_do_not_dispatch(self):
+        from unittest.mock import patch
+        c,j=self.fixture()
+        broker=SupervisorBroker(c,j,model.WORKERS[1])
+        with patch.object(c,"call",side_effect=AssertionError("invalid packet must not execute")):
+            self.assertEqual(self.roundtrip(broker,self.request("status",uuid.uuid4().hex))["status"],"UNKNOWN")
+            with self.assertRaises(ValueError):
+                broker.execute(self.request("dispatch",True))
+            with self.assertRaises(ValueError):
+                broker.execute({"id":"invalid","action":"begin","argument":None})
+            parent,peer=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+            with parent,peer:
+                peer.sendall(b"x"*16385)
+                with self.assertRaisesRegex(ValueError,"oversized"):
+                    broker.serve_one(parent)
+        self.assertEqual(j.load()[0],{})
+
+    def test_restart_cannot_replay_durable_switch(self):
+        from unittest.mock import patch
+        c,j=self.fixture()
+        broker=SupervisorBroker(c,j,model.WORKERS[1])
+        self.roundtrip(broker,self.request("begin"))
+        switch=self.request("dispatch",0)
+        self.assertEqual(self.roundtrip(broker,switch)["status"],"COMPLETED")
+        restarted=SupervisorBroker(c,self.reopen(j),model.WORKERS[1])
+        self.assertEqual(self.roundtrip(restarted,self.request("status",switch["id"]))["status"],"UNKNOWN")
+        # A new in-memory broker has no old correlation cache. It may
+        # reconcile the durable transaction, but never replay its switch.
+        self.assertEqual(self.roundtrip(restarted,self.request("reconcile"))["result"]["status"],"CANDIDATE_VERIFIED")
+        with patch.object(c,"call",side_effect=AssertionError("durable switch must not replay")):
+            self.assertEqual(self.roundtrip(restarted,switch)["status"],"RECOVERY_REQUIRED")
+        self.assertTrue(c.quarantined)
+
+    def test_bounded_receipt_ledger_does_not_evict(self):
+        from unittest.mock import patch
+        c,j=self.fixture()
+        broker=SupervisorBroker(c,j,model.WORKERS[1])
+        first=self.request("begin")
+        receipt=self.roundtrip(broker,first)
+        with patch("live_upgrade_process_broker.MAX_REQUESTS",1),patch.object(c,"call",side_effect=AssertionError("full ledger must not dispatch")):
+            with self.assertRaisesRegex(ValueError,"ledger full"):
+                broker.execute(self.request("dispatch",0))
+            self.assertEqual(broker.execute(first),receipt)
+            self.assertEqual(broker.execute(self.request("status",first["id"]))["result"],receipt)
+        self.assertEqual(tuple(j.load()[0]),("intent",))
 
     def reopen(self, journal):
         return SwitchJournal(journal.directory)
