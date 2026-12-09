@@ -1652,13 +1652,13 @@ impl Ga10xGpu {
                     packed |= u64::from(self.runlist[t]) << (i * 8);
                 }
             }
-            ga10x_gsp::note(self.pci, b"provenance v3 runlists (attempt, first engine, valid mask, values)\0",
+            ga10x_gsp::note(self.pci, b"provenance v4 runlists (attempt, first engine, valid mask, values)\0",
                             id, (group * 8) as u64, valid, packed);
         }
-        ga10x_gsp::note(self.pci, b"provenance v3 policy (attempt, stubbed ce, class db, display fused off)\0",
+        ga10x_gsp::note(self.pci, b"provenance v4 policy (attempt, stubbed ce, class db, display fused off)\0",
                         id, u64::from(self.mem.ce_stubbed), u64::from(self.mem.ce_class_db),
                         u64::from(self.display_fused_off()));
-        ga10x_gsp::note(self.pci, b"provenance v3 telemetry (attempt, channels, slowdown c, shutdown c)\0",
+        ga10x_gsp::note(self.pci, b"provenance v4 telemetry (attempt, channels, slowdown c, shutdown c)\0",
                         id, u64::from(self.pwr_channel_mask), u64::from(self.hwmon_temp_max_c),
                         u64::from(self.hwmon_temp_crit_c));
     }
@@ -1686,7 +1686,7 @@ impl Ga10xGpu {
                         self.pwr_tgp_valid = true;
                         let id = unsafe { (*self.gsp).provenance_attempt() };
                         if id != 0 {
-                            ga10x_gsp::note(self.pci, b"provenance v3 power limit (attempt, policy, mw, reserved)\0",
+                            ga10x_gsp::note(self.pci, b"provenance v4 power limit (attempt, policy, mw, reserved)\0",
                                             id, u64::from(idx), u64::from(mw), 0);
                         }
                         break;
