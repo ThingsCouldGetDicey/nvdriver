@@ -5,14 +5,21 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import test_qualify_composable_hardware as fixtures
-from capture_build_receipt import CHECKS, capture, pin, validate
+from capture_build_receipt import CHECKS, capture, pin, validate, module_metadata as ORIGINAL_METADATA
 from qualify_composable_hardware import qualify
 from assemble_qualification_evidence import assemble_row, combine
 
 
 class BuildReceiptTests(unittest.TestCase):
     def setUp(self):
+        # Binary bytes here are synthetic. Real module metadata is exercised
+        # separately with modinfo on retained kernel artifacts.
+        self.metadata = {"name":"nvidia_rs","vermagic":"fixture SMP","alias":""}
+        mock = patch("capture_build_receipt.module_metadata", side_effect=lambda _: dict(self.metadata))
+        mock.start()
+        self.addCleanup(mock.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -36,6 +43,16 @@ class BuildReceiptTests(unittest.TestCase):
 
     def capture(self):
         return capture(self.repo,self.root,self.commit,"fixture",self.names)
+
+    def test_digest_streaming_without_python311_helper(self):
+        import hashlib
+        from unittest.mock import patch
+        from capture_build_receipt import digest
+        data = bytes(range(256)) * 10001
+        path = self.root / "large"
+        path.write_bytes(data)
+        with patch.object(hashlib, "file_digest", None, create=True):
+            self.assertEqual(digest(path), hashlib.sha256(data).hexdigest())
 
     def test_clean_source_and_pinned_binaries(self):
         receipt = self.capture()
@@ -61,6 +78,29 @@ class BuildReceiptTests(unittest.TestCase):
             (self.root/"audit").write_text(json.dumps(dict(self.audit,**changes)))
             with self.assertRaises(ValueError):
                 self.capture()
+
+    def test_actual_metadata_must_agree_with_receipt(self):
+        receipt = self.capture()
+        for field, value, error in (
+            ("name","nvidia","module name"),
+            ("vermagic","different SMP","vermagic kernel mismatch"),
+            ("vermagic","","vermagic kernel mismatch"),
+            ("alias","pci:v000010DEd*","PCI aliases"),
+        ):
+            with self.subTest(field=field,value=value):
+                before = self.metadata[field]
+                self.metadata[field] = value
+                with self.assertRaisesRegex(ValueError,error):
+                    validate(receipt,self.root,self.commit,self.audit["module_sha256"],"fixture")
+                self.metadata[field] = before
+
+    def test_metadata_reader_rejects_unreadable_module(self):
+        # Exercise real command construction and error translation without
+        # requiring kmod on every offline CI worker.
+        with patch("capture_build_receipt.shutil.which",return_value="/fixture/modinfo"), \
+             patch("capture_build_receipt.subprocess.check_output",side_effect=subprocess.CalledProcessError(1,"modinfo")):
+            with self.assertRaisesRegex(ValueError,"unable to read module metadata"):
+                ORIGINAL_METADATA(self.root/"module")
 
     def test_wrong_module_or_kernel_and_paths(self):
         r = self.capture()
