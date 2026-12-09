@@ -40,6 +40,20 @@ class BoardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse(XML,dict(IDENTITY,driver="nvidia_rs"))
 
+    def test_missing_active_cap_is_incomplete_but_digest_unchanged(self):
+        from capture_board_reference import validate_reference
+        full = parse(XML, IDENTITY)
+        missing = parse(XML.replace(b"275.00 W",b"N/A"), IDENTITY)
+        self.assertFalse(missing["reported_reference_complete"])
+        self.assertEqual(missing["missing"], ["active_mw"])
+        self.assertIsNone(missing["active_power_mw"])
+        self.assertEqual(missing["reference_sha256"], full["reference_sha256"])
+        with self.assertRaises(ValueError):
+            validate_reference(missing)
+        full["active_power_mw"] = None
+        with self.assertRaisesRegex(ValueError, "active cap"):
+            validate_reference(full)
+
     def test_altered_reference_rejected(self):
         r = parse(XML, IDENTITY)
         from capture_board_reference import validate_reference
