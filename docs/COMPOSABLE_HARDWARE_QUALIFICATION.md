@@ -28,7 +28,8 @@ original first-open, parity and matched performance JSON reports instead
 of writing the qualification matrix by hand. Keep raw performance artifacts
 and all reports. Agree on an artifact root and unique tester subdirectory
 names before capture: all report and raw-artifact paths are relative to
-the shared root, not to the JSON file's directory. Preserve that layout
+the shared root, not to the JSON file's directory. Keep that root outside
+the candidate checkout. Preserve that layout
 when copying bundles. Review the evidence for sensitive data before sharing.
 
 The following command is a template, not a hardware test invocation.
@@ -39,13 +40,13 @@ come from the actual tested module, not be guessed from another report.
 
 ```sh
 python3 tools/assemble_qualification_evidence.py \
-  --artifact-dir captures --candidate-commit EXACT_COMMIT row \
+  --artifact-dir /path/to/captures --candidate-commit EXACT_COMMIT row \
   --arch ARCH --implementation IMPL \
   --first-open tester-a/first-open.json --parity tester-a/parity.json \
   --performance tester-a/performance.json \
   --host-id SANITIZED_HOST --firmware RECORDED_FIRMWARE_ID \
   --parity-module-sha256 ACTUAL_MODULE_DIGEST --attest-report-linkage \
-  > captures/tester-a/fragment.json
+  > /path/to/captures/tester-a/fragment.json
 ```
 
 The command hashes the source reports and calls the existing matrix checker.
@@ -61,10 +62,10 @@ same exact candidate commit, the coordinator runs:
 
 ```sh
 python3 tools/assemble_qualification_evidence.py \
-  --artifact-dir captures --candidate-commit EXACT_COMMIT combine \
-  tester-a/fragment.json tester-b/fragment.json > captures/matrix.json
-python3 tools/qualify_composable_hardware.py captures/matrix.json \
-  --artifact-dir captures
+  --artifact-dir /path/to/captures --candidate-commit EXACT_COMMIT combine \
+  tester-a/fragment.json tester-b/fragment.json > /path/to/captures/matrix.json
+python3 tools/qualify_composable_hardware.py /path/to/captures/matrix.json \
+  --artifact-dir /path/to/captures
 ```
 
 Combination retains each fragment's original report hashes, rechecks all
@@ -84,12 +85,12 @@ sensitive information. With an exact, clean candidate checkout, create a receipt
 
 ```sh
 python3 tools/capture_build_receipt.py \
-  --repo /path/to/candidate --artifact-dir captures \
+  --repo /path/to/candidate --artifact-dir /path/to/captures \
   --candidate-commit EXACT_COMMIT --kernel TEST_KERNEL_RELEASE \
   --module tester-a/nvidia_rs.ko --rust-object tester-a/nv-rust.o_binary \
   --audit tester-a/audit.json --build-log tester-a/modules.log \
   --kernel-config tester-a/kernel.config --attest-build-linkage \
-  > captures/tester-a/build-receipt.json
+  > /path/to/captures/tester-a/build-receipt.json
 ```
 
 The receipt captures the clean checkout commit and tree before/after reading,
