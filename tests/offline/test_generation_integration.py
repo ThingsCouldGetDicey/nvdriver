@@ -72,6 +72,9 @@ class GenerationPlanTests(unittest.TestCase):
 
     def test_fabricated_reuse_or_provenance_rejected(self):
         self.fill()
+        self.plan["components"][0]["reference_interface"] = [True, False]
+        with self.assertRaisesRegex(ValueError, "matching reference"):
+            g.check(ROOT, self.plan)
         self.plan["components"][0]["reference_interface"] = [2, 0]
         with self.assertRaisesRegex(ValueError, "matching reference"):
             g.check(ROOT, self.plan)
