@@ -73,6 +73,17 @@ class DiscoveryTests(unittest.TestCase):
             db_file.write_text("{}")
             self.assertIsNone(profile.published_class_selection(version))
 
+    def test_missing_existing_class_database_requires_explicit_selection(self):
+        data_root = self.root / "profiles"
+        release = data_root / "2.0.0"
+        release.mkdir(parents=True)
+        with patch.object(profile, "DATA", data_root):
+            self.assertEqual(profile.class_selection_for_add("2.0.0", []), set())
+            (release / "facts.json").write_text('{}')
+            with self.assertRaisesRegex(SystemExit, "selection is not digest-verified"):
+                profile.class_selection_for_add("2.0.0", [])
+            self.assertEqual(profile.class_selection_for_add("2.0.0", ["GA102"]), {"GA102"})
+
     def test_stale_publication_refuses_before_replacing_files(self):
         data_root = self.root / "profiles"
         version = "2.0.0"
