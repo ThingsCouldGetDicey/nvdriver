@@ -78,7 +78,7 @@ def parse(raw, identity):
         require(slow <= shutdown, "inconsistent reported thermal thresholds")
     stable = {"identity": identity, "driver_version": version, "vbios_version": vbios,
               "power": {k: v for k,v in power.items() if k != "active_mw"}, "thermal": thermal}
-    missing = [k for k,v in {**stable["power"], **thermal}.items() if v is None]
+    missing = [k for k,v in {**power, **thermal}.items() if v is None]
     return {"schema": 1, **stable, "active_power_mw": power["active_mw"],
             "reported_reference_complete": not missing, "missing": missing,
             "reference_sha256": hashlib.sha256(json.dumps(stable,sort_keys=True,separators=(",",":")).encode()).hexdigest(),
@@ -139,6 +139,8 @@ def validate_reference(reference):
     require(digest == reference["reference_sha256"], "board reference digest mismatch")
     require(re.fullmatch(r"[0-9a-f]{64}", reference["input_sha256"]) is not None,
             "invalid input digest")
+    require(type(reference["active_power_mw"]) is int and 0 < reference["active_power_mw"] <= 2_000_000,
+            "missing or invalid stock active cap")
     require(reference["activation_allowed"] is False, "invalid activation claim")
 
 
