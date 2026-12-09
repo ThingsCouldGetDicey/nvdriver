@@ -169,7 +169,9 @@ def _match(root, review_ref, review, current_ref, *, prestart_only=False):
                              "prestart_sha256": new["prestart_sha256"], "poststart_verified": False}
                             if prestart_only else {"observation_match": True}), **board, "candidate_commit": current["candidate_commit"],
             "module_sha256": current["module_sha256"], "review_sha256": review_ref["sha256"],
-            "matrix_sha256": review["matrix"]["sha256"], "capture_sha256": current["log"]["sha256"],
+            "matrix_sha256": review["matrix"]["sha256"],
+            "all_build_receipts_checked": result["all_build_receipts_checked"],
+            "capture_sha256": current["log"]["sha256"],
             "current_envelope_sha256": current_ref["sha256"],
             "bdf": new["bdf"], "attempt": new["attempt"], "generation": new["generation"],
             "lifetime": current["lifetime"], "activation_allowed": False,
