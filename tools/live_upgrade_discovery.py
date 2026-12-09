@@ -239,8 +239,13 @@ def read_client_identity(process):
     necessarily the process's own namespace. NSpid supplies the translation.
     Unavailable or inconsistent observations are never guessed.
     """
-    raw = read_text(process / "stat")
-    status = read_text(process / "status")
+    # Process comm may contain arbitrary non-UTF-8 bytes. Parse only the
+    # required numeric fields, without losing the entire identity record.
+    try:
+        raw = (process / "stat").read_text(encoding="utf-8", errors="surrogateescape").strip()
+        status = (process / "status").read_text(encoding="utf-8", errors="surrogateescape").strip()
+    except OSError:
+        return None
     namespace = link_name(process / "ns/pid")
     if raw is None or status is None or namespace is None or not PID_NAMESPACE.fullmatch(namespace):
         return None
@@ -367,7 +372,7 @@ def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None)
                 dmabuf_fds += 1
             # For DRM attribution, even a familiar pathname is only a hint.
             # Metadata follows the proc link without opening a device.
-            if (not gpu_hint and not dmabuf_hint and device_numbers) or (drm_map and not dmabuf_hint):
+            if (not gpu_hint and device_numbers) or drm_map:
                 try:
                     info = descriptor.stat()
                 except OSError:
@@ -377,10 +382,12 @@ def observe_candidate_clients(proc, device_numbers=frozenset(), *, sysroot=None)
                         drm_metadata_gaps += 1
                     continue
                 number = (os.major(info.st_rdev), os.minor(info.st_rdev)) if stat.S_ISCHR(info.st_mode) else None
-                if not gpu_hint and not dmabuf_hint and (number in device_numbers or number in drm_map):
+                if not gpu_hint and (number in device_numbers or number in drm_map):
                     matched = True
                     gpu_fds += 1
                     alias_fds += 1
+                    if dmabuf_hint:
+                        dmabuf_fds -= 1
                 if number in drm_map:
                     # Reject an observed descriptor retarget/reuse. This is
                     # not an atomic snapshot or an open-file-description ID.

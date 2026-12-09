@@ -291,6 +291,37 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn("drm_observation_incomplete",reconcile_drm_device_claims(incomplete,obs.drm_device_pairs)["blockers"])
         self.assertIn("drm_file_observation_incomplete",reconcile_drm_file_claims(incomplete,obs.drm_file_pairs)["blockers"])
 
+    def test_process_identity_survives_non_utf8_comm(self):
+        self.identity(22,101)
+        for file in ("stat","status"):
+            path=self.proc/"22"/file
+            raw=path.read_bytes()
+            if file=="stat":
+                path.write_bytes(raw.replace(b"name with",b"bad\xff name"))
+            else:
+                path.write_bytes(b"Name:\tbad\xff name\n"+raw)
+        from live_upgrade_resources import Client
+        self.assertEqual(d.read_client_identity(self.proc/"22"),Client("pid:[4026531836]",22,101))
+
+    def test_dmabuf_path_does_not_hide_drm_character_device(self):
+        self.put("proc/sys/kernel/random/boot_id","12345678-1234-1234-1234-123456789abc")
+        self.drm_pci_fixture("renderD128","0000:01:00.0",128)
+        self.identity(22,101)
+        self.link("proc/22/fd/1","/dmabuf-render")
+        self.put("proc/22/maps","")
+        self.put("proc/22/fdinfo/1","drm-driver: nvdriver\ndrm-client-id: 7\ndrm-pdev: 0000:01:00.0\n")
+        original=Path.stat
+        def metadata(path,*args,**kwargs):
+            if path==self.proc/"22/fd/1":
+                return SimpleNamespace(st_mode=stat.S_IFCHR,st_rdev=os.makedev(226,128))
+            return original(path,*args,**kwargs)
+        with patch.object(Path,"stat",metadata):
+            report,obs=d.observe_candidate_clients(self.proc,{(226,128)},sysroot=self.sys)
+        self.assertEqual(report["candidate_gpu_fds"],1)
+        self.assertEqual(report["candidate_dmabuf_fds"],0)
+        self.assertEqual(report["drm_client_device_pairs"],1)
+        self.assertEqual(report["drm_unique_file_objects"],1)
+
     def test_drm_topology_alias_mismatch_and_change(self):
         self.drm_pci_fixture("renderD128", "0000:01:00.0",128)
         self.drm_pci_fixture("renderD129", "0000:02:00.0",129)

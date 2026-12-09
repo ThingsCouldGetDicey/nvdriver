@@ -136,8 +136,9 @@ the active production GPU or bypass AGENTS.md hardware rules.
   DRM descriptor attribution uses character-device rdev metadata and checks
   that sysfs class, dev/char and PCI device links agree. It checks the topology
   before and after scanning, discards associations when it changes or is
-  unresolved, and cross-checks observed client/PCI pairs against adapter
-  claims. Filename hints cannot prove an association; a misleading path
+  unresolved. A caller must separately invoke reconcile_drm_device_claims
+  to cross-check observed client/PCI pairs against adapter claims; discovery
+  alone does not check claims. Filename hints cannot prove an association; a misleading path
   cannot override rdev evidence. Counts of candidate references and unique
   client/device pairs are separate. This does not establish ownership of
   shared NVIDIA control descriptors, DMA-BUFs, mappings or individual GPU

@@ -4,6 +4,7 @@ No live adapter, commands, device access, service control, or real recovery.
 The journal's evidence is synthetic; it is never permission to activate a GPU.
 """
 from dataclasses import dataclass, field, fields
+from typing import Optional
 import hashlib
 import uuid
 import threading
@@ -65,7 +66,7 @@ class Fixture:
     inventory: Inventory = field(default_factory=sample_inventory)
     functional_probe_passed: bool = True
     simulation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    transaction_id: str | None = None
+    transaction_id: Optional[str] = None
     claim_lock: object = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def evidence(self, expected_sha256=None):

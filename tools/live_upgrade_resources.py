@@ -6,6 +6,7 @@ here. Real adapters must independently establish the identity, contents and
 completeness of each resource, and probe actual application/display behavior.
 """
 from dataclasses import dataclass
+from typing import Optional
 import hashlib
 import json
 import re
@@ -145,7 +146,7 @@ PID_NAMESPACE = re.compile(r"pid:\[[1-9][0-9]*\]")
 @dataclass(frozen=True)
 class CandidateObservation:
     """Read-only, non-atomic proc observations. Never a complete GPU inventory."""
-    boot_id: str | None
+    boot_id: Optional[str]
     clients: tuple[Client, ...]
     candidate_count: int
     visibility_gaps: bool
