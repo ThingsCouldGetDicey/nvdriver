@@ -176,6 +176,11 @@ class GenerationPlanTests(unittest.TestCase):
             self.assertEqual(out["class_observation"]["unknown_engine_kinds"], ["ENG_FUTURE"])
             self.assertEqual(len(out["class_observation"]["added_rows"]), 1)
             self.assertEqual(g.check(ROOT, out)["decisions"]["unknown"], 11)
+            out["class_observation"]["added_rows"][0][3] = False
+            with self.assertRaisesRegex(ValueError, "observation mismatch"):
+                g.check(ROOT, out)
+            out["class_observation"]["added_rows"][0][3] = 0
+            self.assertEqual(g.check(ROOT, out)["decisions"]["unknown"], 11)
             out["class_observation"]["target_rows"] = 999
             with self.assertRaisesRegex(ValueError, "observation mismatch"):
                 g.check(ROOT, out)
