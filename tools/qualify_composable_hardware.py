@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 
 from arch_gate import from_inventory
+from capture_build_receipt import validate as validate_build
 from compare_performance_evidence import compare, verify_artifacts
 
 HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -39,12 +40,15 @@ def checked_report(root, ref):
 def qualify(matrix, directory):
     root = directory.resolve(strict=True)
     commit = matrix["candidate_commit"]
-    if matrix.get("schema") != 1 or type(matrix.get("schema")) is not int or not isinstance(commit, str) or not COMMIT.fullmatch(commit):
-        raise ValueError("schema 1 and exact candidate commit required")
+    if matrix.get("schema") not in (1, 2) or type(matrix.get("schema")) is not int or not isinstance(commit, str) or not COMMIT.fullmatch(commit):
+        raise ValueError("schema 1 or 2 and exact candidate commit required")
     rows = matrix["architectures"]
     if not isinstance(rows, list):
         raise ValueError("architectures must be an array")
+    if matrix["schema"] == 1 and any("build_receipt" in row for row in rows):
+        raise ValueError("build receipts require matrix schema 2")
     results, passed_families, seen_arches, seen_artifacts = [], set(), set(), set()
+    build_checked = 0
     seen_parity = set()
     for row in rows:
         arch, impl = row["arch"], row["implementation"]
@@ -68,6 +72,12 @@ def qualify(matrix, directory):
             module = first.get("module_sha256")
             if not isinstance(module, str) or not HEX.fullmatch(module):
                 reasons.append("missing module digest")
+            if matrix["schema"] == 2:
+                if "build_receipt" not in row:
+                    raise ValueError("build receipt required for schema 2")
+                receipt = checked_report(root, row["build_receipt"])
+                validate_build(receipt, root, commit, module, first.get("kernel"))
+                build_checked += 1
             # A diagnostic run that expected ENOTSUP can legitimately have passed=true.
             if (first.get("evidence_category") != "replacement hardware execution"
                 or first.get("passed") is not True
@@ -126,7 +136,8 @@ def qualify(matrix, directory):
         if not reasons:
             passed_families.add(arch)
         results.append({"arch": arch, "implementation": impl, "blockers": sorted(set(reasons))})
-    return {"schema": 1, "candidate_commit": commit, "rows": results,
+    return {"schema": matrix["schema"], "candidate_commit": commit, "rows": results,
+            "all_build_receipts_checked": matrix["schema"] == 2 and bool(rows) and build_checked == len(rows),
             "architectures_passing": len(passed_families),
             "passes_declared_checks": len(passed_families) >= 2 and all(not r["blockers"] for r in results),
             "scope": "Artifact integrity and caller-attested consistency only. Independent physical evidence and maintainer review remain required."}

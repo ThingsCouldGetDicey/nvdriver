@@ -74,3 +74,37 @@ No test command is executed, no driver binding or system setting is changed,
 and even a successful matrix is not independent physical attestation or
 permission to activate hardware. Maintainers must inspect the original
 test reports, coverage and source-to-module provenance.
+
+## Schema 2: content-pinned build receipts
+
+For new external qualification runs, retain the exact audited diagnostic module,
+Rust object, kernel module audit JSON, complete build log and kernel build
+configuration. Keep them private until reviewed for identifying paths or other
+sensitive information. With an exact, clean candidate checkout, create a receipt:
+
+```sh
+python3 tools/capture_build_receipt.py \
+  --repo /path/to/candidate --artifact-dir captures \
+  --candidate-commit EXACT_COMMIT --kernel TEST_KERNEL_RELEASE \
+  --module tester-a/nvidia_rs.ko --rust-object tester-a/nv-rust.o_binary \
+  --audit tester-a/audit.json --build-log tester-a/modules.log \
+  --kernel-config tester-a/kernel.config --attest-build-linkage \
+  > captures/tester-a/build-receipt.json
+```
+
+The receipt captures the clean checkout commit and tree before/after reading,
+pins all five artifacts, and requires the full kernel module audit to have
+passed and to name the exact module and Rust object digests. The operator
+must establish that the retained log, kernel configuration and binaries really
+belong to the candidate build and tested kernel; a clean checkout at capture
+does not prove how existing binaries were built. This tool does not build,
+load, independently attest or authorize a driver.
+
+Add `--build-receipt tester-a/build-receipt.json` to the row assembler command
+to select matrix schema 2. All fragments in one matrix must use the same schema.
+Schema 2 requires a pinned build receipt per row and rechecks each retained
+artifact, the first-open module digest, source revision and reported kernel.
+Schema 1 is retained for older captures and explicitly reports
+`all_build_receipts_checked=false`; it cannot carry receipts that the gate
+silently ignores. Schema 2 passing is still only caller-attested evidence
+consistency, not proof of physical operation or a trusted build service.
