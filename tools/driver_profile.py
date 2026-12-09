@@ -447,7 +447,7 @@ def cmd_add(args) -> int:
         with reading_data():
             published = published_generation_complete(version)
             if published:
-                for n in ("rmapi-tables-open.json", "sources.json"):
+                for n in ("rmapi-tables-open.json", "sources.json", "class-db.json"):
                     shutil.copy2(final / n, snapshot / n)
         if published:
             shutil.copy2(snapshot / "rmapi-tables-open.json", out / "rmapi-tables-open.json")
@@ -489,7 +489,14 @@ def cmd_add(args) -> int:
             sources["firmware"] = {p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)}
                                    for p in sorted(firmware_dir.glob("*_ga10x.bin"))}
         print("  class database")
-        (out / "class-db.json").write_text(json.dumps(gmc_class_db.extract(tree), indent=1) + "\n")
+        extra_chips = set(args.class_chip)
+        if published:
+            previous_db = json.loads((snapshot / "class-db.json").read_text())
+            extra_chips.update(set(previous_db["chips"]) - set(gmc_class_db.CHIPS))
+        class_db = gmc_class_db.extract(tree, sorted(extra_chips))
+        # Validate rendering before publishing the new profile generation.
+        render_class_db(version, class_db)
+        (out / "class-db.json").write_text(json.dumps(class_db, indent=1) + "\n")
         print("  layout facts, identity")
         facts = gmc_facts.collect(tree)
         values, missing = gmc_facts.profile_values(tree, facts)
@@ -836,6 +843,7 @@ def render_class_db(version: str, data: dict) -> str:
     ]
     # chips with the same database, entry for entry (class, engine, name), share one array, named after the first
     shared, arrays = {}, []
+    ids = gmc_class_db.chip_ids(data)
     for chip in data["chips"]:
         rows = tuple(gmc_class_db.rows(data, chip))
         if rows not in shared:
@@ -849,7 +857,7 @@ def render_class_db(version: str, data: dict) -> str:
     lines += ["", f"pub static CHIPS: [ChipClasses; {len(data['chips'])}] = ["]
     for chip in data["chips"]:
         array = shared[tuple(gmc_class_db.rows(data, chip))]
-        lines.append(f'    ChipClasses {{ name: "{chip}", chip_id: {gmc_class_db.CHIPS[chip]:#x}, classes: &{array} }},')
+        lines.append(f'    ChipClasses {{ name: "{chip}", chip_id: {ids[chip]:#x}, classes: &{array} }},')
     lines += ["];", ""]
     return "\n".join(lines)
 
@@ -1216,6 +1224,16 @@ def class_db_delta_items(version: str, base: str, new: dict, old: dict) -> list:
                           f"Per-chip class database `{chip}` {change}; review integration and engine presence.", True,
                           detail=f"analysis/driver-profiles/{base}/class-db.json -> analysis/driver-profiles/{version}/class-db.json",
                           evidence={"base": [base, a], "release": [version, b]}))
+    # Legacy fixtures lack explicit IDs; compare explicit identities only when
+    # at least one generation carries them. Preserve original report bytes.
+    if "chip_ids" in old or "chip_ids" in new:
+        old_ids, new_ids = gmc_class_db.chip_ids(old), gmc_class_db.chip_ids(new)
+        for chip in sorted(set(old_ids) | set(new_ids)):
+            a, b = old_ids.get(chip), new_ids.get(chip)
+            if a != b:
+                items.append(item("hardware", f"hardware:chip-id:{chip}",
+                                  f"Chip identity `{chip}`: {a!r} -> {b!r}; review admission and routing.", True,
+                                  evidence={"base": [base, a], "release": [version, b]}))
     old_types, new_types = old["engine_types"], new["engine_types"]
     for name in sorted(set(old_types) | set(new_types)):
         a, b = old_types.get(name), new_types.get(name)
@@ -1452,6 +1470,7 @@ def main() -> int:
     a.add_argument("--run-sha256", help="sha256 the --run file must have (NVIDIA's published digest; required with "
                    "--run); checked before the installer's --extract-only runs")
     a.add_argument("--firmware-dir", help="directory with the release's *_ga10x.bin (recorded in sources.json)")
+    a.add_argument("--class-chip", action="append", default=[], help="extract an additional source-defined discrete class database")
     a.add_argument("--base", help="release to report against (default: the previous profile)")
     g = sub.add_parser("generate", help="render every profile from analysis/driver-profiles")
     g.add_argument("--check", action="store_true")
