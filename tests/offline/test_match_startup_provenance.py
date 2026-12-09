@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import test_qualify_composable_hardware as matrix
-from test_startup_provenance import lines, lines_v2, lines_v3, lines_v4, D
+from test_startup_provenance import lines, lines_v2, lines_v3, lines_v4, lines_v5, D
 from match_startup_provenance import match
 from test_board_reference import XML, IDENTITY
 from capture_board_reference import parse as parse_board
@@ -151,6 +151,16 @@ class MatchTests(unittest.TestCase):
             bad["board_reference"]["report"] = self.report("other-stock.json",parse_board(xml,IDENTITY))
             with self.assertRaisesRegex(ValueError,message):
                 self.run_match(review=bad,current=current)
+
+    def test_v5_prestart_selection_and_completion(self):
+        reviewed = dict(self.review, reference=self.envelope("review-v5", lines_v5()))
+        records = [s.replace("generation=7", "generation=8") for s in lines_v5()]
+        self.assertTrue(self.run_match(review=reviewed,current=self.envelope("new-v5",records,8))["observation_match"])
+        changed = [x.replace("a 1 a 0","a 1 b 0") if "prestart (" in x else x for x in records]
+        with self.assertRaisesRegex(ValueError,"prestart selection or evidence differs"):
+            self.run_match(review=reviewed,current=self.envelope("changed-v5",changed,8))
+        with self.assertRaisesRegex(ValueError,"incomplete"):
+            self.run_match(review=reviewed,current=self.envelope("unfinished-v5",records[:-1],8))
 
     def test_incomplete_and_replay(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):

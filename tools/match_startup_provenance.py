@@ -88,6 +88,13 @@ def match(directory, review_ref, current_ref):
                           ("host_id", row["first_open_host_id"]), ("firmware", row["first_open_firmware"])):
         require(reference[key] == expected, f"reviewed capture {key} differs from matrix")
     require(old["format"] == new["format"], "provenance format differs from reviewed capture")
+    if old["format"] == 5:
+        require(old["prestart_complete"] is True and new["prestart_complete"] is True,
+                "incomplete prestart evidence")
+        require(old["prestart_sha256"] == new["prestart_sha256"],
+                "prestart selection or evidence differs from reviewed capture")
+        require(old.get("poststart_complete") is True and new.get("poststart_complete") is True,
+                "startup completion not observed")
     require(old.get("auxiliary_required") == new.get("auxiliary_required") and
             old["auxiliary"] == new["auxiliary"], "auxiliary inputs differ from reviewed capture")
     require(old.get("catalog") == new.get("catalog"), "compiled RM catalog differs from reviewed capture")
