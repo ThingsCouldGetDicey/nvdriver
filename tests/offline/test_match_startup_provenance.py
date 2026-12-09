@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import test_qualify_composable_hardware as matrix
-from test_startup_provenance import lines, D
+from test_startup_provenance import lines, lines_v2, D
 from match_startup_provenance import match
 
 class MatchTests(unittest.TestCase):
@@ -69,6 +69,23 @@ class MatchTests(unittest.TestCase):
                 alt[i] = " ".join(words)
             with self.subTest(i=i), self.assertRaises(ValueError):
                 self.run_match(current=self.envelope("changed", alt, 8))
+
+    def test_auxiliary_inputs_and_format_must_match(self):
+        reviewed = dict(self.review, reference=self.envelope("review-v2", lines_v2()))
+        records = [s.replace("generation=7", "generation=8") for s in lines_v2()]
+        current = self.envelope("new-v2", records, 8)
+        self.assertTrue(self.run_match(review=reviewed, current=current)["observation_match"])
+        for role in range(4):
+            altered = [x.replace(D, "ef" * 32) if f"auxiliary attempt=10 role={role} " in x else x for x in records]
+            with self.assertRaisesRegex(ValueError, "auxiliary inputs differ"):
+                self.run_match(review=reviewed, current=self.envelope(f"changed-aux-{role}", altered, 8))
+        with self.assertRaisesRegex(ValueError, "format differs"):
+            self.run_match(review=reviewed, current=self.current)
+        with self.assertRaisesRegex(ValueError, "format differs"):
+            self.run_match(current=current)
+        fmc = [s.replace("generation=7", "generation=8") for s in lines_v2(True)]
+        with self.assertRaisesRegex(ValueError, "auxiliary inputs differ"):
+            self.run_match(review=reviewed, current=self.envelope("different-roles", fmc, 8))
 
     def test_incomplete_and_replay(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):
