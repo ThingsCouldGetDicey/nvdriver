@@ -27,7 +27,7 @@ semantics before implementing new engine kinds; never guess a presence rule.
 Once the source-defined class database is understood, use the existing
 `driver_profile.py add` command with its normal required source inputs plus
 `--class-chip GA102` (repeat for additional chips). Existing additional chips
-are retained on re-extraction of that release. The generator validates rendering
+are retained on re-extraction of that release, even when unrelated RM table provenance is interrupted, provided the class database still matches its recorded digest. If that record is lost, restore the verified file or explicitly supply the intended selection. Concurrent publication rejects a stale extraction before replacing any files. The generator validates rendering
 before publishing, and the release report flags changes in explicit chip
 identities as blocking review items. Existing stored profiles use their legacy
 mapping and regenerate byte-for-byte.
