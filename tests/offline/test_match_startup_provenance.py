@@ -55,6 +55,10 @@ class MatchTests(unittest.TestCase):
 
     def test_schema2_build_receipts_rechecked_by_matcher(self):
         from capture_build_receipt import CHECKS
+        from unittest.mock import patch
+        metadata = patch("capture_build_receipt.module_metadata", return_value={"name":"nvidia_rs","vermagic":"fixture SMP","alias":""})
+        metadata.start()
+        self.addCleanup(metadata.stop)
         artifacts = {k: self.raw(k, ("synthetic " + k).encode())
                      for k in ("module", "rust_object", "build_log", "kernel_config")}
         module = artifacts["module"]["sha256"]
