@@ -26,8 +26,8 @@ class MatrixTests(unittest.TestCase):
         (self.root / name).write_bytes(raw)
         return {"path": name, "sha256": hashlib.sha256(raw).hexdigest()}
 
-    def row(self, arch, impl=2, first_open="succeeded"):
-        bdf = f"0000:{arch:02x}:00.0"
+    def row(self, arch, impl=2, first_open="succeeded", bdf=None):
+        bdf = bdf or f"0000:{arch:02x}:00.0"
         first = {"evidence_category": "replacement hardware execution", "passed": True,
                  "first_open": first_open, "driver_after_load": "nvidia_rs",
                  "effective_runtime_engines": True, "driver_final": "nvidia",
@@ -65,6 +65,21 @@ class MatrixTests(unittest.TestCase):
         self.assertFalse(self.check([a])["passes_declared_checks"])
         self.assertTrue(self.check([a, b])["passes_declared_checks"])
         self.assertFalse(self.check([a, self.row(0x17, 3)])["passes_declared_checks"])
+
+    def test_parity_report_reuse_rejected_even_with_matching_bdf(self):
+        a = self.row(0x17, bdf="0000:01:00.0")
+        b = self.row(0x19, bdf="0000:01:00.0")
+        # Identical bytes under different filenames must not count twice.
+        self.assertEqual(a["parity"]["sha256"], b["parity"]["sha256"])
+        self.assertNotEqual(a["parity"]["path"], b["parity"]["path"])
+        out = self.check([a, b])
+        self.assertFalse(out["passes_declared_checks"])
+        self.assertIn("parity report reused across architecture rows", out["rows"][1]["blockers"])
+        b["parity"] = a["parity"]
+        self.assertFalse(self.check([a, b])["passes_declared_checks"])
+        # Distinct captures may have the same PCI address on different hosts.
+        b = self.modify_report(b, "parity", lambda d: d.update(capture_id="other-run"))
+        self.assertTrue(self.check([a, b])["passes_declared_checks"])
 
     def test_expected_diagnostic_failure_is_not_success(self):
         out = self.check([self.row(0x17), self.row(0x19, first_open="ENOTSUP")])

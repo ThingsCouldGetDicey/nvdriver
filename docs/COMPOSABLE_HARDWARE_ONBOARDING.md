@@ -1,9 +1,9 @@
 # Adding hardware components: proposed epic #1034 workflow
 
-**Status:** this guide describes the proposed interfaces in PRs #1052, #1061,
-#1062 and #1063, not an assertion that these are merged or that a new GPU is
-supported. The combined host fixture is available on the contributor fork,
-branch `epic-1034-composed-integration`. Physical validation remains separate.
+**Status:** the interfaces in #1052, #1061, #1062 and #1063 are merged.
+This does not imply support for a new GPU. The combined host fixture is available
+on the contributor fork, branch `epic-1034-composed-integration`. Physical
+validation remains separate.
 
 ## 1. Identify what changed
 
