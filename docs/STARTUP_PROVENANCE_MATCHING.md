@@ -92,3 +92,5 @@ evidence of physical execution or a production activation gate.
 The capture owner still must establish actual hardware provenance.
 Do not generate a signing key on behalf of a real reviewer or treat
 a synthetic test signature as a physical qualification.
+
+Qualification matrix schema 2 requires content-pinned build receipts for every architecture. The matcher revalidates them through the existing qualification gate and reports all_build_receipts_checked. Legacy matrix schema 1 reports false; neither mode independently proves source linkage or authorizes activation. The matrix schema is independent of the review/capture envelope schema.

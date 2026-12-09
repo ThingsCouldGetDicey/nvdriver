@@ -48,9 +48,42 @@ class MatchTests(unittest.TestCase):
     def test_match_only_never_authorizes_activation(self):
         out = self.run_match()
         self.assertTrue(out["observation_match"])
+        self.assertFalse(out["all_build_receipts_checked"])
         self.assertIs(out["activation_allowed"], False)
         self.assertEqual(out["generation"], 8)
         self.assertNotIn("DeviceScope", out)
+
+    def test_schema2_build_receipts_rechecked_by_matcher(self):
+        from capture_build_receipt import CHECKS
+        artifacts = {k: self.raw(k, ("synthetic " + k).encode())
+                     for k in ("module", "rust_object", "build_log", "kernel_config")}
+        module = artifacts["module"]["sha256"]
+        artifacts["audit"] = self.report("audit", {
+            "passed": True, "module_checks_run": True, "checks": {k:True for k in CHECKS},
+            "module_sha256": module, "object_sha256": artifacts["rust_object"]["sha256"]})
+        receipt = self.report("build-receipt", {
+            "schema": 1, "candidate_commit": matrix.COMMIT, "source_tree": "a"*40,
+            "source_clean_at_capture": True, "operator_attested_build_linkage": True,
+            "kernel": "fixture", "artifacts": artifacts, "activation_allowed": False})
+        rows = []
+        for original in self.matrix_doc["architectures"]:
+            row = self.matrix.modify_report(original, "first_open", lambda d: d.update(module_sha256=module))
+            def change_perf(d):
+                for pair in d["pairs"]:
+                    pair["candidate"]["module_sha256"] = module
+            row = self.matrix.modify_report(row, "performance", change_perf)
+            row.update(parity_module_sha256=module, build_receipt=receipt)
+            rows.append(row)
+        review = dict(self.review, matrix=self.report("matrix-build.json",
+                    {"schema":2,"candidate_commit":matrix.COMMIT,"architectures":rows}),
+                    reference=dict(self.review["reference"], module_sha256=module))
+        current = dict(self.current,module_sha256=module)
+        out = self.run_match(review=review,current=current)
+        self.assertTrue(out["all_build_receipts_checked"])
+        self.assertFalse(out["activation_allowed"])
+        (self.root/"build_log").write_text("tampered")
+        with self.assertRaisesRegex(ValueError,"matrix did not pass"):
+            self.run_match(review=review,current=current)
 
     def test_exact_metadata_and_attempt(self):
         for key, value in (("candidate_commit","c"*40),("module_sha256","d"*64),
