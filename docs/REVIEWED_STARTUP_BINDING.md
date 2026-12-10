@@ -13,7 +13,8 @@ evidence authentication, or teardown.
 The version 1.0 post-GSP stage contract uses memory instances 0 (initial memory),
 1 (BAR1), 2 (system memory), graphics instance 0, scheduler instance 0 (device
 info), display instance 0, power_thermal instance 0, copy instance 0 (only for
-class database setup), and interrupt_reset instance 0 (events). This is a
+class database setup), copy instance 1 (the preceding GA100 PCE-LCE mapping
+provider only), and interrupt_reset instance 0 (events). This is a
 phase-specific provider namespace, not a list of physical engines or a complete
 GPU manifest. An existing provider retains its internal safety decisions.
 

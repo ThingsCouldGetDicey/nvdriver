@@ -351,6 +351,38 @@ mod tests {
         }
     }
     #[test]
+    fn ga100_copy_mapping_requires_its_own_ordered_provider() {
+        let s = DeviceScope {
+            chip: BootId::decode(0, 0x17000000),
+            ..scope()
+        };
+        let mut stages = Vec::new();
+        StartupPlan::for_existing_boot(s.chip, false)
+            .execute(|stage| {
+                stages.push(stage);
+                Ok::<(), i32>(())
+            })
+            .unwrap();
+        assert_eq!(
+            &stages[7..],
+            &[Stage::CopyPceLce, Stage::CopyClassDatabase, Stage::Events]
+        );
+        let order = stages.iter().copied().map(requirement).collect::<Vec<_>>();
+        assert_ne!(order[7], order[8]);
+        let (result, calls) = fixture(s, &stages, Qualification::Physical, &order, s, None);
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, stages);
+        let (result, calls) = fixture(s, &stages, Qualification::Physical, &order, s, Some(8));
+        assert_eq!(result, Err(ReviewedError::Provider(-12)));
+        assert_eq!(calls, &stages[..8]);
+        stages.remove(7);
+        let order = stages.iter().copied().map(requirement).collect::<Vec<_>>();
+        let (result, calls) = fixture(s, &stages, Qualification::Physical, &order, s, None);
+        assert_eq!(result, Err(ReviewedError::InvalidStartup));
+        assert!(calls.is_empty());
+    }
+
+    #[test]
     fn legacy_copy_policy_requires_no_copy_stage() {
         let s = scope();
         let mut stages = STAGES.to_vec();
