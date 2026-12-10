@@ -8805,6 +8805,9 @@ static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation)
 
 #include "rmapi_plat_io.h"
 
+#if defined(NV_RS_PCI_TEST_EDU) && defined(NV_RS_EDU_FORCE_SCALAR_MMAP)
+#undef NV_RS_HAVE_VM_INSERT_PAGES
+#endif
 #if defined(NV_RS_PCI_TEST_EDU) && defined(NV_RS_HAVE_VM_INSERT_PAGES)
 /* Guest-only controls. The production build has no runtime toggle. */
 static bool nv_rs_guest_batch_pages = true;
@@ -9765,6 +9768,13 @@ int nv_rs_rmapi_node_init(void)
         kvfree(state);
         return -ENOMEM;
     }
+#ifdef NV_RS_PCI_TEST_EDU
+#ifdef NV_RS_HAVE_VM_INSERT_PAGES
+    pr_info("NV_RS_VM_PAGE_BATCH_CAPABILITY 1\n");
+#else
+    pr_info("NV_RS_VM_PAGE_BATCH_CAPABILITY 0\n");
+#endif
+#endif
     result = nv_rs_rmapi_init(state);
     if (result) {
         destroy_workqueue(nv_rs_ext_release_wq);

@@ -708,8 +708,24 @@ int main(void)
     for (i = 0, status = 0; i < 0x200000; i += 0x400) status |= big[i];
     CHECK(status == 0);
     for (i = 0; i < 512; i++) big[i * 4096 + i] = pattern(i);
-    CHECK(page_batch_benchmark(mfd) == 0);
-    CHECK(batch_partial_failure(mfd) == 0);
+    /* Absence is allowed only on scalar-only guest builds. Any other
+     * open failure is an error. Kernel capability evidence is independently
+     * compared with the userspace result by the host gate. */
+    {
+        int control = open("/sys/module/nv_rs_edu_test/parameters/rmapi_guest_batch_pages",
+                           O_RDONLY | O_CLOEXEC);
+        int capable = control >= 0;
+        CHECK(capable || errno == ENOENT);
+        CHECK(!capable || close(control) == 0);
+        if (capable) {
+            CHECK(page_batch_benchmark(mfd) == 0);
+            CHECK(batch_partial_failure(mfd) == 0);
+            puts("NV_RS_VM_PAGE_BATCH_USER_MODE 1");
+        } else {
+            puts("NV_RS_VM_PAGE_BATCH_USER_MODE 0");
+        }
+        CHECK(fflush(stdout) == 0 && tcdrain(STDOUT_FILENO) == 0);
+    }
     /* A second mapping of the same object, from its fourth page, with an offset in the page;
      * the address comes back with that offset. */
     CHECK(map(fd, client, hdev, hbig, 0x3234, 0x2000, mfd2, &m2) == 0);
