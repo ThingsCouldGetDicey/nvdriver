@@ -49,6 +49,7 @@ optional_step() {
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
+step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
 step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 step generation_readiness python3 tools/verify_generation_readiness.py
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
@@ -74,6 +75,7 @@ step qualification_assembly python3 tests/offline/test_assemble_qualification_ev
 step build_receipt python3 tests/offline/test_build_receipt.py
 step qualification_cargo python3 tests/offline/test_qualification_cargo.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
+step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
