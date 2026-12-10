@@ -159,7 +159,10 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 	for (i = 0; i < num_host_pages; ++i) {
 		size_t off = i << PAGE_SHIFT;
 		size_t chunk = min_t(size_t, PAGE_SIZE, fw_len - off);
-		struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		/* Full pages are overwritten before mapping; only the last
+		 * partial page needs allocation-time zero padding. */
+		struct page *pg = alloc_page(GFP_KERNEL |
+					     (chunk < PAGE_SIZE ? __GFP_ZERO : 0));
 		dma_addr_t dma;
 		if (!pg) {
 			nv_rs_gsp_radix3_free(r);
