@@ -74,6 +74,7 @@ step composable_qualification python3 tests/offline/test_qualify_composable_hard
 step qualification_assembly python3 tests/offline/test_assemble_qualification_evidence.py
 step build_receipt python3 tests/offline/test_build_receipt.py
 step qualification_cargo python3 tests/offline/test_qualification_cargo.py
+step evidence_json python3 tests/offline/test_evidence_json.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
 step modules make modules
