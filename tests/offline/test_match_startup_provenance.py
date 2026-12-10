@@ -243,6 +243,14 @@ class MatchTests(unittest.TestCase):
         modified = self.report("signed.json",dict(review,extra="changed"))
         with self.assertRaisesRegex(ValueError,"signature verification failed"):
             run(r=modified)
+        # A genuine signature over ambiguous JSON must not make it valid.
+        ambiguous = json.dumps(review).encode()[:-1] + b',"schema":2}'
+        ambiguous_ref = self.raw("ambiguous-review.json", ambiguous)
+        openssl("pkeyutl","-sign","-inkey","private.pem","-rawin","-in",
+                "ambiguous-review.json","-out","ambiguous.sig")
+        ambiguous_sig = self.raw("ambiguous.sig",(self.root/"ambiguous.sig").read_bytes())
+        with self.assertRaisesRegex(ValueError,"duplicate"):
+            run(r=ambiguous_ref,signature=ambiguous_sig)
         ref2,sig2 = sign(dict(review,schema=1,board_reference=None))
         with self.assertRaises(ValueError):
             run(r=ref2,signature=sig2)
