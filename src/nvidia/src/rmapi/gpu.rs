@@ -8785,7 +8785,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let classes = &mut *self.classes;
         let entries = &classes.entries;
         let client = object.client;
-        // Objects that implement INotifier (Subdevice, Channel, EngineObject, and display/sync BinaryApi).
+        // Objects that implement INotifier (Subdevice, Channel, EngineObject, display/sync BinaryApi
+        // and ContextDma).
         let source = |handle: u32| {
             let entry = entries
                 .iter()
@@ -8793,7 +8794,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .find(|entry| entry.client == client && entry.handle == handle)?;
             let kind = match entry.kind {
                 Kind::Subdevice => event::Source::Subdevice,
-                Kind::Channel | Kind::EngineObject | Kind::BinaryApi => event::Source::Notifier,
+                Kind::Channel | Kind::EngineObject | Kind::BinaryApi | Kind::ContextDma => {
+                    event::Source::Notifier
+                }
                 Kind::Memory if entry.is_notifier => event::Source::Notifier,
                 _ => return None,
             };
@@ -8815,7 +8818,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         let result = self.child(object, Kind::Event);
         if result != status::OK {
-            self.classes.events.destruct(client, object.handle);
+            self.classes.events.release(client, object.handle, 0);
         }
         result
     }
@@ -9849,18 +9852,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn destruct(&mut self, object: &ObjectRef) {
         #[cfg(test)]
         self.classes.destroyed.push(object.handle);
+        // An event's own registration, and (rmapiFreeResourcePrologue) those on a freed source.
+        let mut from = 0;
+        while let Some((idx, ev)) = self
+            .classes
+            .events
+            .release(object.client, object.handle, from)
+        {
+            from = idx + 1;
+            if ev.callback_fn != 0 {
+                self.os.cancel_kernel_event(ev.gpu_id, ev.client, ev.handle);
+            }
+        }
         match self
             .classes
             .find(object.client, object.handle)
             .map(|entry| entry.kind)
         {
-            Some(Kind::Event) => {
-                if let Some(ev) = self.classes.events.destruct(object.client, object.handle) {
-                    if ev.callback_fn != 0 {
-                        self.os.cancel_kernel_event(ev.gpu_id, ev.client, ev.handle);
-                    }
-                }
-            }
             Some(Kind::EngineObject) => {
                 let classes = &mut *self.classes;
                 let view = View {
