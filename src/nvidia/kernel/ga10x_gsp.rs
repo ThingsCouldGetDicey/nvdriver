@@ -40,6 +40,10 @@ unsafe extern "C" {
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
+    fn nv_rs_provenance_begin(pci: *mut c_void, generation: u64) -> u64;
+    fn nv_rs_provenance_staged(pci: *mut c_void, attempt: u64, role: u32,
+                               handle: *const c_void, version: *const u8, version_len: u32);
+
     fn nv_rs_ga10x_note(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_error(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_text(
@@ -308,12 +312,6 @@ impl Regs {
 
     pub fn wr(&self, a: u32, v: u32) {
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
-    }
-
-    pub fn mask(&self, a: u32, m: u32, v: u32) -> u32 {
-        let o = self.rd(a);
-        self.wr(a, (o & !m) | v);
-        o
     }
 }
 
@@ -600,6 +598,7 @@ pub(crate) struct Ga10xGsp {
     dma_open: bool,
     bus_master: BootBusMaster,
     suspend_gen: u64,
+    provenance_id: u64,
     tearing_down: bool,
     teardown_write_failed: Cell<bool>,
     /// Set right before the boot's first step that can start firmware on a falcon, once that step's fallible
@@ -1501,9 +1500,49 @@ impl Ga10xGsp {
         }
     }
 
+    fn begin_provenance(&mut self) {
+        self.provenance_id = unsafe { nv_rs_provenance_begin(self.pci, self.suspend_gen) };
+    }
+
+    fn observe_staged(&self, role: u32, handle: *mut c_void) {
+        if self.provenance_id == 0 { return; }
+        let version = if self.gmc {
+            nv_rs_core::profile::current().version.as_bytes()
+        } else {
+            self.booted_driver_version()
+        };
+        // This handle remains owned by the caller until release_firmware.
+        unsafe { nv_rs_provenance_staged(self.pci, self.provenance_id, role, handle,
+                                        version.as_ptr(), version.len() as u32) };
+    }
+
+    /// Facts already read by the existing owner. These partial observations
+    /// do not constitute a complete topology or board-limit digest.
+    pub(crate) fn observe_startup(&self, pci: &PciInfo, info: &fw::StaticInfo) {
+        let id = self.provenance_id;
+        if id == 0 { return; }
+        let chip = self.boot_id;
+        let product = u64::from(pci.vendor) << 16 | u64::from(pci.device);
+        let subsystem = u64::from(pci.subsystem_vendor) << 16 | u64::from(pci.subsystem_device);
+        self.note(b"provenance v1 identity (attempt, chip, product, subsystem)\0",
+                  id, u64::from(chip.chip_id), product, subsystem);
+        self.note(b"provenance v1 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
+                  id, u64::from(chip.major_rev << 8 | chip.minor_rev << 4 | chip.minor_ext_rev),
+                  u64::from(pci.revision), u64::from(self.gmc));
+        self.note(b"provenance v1 engine report (attempt, caps0, caps1, caps2)\0",
+                  id, u64::from(info.engine_caps[0]), u64::from(info.engine_caps[1]), u64::from(info.engine_caps[2]));
+        self.note(b"provenance v1 memory (attempt, fb bytes, heap base, heap limit)\0",
+                  id, info.fb_length, info.heap_base, info.heap_limit);
+        self.note(b"provenance v1 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
+                  id, pci.bar_len[0], pci.bar_len[1], pci.bar_len[2]);
+        self.note(b"provenance v1 limits (attempt, pma bytes, max user va, split vas)\0",
+                  id, info.pma_total, pci.max_user_va, u64::from(info.split_vas));
+    }
+
     #[inline(never)]
     fn gsprm_load(&mut self) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_image::{self, GspFwRelease};
+        self.begin_provenance();
         if self.gmc {
             return self.gsprm_load_gmc();
         }
@@ -1557,6 +1596,9 @@ impl Ga10xGsp {
             }
         }
         let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
+        if r.is_ok() {
+            self.observe_staged(0, handle);
+        }
         unsafe { nv_rs_firmware_release(handle) };
         r
     }
@@ -1574,6 +1616,9 @@ impl Ga10xGsp {
             )
         })?;
         let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
+        if r.is_ok() {
+            self.observe_staged(0, handle);
+        }
         unsafe { nv_rs_firmware_release(handle) };
         r?;
         let (data, size, handle) = self.request_fw_bytes(profile_fw(nv_rs_core::profile::current().firmware.ucodes_ga10x)).inspect_err(|&e| {
@@ -1593,6 +1638,9 @@ impl Ga10xGsp {
             &mut self.ucodes,
             bytes,
         );
+        if r.is_ok() {
+            self.observe_staged(1, handle);
+        }
         unsafe { nv_rs_firmware_release(handle) };
         let (pages, runs) = r.inspect_err(|&e| {
             self.error(
@@ -5022,6 +5070,27 @@ pub(crate) fn gmc_active() -> bool {
 pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
     // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
     unsafe { Heap::<Ga10xGsp>::zeroed() }
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    let queues    = fw::Queues::new(3 * GSP_PAGE);
+    let mut shm   = std::vec![0u32; queues.total_bytes() as usize / 4];
+    let mut elem  = std::vec![0; fw::MAX_ELEMENT_BYTES];
+    let mut state = alloc_state().unwrap();
+    let gsp       = state.get();
+    gsp.queues    = queues;
+    gsp.shm_cpu   = shm.as_mut_ptr().cast();
+    gsp.shm_bytes = queues.total_bytes() as usize;
+    gsp.elem      = elem.as_mut_ptr();
+    gsp.running   = published;
+    // A queued zeroed record has no valid RPC header or page count.
+    gsp.shm_wr32(queues.msgq_write_ptr(), u32::from(published)).unwrap();
+
+    let result = run(gsp);
+    assert_eq!(gsp.shm_rd32(queues.cmdq_write_ptr()), u32::from(published));
+    assert!(!gsp.running);
+    result
 }
 
 #[cfg(test)]
