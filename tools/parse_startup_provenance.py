@@ -25,7 +25,7 @@ V4_FIELDS = {
     "carveout wpr (attempt, wpr addr, wpr size, reserved)": "carveout_wpr",
     "carveout heap (attempt, heap addr, heap size, reserved)": "carveout_heap",
 }
-PRESTART = re.compile(r"prestart \(attempt, policy version, selection bits, reserved\) ([0-9a-f]{1,16}) 1 ([0-9a-f]{1,16}) 0")
+PRESTART = re.compile(r"prestart \(attempt, policy version, selection bits, reserved\) ([0-9a-f]{1,16}) ([12]) ([0-9a-f]{1,16}) 0")
 POSTSTART = re.compile(r"poststart \(attempt, reserved, reserved, reserved\) ([0-9a-f]{1,16}) 0 0 0")
 FIELDS = {
     "identity (attempt, chip, product, subsystem)": "identity",
@@ -121,13 +121,17 @@ def parse(raw):
                 row["catalog"] = {"sha256": digest.lower()} if digest else {"digest_error": int(error)}
                 continue
             if version == 5 and (m := PRESTART.fullmatch(record)):
-                a, bits = (bounded(int(v,16)) for v in m.groups())
+                a, policy_version, bits = (bounded(int(v,16)) for v in m.groups())
                 row = attempts[(bdf,a)]
                 if "prestart" in row or set(row["facts"]) != set(FIELDS.values()) or "catalog" not in row:
                     raise ValueError("duplicate or out-of-order prestart boundary")
-                if bits > 15 or bool(bits & 8) != bool(row["facts"]["revisions"][2]):
+                if (bits > (15 if policy_version == 1 else 31)
+                        or bool(bits & 8) != bool(row["facts"]["revisions"][2])
+                        or (policy_version == 2 and (
+                            bool(bits & 16) != (row["facts"]["identity"][0] == 0x170)
+                            or (bits & 16 and not bits & 2)))):
                     raise ValueError("invalid prestart selection")
-                row["prestart"] = {"policy_version": 1, "selection_bits": bits}
+                row["prestart"] = {"policy_version": policy_version, "selection_bits": bits}
                 continue
             if version == 5 and (m := POSTSTART.fullmatch(record)):
                 row = attempts[(bdf,bounded(int(m.group(1),16)))]
