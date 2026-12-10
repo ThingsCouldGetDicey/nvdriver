@@ -1454,13 +1454,8 @@ int nv_rs_gpu_owner_queue_init(void)
 }
 void nv_rs_gpu_owner_queue_destroy(void)
 {
-    /* External GPU leases pin this module, but the driver's base reference
-     * must not: idle bound devices still need to reach PCI remove at unload.
-     * PCI unregister has stopped new owners before this call. Retained base
-     * cleanup can still have a delayed timer during MODULE_STATE_GOING, so
-     * wait for owners before destroying the queue; destroy_workqueue alone
-     * cannot drain delayed work whose timer has not yet queued the work.
-     * The final destroy also joins a worker finishing after the zero wakeup. */
+    /* DMA ownership pins the module until the PCI lease retires. Join owners
+     * finishing after their final put, including delayed Rust cleanup. */
     if (cleanup_queue) {
         wait_event(owner_wait, atomic_read(&pending_owners) == 0);
         destroy_workqueue(cleanup_queue);
