@@ -43,31 +43,18 @@ void nv_rs_gsp_radix3_free(void *handle)
 		return;
 	if (r->lvl0_cpu)
 		dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE, r->lvl0_cpu, r->lvl0_dma);
-	if (r->lvl1_cpu && r->lvl1_dmas) {
-		for (i = 0; i < r->num_lvl1; ++i) {
-			if (r->lvl1_cpu[i])
-				dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE,
-						  r->lvl1_cpu[i],
-						  r->lvl1_dmas[i]);
-		}
-	}
-	if (r->lvl2_cpu && r->lvl2_dmas) {
-		for (i = 0; i < r->num_lvl2; ++i) {
-			if (r->lvl2_cpu[i])
-				dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE,
-						  r->lvl2_cpu[i],
-						  r->lvl2_dmas[i]);
-		}
-	}
-	if (r->data_pages && r->data_dmas) {
-		for (i = 0; i < r->num_data; ++i) {
-			if (r->data_dmas[i] != DMA_MAPPING_ERROR &&
-			    r->data_pages[i])
-				dma_unmap_page(r->dev, r->data_dmas[i],
-					       PAGE_SIZE, DMA_TO_DEVICE);
-			if (r->data_pages[i])
-				__free_page(r->data_pages[i]);
-		}
+	/* Each count covers only the contiguous prefix of successful
+	 * allocations (and mappings for data pages). No unused entries
+	 * need inspecting, even after a failure on a large image. */
+	for (i = 0; i < r->num_lvl1; ++i)
+		dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE,
+				  r->lvl1_cpu[i], r->lvl1_dmas[i]);
+	for (i = 0; i < r->num_lvl2; ++i)
+		dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE,
+				  r->lvl2_cpu[i], r->lvl2_dmas[i]);
+	for (i = 0; i < r->num_data; ++i) {
+		dma_unmap_page(r->dev, r->data_dmas[i], PAGE_SIZE, DMA_TO_DEVICE);
+		__free_page(r->data_pages[i]);
 	}
 	kvfree(r->lvl1_cpu);
 	kvfree(r->lvl1_dmas);
@@ -138,9 +125,6 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 	}
 	r->pci = pci;
 	r->dev = nv_rs_pci_device(pci);
-	r->num_data = num_host_pages;
-	r->num_lvl2 = num_lvl2;
-	r->num_lvl1 = num_lvl1;
 
 	r->data_pages = kvcalloc(num_host_pages, sizeof(*r->data_pages), GFP_KERNEL);
 	r->data_dmas = kvcalloc(num_host_pages, sizeof(*r->data_dmas), GFP_KERNEL);
@@ -153,8 +137,6 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		nv_rs_gsp_radix3_free(r);
 		return -ENOMEM;
 	}
-	for (i = 0; i < num_host_pages; ++i)
-		r->data_dmas[i] = DMA_MAPPING_ERROR;
 
 	for (i = 0; i < num_host_pages; ++i) {
 		size_t off = i << PAGE_SHIFT;
@@ -179,6 +161,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		}
 		r->data_pages[i] = pg;
 		r->data_dmas[i] = dma;
+		++r->num_data;
 	}
 
 	for (i = 0; i < num_lvl2; ++i) {
@@ -192,6 +175,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			nv_rs_gsp_radix3_free(r);
 			return -ENOMEM;
 		}
+		++r->num_lvl2;
 		pt = r->lvl2_cpu[i];
 		for (j = 0; j < 512 && base + j < num_gsp_pages; ++j) {
 			size_t gsp_off = (base + j) << NV_GSP_PAGE_SHIFT;
@@ -213,6 +197,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			nv_rs_gsp_radix3_free(r);
 			return -ENOMEM;
 		}
+		++r->num_lvl1;
 		pt = r->lvl1_cpu[i];
 		for (j = 0; j < 512 && base + j < num_lvl2; ++j)
 			pt[j] = (u64)r->lvl2_dmas[base + j];
