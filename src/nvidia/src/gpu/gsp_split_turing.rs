@@ -56,6 +56,34 @@ pub const fn engine_exposed(caps: &[u32; 3], stubbed_ce_mask: u32, t: u32) -> bo
     ExposedEngines::from_report(caps, ExposurePolicy::ClassDatabase { stubbed_ce_mask }).contains(t)
 }
 
+/// Compact an existing GET_ENGINES_V2 reply without rewriting its
+/// unchanged prefix. Preserve firmware order, duplicates, and the unused
+/// tail; truncate an overreported count to the actual available words.
+pub fn filter_engine_list(engines: ExposedEngines, p: &mut [u8]) {
+    use crate::le::idx;
+    if p.len() < 4 {
+        return;
+    }
+    let reported = idx::u32(p, 0);
+    let n = (reported as usize).min((p.len() - 4) / 4);
+    let mut k = 0;
+    for i in 0..n {
+        let t = idx::u32(p, 4 + 4 * i);
+        if engines.contains(t) {
+            if k != i {
+                idx::put_u32(p, 4 + 4 * k, t);
+            }
+            k += 1;
+        }
+    }
+    if k != n {
+        idx::zero(&mut p[4 + 4 * k..4 + 4 * n]);
+    }
+    if k as u32 != reported {
+        idx::put_u32(p, 0, k as u32);
+    }
+}
+
 /// Shape the existing 136-byte CE caps reply. Only the ten representable
 /// copy engines require policy decisions; clear the remaining 54 slots
 /// with the kernel-safe zero helper. Preserve any bytes beyond the ABI.
@@ -107,18 +135,34 @@ pub const fn stubbed_without_runlist(
     stubbed_ce_mask | (((caps[0] & !(runlist_valid as u32)) >> ENGINE_COPY0) & COPY_MASK)
 }
 
-/// The existing FIFO owner reports 64 flags, but this policy reads only
-/// the ten copy-engine flags. Non-copy entries never affect the result.
+/// Only reported, not already stubbed copy engines can change the
+/// exclusion mask. Read exactly those flags, without touching unrelated
+/// runlists or changing any existing (including reserved) mask bits.
 pub fn stubbed_without_runlist_flags(
     stubbed_ce_mask: u32,
     caps: &[u32; 3],
     valid: &[bool; 64],
 ) -> u32 {
-    let mut runlists = 0u64;
-    for t in ENGINE_COPY0..ENGINE_COPY0 + ENGINE_COPIES {
-        runlists |= u64::from(valid[t as usize]) << t;
+    stubbed_with_lookup(stubbed_ce_mask, caps, |t| valid[t])
+}
+
+#[inline]
+fn stubbed_with_lookup(
+    stubbed_ce_mask: u32,
+    caps: &[u32; 3],
+    mut has_runlist: impl FnMut(usize) -> bool,
+) -> u32 {
+    let mut result = stubbed_ce_mask;
+    let mut pending = ((caps[0] >> ENGINE_COPY0) & COPY_MASK) & !stubbed_ce_mask;
+    while pending != 0 {
+        let i = pending.trailing_zeros();
+        let bit = 1 << i;
+        pending &= !bit;
+        if !has_runlist((ENGINE_COPY0 + i) as usize) {
+            result |= bit;
+        }
     }
-    stubbed_without_runlist(stubbed_ce_mask, caps, runlists)
+    result
 }
 
 #[cfg(test)]
@@ -221,6 +265,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_relevant_copy_runlists_are_read() {
+        for present in 0..1024u32 {
+            for excluded in 0..1024u32 {
+                let caps = [present << ENGINE_COPY0, u32::MAX, u32::MAX];
+                let stubbed = 0xa5a5_0000 | excluded;
+                let mut seen = 0u32;
+                let mut calls = 0;
+                let actual = stubbed_with_lookup(stubbed, &caps, |t| {
+                    assert!((9..19).contains(&t));
+                    let bit = 1 << (t - 9);
+                    assert_eq!(seen & bit, 0);
+                    seen |= bit;
+                    calls += 1;
+                    t % 2 == 0
+                });
+                let expected = (present & !excluded) & COPY_MASK;
+                assert_eq!(seen, expected);
+                assert_eq!(calls, expected.count_ones());
+                assert_eq!(
+                    actual,
+                    stubbed_without_runlist(stubbed, &caps, 0x5555_5555_5555_5555)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn engine_list_compaction_matches_original_bytes() {
+        use crate::le::idx;
+        // Include every length near the inline reply, overreported counts,
+        // unknown engines, duplicates, unaligned tails and mixed policies.
+        for len in 0..=344usize {
+            for count in [0, 1, 5, 16, 84, u32::MAX] {
+                for seed in [0u32, 1, 7, 31, 95, 123] {
+                    let mut old = [0xa5; 348];
+                    if len >= 4 {
+                        idx::put_u32(&mut old, 0, count);
+                        for i in 0..(len - 4) / 4 {
+                            let t = (seed + (i as u32 * 17)) % 101;
+                            idx::put_u32(&mut old, 4 + i * 4, t);
+                        }
+                    }
+                    for policy in [
+                        ExposurePolicy::LegacySplit,
+                        ExposurePolicy::ClassDatabase {
+                            stubbed_ce_mask: 0x155,
+                        },
+                    ] {
+                        let engines =
+                            ExposedEngines::from_report(&[0xffff_ffff, seed, 0xaaaa_aaaa], policy);
+                        let mut expected = old;
+                        let mut actual = old;
+                        if len >= 4 {
+                            let n = (count as usize).min((len - 4) / 4);
+                            let mut k = 0;
+                            for i in 0..n {
+                                let t = idx::u32(&expected, 4 + 4 * i);
+                                if engines.contains(t) {
+                                    idx::put_u32(&mut expected, 4 + 4 * k, t);
+                                    k += 1;
+                                }
+                            }
+                            for i in k..n {
+                                idx::put_u32(&mut expected, 4 + 4 * i, 0);
+                            }
+                            idx::put_u32(&mut expected, 0, k as u32);
+                        }
+                        filter_engine_list(engines, &mut actual[..len]);
+                        assert_eq!(actual, expected, "len={len}, count={count}, seed={seed}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn already_filtered_engine_list_and_duplicate_order_unchanged() {
+        use crate::le::idx;
+        let engines = ExposedEngines::from_report(
+            &[u32::MAX, u32::MAX, u32::MAX],
+            ExposurePolicy::LegacySplit,
+        );
+        let mut p = [0xa5; 29];
+        idx::put_u32(&mut p, 0, 5);
+        for (i, t) in [1, 9, 9, 32, 95].into_iter().enumerate() {
+            idx::put_u32(&mut p, 4 + 4 * i, t);
+        }
+        let before = p;
+        filter_engine_list(engines, &mut p);
+        assert_eq!(p, before);
+        idx::put_u32(&mut p, 12, 13);
+        filter_engine_list(engines, &mut p);
+        assert_eq!(idx::u32(&p, 0), 4);
+        assert_eq!(idx::u32(&p, 12), 32);
+        assert_eq!(idx::u32(&p, 16), 95);
+        assert_eq!(idx::u32(&p, 20), 0);
+        assert_eq!(&p[24..], &before[24..]);
     }
 
     #[test]
