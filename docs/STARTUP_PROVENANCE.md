@@ -101,3 +101,10 @@ These are observed/derived carveout geometry, not a complete board-limit
 attestation. V4 non-FMC capture requires all those records and the
 applicable auxiliary inputs; FMC retains the bootloader-only auxiliary set.
 The exact matcher compares these additional fields and format as before.
+
+The compiled-interface stream domain v2 additionally fingerprints the selected
+GMC profile major release, continuation-record function ID, plaintext/encrypted
+RPC length bounds, large-record/stale-slot limits and the eleven compiled
+GMCAPI command IDs. This is definition coverage, not evidence of actual
+command availability or behavior. V1 stream digests cannot match the new
+stream; older captures remain parseable and require their exact original digest.
