@@ -7,6 +7,7 @@ use super::chip_arch::{ArchFamily, BootId, MmuFormat};
 pub enum CopySetup {
     Legacy,
     ClassDatabase,
+    Ga100ClassDatabase,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,6 +33,7 @@ pub enum Stage {
     DeviceInfo,
     Display,
     Telemetry(TelemetrySetup),
+    CopyPceLce,
     CopyClassDatabase,
     Events,
 }
@@ -64,11 +66,15 @@ impl StartupPlan {
 
     /// Preserve the existing family selectors exactly, including the old
     /// default for an unrecognized family. Actual admission is upstream.
-    pub const fn for_existing_boot(boot: BootId, gmc: bool) -> Self {
+    pub fn for_existing_boot(boot: BootId, gmc: bool) -> Self {
         let arch = boot.arch_family();
+        let ga100 = boot
+            .profile()
+            .is_some_and(|p| p.family == ArchFamily::Ampere && p.boot42_impl == 0);
         Self {
             v3: matches!(arch, Some(f) if matches!(f.mmu_format(), MmuFormat::Ver3)),
             copy: match arch {
+                _ if ga100 => CopySetup::Ga100ClassDatabase,
                 Some(ArchFamily::Turing | ArchFamily::Ada | ArchFamily::Blackwell2) => {
                     CopySetup::ClassDatabase
                 }
@@ -101,7 +107,10 @@ impl StartupPlan {
         provider(Stage::DeviceInfo)?;
         provider(Stage::Display)?;
         provider(Stage::Telemetry(self.telemetry))?;
-        if self.copy == CopySetup::ClassDatabase {
+        if self.copy == CopySetup::Ga100ClassDatabase {
+            provider(Stage::CopyPceLce)?;
+        }
+        if self.copy != CopySetup::Legacy {
             provider(Stage::CopyClassDatabase)?;
         }
         provider(Stage::Events)
@@ -120,14 +129,20 @@ mod tests {
     fn previous(boot: BootId, gmc: bool) -> Vec<Stage> {
         let arch = boot.arch_family();
         let v3 = arch.map(|f| f.mmu_format()) == Some(MmuFormat::Ver3);
-        let ce = matches!(
-            arch,
-            Some(ArchFamily::Turing | ArchFamily::Ada | ArchFamily::Blackwell2)
-        );
+        let ga100 = boot
+            .profile()
+            .is_some_and(|p| p.family == ArchFamily::Ampere && p.boot42_impl == 0);
+        let ce = ga100
+            || matches!(
+                arch,
+                Some(ArchFamily::Turing | ArchFamily::Ada | ArchFamily::Blackwell2)
+            );
         let mut stages = std::vec![
             Stage::Memory {
                 v3,
-                copy: if ce {
+                copy: if ga100 {
+                    CopySetup::Ga100ClassDatabase
+                } else if ce {
                     CopySetup::ClassDatabase
                 } else {
                     CopySetup::Legacy
@@ -148,6 +163,9 @@ mod tests {
                 TelemetrySetup::LegacyControls
             }),
         ];
+        if ga100 {
+            stages.push(Stage::CopyPceLce);
+        }
         if ce {
             stages.push(Stage::CopyClassDatabase);
         }
@@ -172,6 +190,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ga100_mapping_is_before_class_database_and_not_used_by_ga102() {
+        let ga100 = previous(BootId::decode(0, 0x17000000), false);
+        let ga102 = previous(BootId::decode(0, 0x17200000), false);
+        assert_eq!(
+            ga100[0],
+            Stage::Memory {
+                v3: false,
+                copy: CopySetup::Ga100ClassDatabase
+            }
+        );
+        assert_eq!(
+            &ga100[7..],
+            &[Stage::CopyPceLce, Stage::CopyClassDatabase, Stage::Events]
+        );
+        assert!(!ga102.contains(&Stage::CopyPceLce));
+        let mut actual = Vec::new();
+        StartupPlan::for_existing_boot(BootId::decode(0, 0x17000000), false)
+            .execute(|s| {
+                actual.push(s);
+                Ok::<(), i32>(())
+            })
+            .unwrap();
+        assert_eq!(actual, ga100);
     }
 
     #[test]
