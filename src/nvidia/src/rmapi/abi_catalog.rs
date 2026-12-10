@@ -66,7 +66,7 @@ pub fn visit_selected(
         rmapi::abi::{self, Abi},
         uvm::ioctl,
     };
-    emit(b"nvdriver:compiled-interfaces:v1\0");
+    emit(b"nvdriver:compiled-interfaces:v2\0");
     let tables = match profile {
         Some(p) => Tables {
             methods: p.tables.methods,
@@ -253,6 +253,28 @@ pub fn visit_selected(
         rpc::GMCAPI_HEADER_COMMAND_ID_MASK,
         rpc::GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE
     );
+    // Definitions compiled into this transport, not a claim that every
+    // command is supported by every firmware or observed on hardware.
+    emit(b"gmc-transport-v2\0");
+    words!(
+        p.major(),
+        rpc::func::CONTINUATION_RECORD,
+        rpc::RPC_MAX_LENGTH_620,
+        rpc::RPC_MAX_LENGTH_620_ENCRYPTED,
+        crate::gpu::ga10x_gsp::RPC_LARGE_MAX_RECORDS,
+        crate::gpu::ga10x_gsp::RPC_STALE_SLOTS,
+        rpc::gmcapi_cmd::GSP_INIT,
+        rpc::gmcapi_cmd::EXEC_GENERIC_BOOTLOADER,
+        rpc::gmcapi_cmd::EXEC_HS_BINARY,
+        rpc::gmcapi_cmd::GSP_SUSPEND,
+        rpc::gmcapi_cmd::GSP_RESUME_DONE,
+        rpc::gmcapi_cmd::SCHED_CONTROL,
+        rpc::gmcapi_cmd::SCHED_RC_DONE,
+        rpc::gmcapi_cmd::SCHED_RC_RECOVER_RUNLIST,
+        rpc::gmcapi_cmd::MMU_FAULT_QUEUED,
+        rpc::gmcapi_cmd::GR_GET_GOLDEN_CTX_IMAGE_INFO,
+        rpc::gmcapi_cmd::GR_COPY_GOLDEN_CTX_IMAGE
+    );
 }
 
 fn visit_routes(routes: &[crate::uvm::ioctl::Route], mut emit: impl FnMut(&[u8])) {
@@ -358,6 +380,49 @@ mod tests {
                 .windows(b"UVM_UNREGISTER_CHANNEL".len())
                 .any(|w| w == b"UVM_UNREGISTER_CHANNEL"));
             assert!(a.windows(b"UVM_FREE".len()).any(|w| w == b"UVM_FREE"));
+        }
+    }
+
+    #[test]
+    fn selected_gmc_transport_v2_has_exact_versioned_word_sequence() {
+        use crate::gpu::{ga10x_gsp, gsp_rpc as rpc};
+        let marker = b"gmc-transport-v2\0";
+        let encode = |p| {
+            let mut bytes = Vec::new();
+            visit_selected(p, |b| bytes.extend_from_slice(b));
+            bytes
+        };
+        let legacy = encode(None);
+        assert!(legacy.starts_with(b"nvdriver:compiled-interfaces:v2\0"));
+        assert!(!legacy.windows(marker.len()).any(|w| w == marker));
+        for p in crate::profile::PROFILES {
+            let bytes = encode(Some(p));
+            assert!(bytes.starts_with(b"nvdriver:compiled-interfaces:v2\0"));
+            let start = bytes
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .unwrap();
+            let words: [u64; 17] = [
+                u64::from(p.major()),
+                u64::from(rpc::func::CONTINUATION_RECORD),
+                rpc::RPC_MAX_LENGTH_620 as u64,
+                rpc::RPC_MAX_LENGTH_620_ENCRYPTED as u64,
+                ga10x_gsp::RPC_LARGE_MAX_RECORDS as u64,
+                ga10x_gsp::RPC_STALE_SLOTS as u64,
+                0x10001,
+                0x10002,
+                0x10003,
+                0x10004,
+                0x10005,
+                0x30001,
+                0x30002,
+                0x30003,
+                0x40001,
+                0x50001,
+                0x50002,
+            ];
+            let expected: Vec<u8> = words.into_iter().flat_map(u64::to_le_bytes).collect();
+            assert_eq!(&bytes[start + marker.len()..], expected.as_slice());
         }
     }
 
