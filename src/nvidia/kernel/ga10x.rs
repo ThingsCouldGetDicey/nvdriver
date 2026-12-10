@@ -1582,7 +1582,7 @@ impl Ga10xGpu {
         let attempt = unsafe { (*self.gsp).provenance_attempt() };
         if attempt != 0 {
             ga10x_gsp::note(self.pci, b"provenance v5 prestart (attempt, policy version, selection bits, reserved)\0",
-                            attempt, 1, u64::from(plan.observation_bits()), 0);
+                            attempt, 2, u64::from(plan.observation_bits()), 0);
         }
         plan.execute(|stage| {
             match stage {

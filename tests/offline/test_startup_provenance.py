@@ -187,6 +187,23 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(set(row["auxiliary"]), {"0"})
         self.assertNotIn("security", row["extended"])
 
+    def test_policy_v2_ga100_bit_and_old_policy_compatibility(self):
+        records = lines_v5()
+        def changed(chip, version, bits):
+            return [x.replace("a 193 ", f"a {chip:x} ") if "identity (attempt" in x else
+                    x.replace("a 1 a 0", f"a {version} {bits:x} 0") if "prestart (" in x else x
+                    for x in records]
+        old, = parse("\n".join(records))
+        new, = parse("\n".join(changed(0x193, 2, 0xa)))
+        self.assertTrue(new["capture_complete"])
+        self.assertNotEqual(old["prestart_sha256"], new["prestart_sha256"])
+        ga100, = parse("\n".join(changed(0x170, 2, 0x1a)))
+        self.assertTrue(ga100["capture_complete"])
+        self.assertEqual(ga100["prestart"], {"policy_version": 2, "selection_bits": 0x1a})
+        for chip,version,bits in [(0x170,2,0xa),(0x193,2,0x1a),(0x170,2,0x18),(0x170,1,0x1a),(0x193,2,0x2a)]:
+            with self.assertRaises(ValueError):
+                parse("\n".join(changed(chip,version,bits)))
+
     def test_v5_separates_prestart_from_poststart(self):
         records = lines_v5()
         full, = parse("\n".join(records))
