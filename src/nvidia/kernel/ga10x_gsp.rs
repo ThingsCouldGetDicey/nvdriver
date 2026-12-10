@@ -1544,6 +1544,10 @@ impl Ga10xGsp {
                                       bytes.as_ptr(), bytes.len()) };
     }
 
+    pub(crate) fn provenance_enabled(&self) -> bool {
+        self.provenance_id != 0
+    }
+
     fn begin_provenance(&mut self) {
         self.provenance_id = unsafe { nv_rs_provenance_begin(self.pci, self.suspend_gen) };
     }
