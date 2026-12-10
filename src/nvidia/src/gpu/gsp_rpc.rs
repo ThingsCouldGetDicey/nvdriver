@@ -110,13 +110,23 @@ pub const GMCAPI_HEADER_BYTES: usize = 0x28;
 pub const GMCAPI_HEADER_COMMAND_ID_MASK: u32 = 0x00ff_ffff;
 pub const GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE: u32 = 0x0100_0000;
 
-/// Exact 620.70.06 `GMCAPI_COMMANDS` IDs (`gmcapi_table.h`, category `GSP_MGMT = 0x01`).
+/// Exact 615/620 `GMCAPI_COMMANDS` IDs (`gmcapi_table.h`).
 pub mod gmcapi_cmd {
+    // Category 0x01: GSP_MGMT
     pub const GSP_INIT: u32 = 0x0001_0001;
     pub const EXEC_GENERIC_BOOTLOADER: u32 = 0x0001_0002;
     pub const EXEC_HS_BINARY: u32 = 0x0001_0003;
     pub const GSP_SUSPEND: u32 = 0x0001_0004;
     pub const GSP_RESUME_DONE: u32 = 0x0001_0005;
+    // Category 0x03: SCHED
+    pub const SCHED_CONTROL: u32 = 0x0003_0001;
+    pub const SCHED_RC_DONE: u32 = 0x0003_0002;
+    pub const SCHED_RC_RECOVER_RUNLIST: u32 = 0x0003_0003;
+    // Category 0x04: MEMORY_MGMT
+    pub const MMU_FAULT_QUEUED: u32 = 0x0004_0001;
+    // Category 0x05: GR (620+)
+    pub const GR_GET_GOLDEN_CTX_IMAGE_INFO: u32 = 0x0005_0001;
+    pub const GR_COPY_GOLDEN_CTX_IMAGE: u32 = 0x0005_0002;
 }
 
 /// Exact `mctpCreateTransportHeader(som, eom, seid, deid, seq)` (`mctp_format.h:82`).
@@ -300,6 +310,22 @@ impl RpcHeader {
             rpc_result_private: RPC_RESULT_SENTINEL,
             sequence,
             cpu_rm_gfid: gfid,
+        }
+    }
+
+    /// Constructs an outbound `CONTINUATION_RECORD` (`0x47`) header matching stock `rpc.c`
+    /// `_issueRpcLarge` (`portMemSet(pVgpuRpcHeader, 0, sizeof(rpc_message_header_v))` followed
+    /// by `header_version`, `signature`, `length`, `function = CONTINUATION_RECORD`, `sequence`).
+    pub const fn continuation(payload_bytes: u32, sequence: u32) -> Self {
+        Self {
+            header_version: RPC_HEADER_VERSION,
+            signature: RPC_SIGNATURE,
+            length: payload_bytes.saturating_add(RPC_HEADER_BYTES as u32),
+            function: func::CONTINUATION_RECORD,
+            rpc_result: 0,
+            rpc_result_private: 0,
+            sequence,
+            cpu_rm_gfid: 0,
         }
     }
 
@@ -1875,6 +1901,22 @@ mod tests {
         assert!(asm.is_complete());
         assert_eq!(asm.primary_status(), NvStatus::OK);
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn continuation_header_matches_stock_rpc_c() {
+        let hdr = RpcHeader::continuation(0x1234, 99);
+        let mut raw = [0xffu8; RPC_HEADER_BYTES];
+        hdr.encode(&mut raw).unwrap();
+        let dec = RpcHeader::decode(&raw).unwrap();
+        assert_eq!(dec.header_version, RPC_HEADER_VERSION);
+        assert_eq!(dec.signature, RPC_SIGNATURE);
+        assert_eq!(dec.length, RPC_HEADER_BYTES as u32 + 0x1234);
+        assert_eq!(dec.function, func::CONTINUATION_RECORD);
+        assert_eq!(dec.rpc_result, 0);
+        assert_eq!(dec.rpc_result_private, 0);
+        assert_eq!(dec.sequence, 99);
+        assert_eq!(dec.cpu_rm_gfid, 0);
     }
 
     #[test]
