@@ -59,6 +59,20 @@ class MatrixTests(unittest.TestCase):
     def check(self, rows):
         return qualify({"schema": 1, "candidate_commit": COMMIT, "architectures": rows}, self.root)
 
+    def test_ambiguous_pinned_report_refused(self):
+        a, b = self.row(0x17), self.row(0x19)
+        for suffix in (b',"passed":true}', b',"extra":{"x":1,"x":2}}',
+                       b',"extra":NaN}', b',"extra":1e999}'):
+            with self.subTest(suffix=suffix):
+                row = copy.deepcopy(b)
+                original = (self.root / b["first_open"]["path"]).read_bytes()
+                raw = original[:-1] + suffix
+                path = self.root / "ambiguous.json"
+                path.write_bytes(raw)
+                row["first_open"] = {"path": path.name,
+                                     "sha256": hashlib.sha256(raw).hexdigest()}
+                self.assertFalse(self.check([a, row])["passes_declared_checks"])
+
     def test_two_architectures_required(self):
         a, b = self.row(0x17), self.row(0x19)
         self.assertFalse(self.check([])["passes_declared_checks"])

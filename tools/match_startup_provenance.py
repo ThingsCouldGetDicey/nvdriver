@@ -7,6 +7,7 @@ complete DeviceScope. In particular it never produces a Physical flag.
 import argparse
 import hashlib
 import json
+from evidence_json import loads as load_evidence
 import subprocess
 import tempfile
 from pathlib import Path
@@ -91,7 +92,7 @@ def signed_prestart_match(directory, review_ref, current_ref, key_ref, signature
                               "-inkey",str(d/"key"),"-rawin","-in",str(d/"review"),
                               "-sigfile",str(d/"sig")], capture_output=True, timeout=15)
         require(run.returncode == 0, "review signature verification failed")
-    review = json.loads(raw)
+    review = load_evidence(raw)
     require(isinstance(review, dict), "expected review object")
     result = _match(root, review_ref, review, current_ref, prestart_only=True)
     result["review_signature_verified"] = True

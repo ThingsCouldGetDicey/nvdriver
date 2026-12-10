@@ -7,6 +7,7 @@ checkout. This is content integrity, not an independently witnessed build.
 import argparse
 import hashlib
 import json
+from evidence_json import loads as load_evidence
 from pathlib import Path
 import re
 import shutil
@@ -98,7 +99,7 @@ def validate(receipt, root, commit, module_sha256, kernel):
     raw = paths["audit"].read_bytes()
     require(hashlib.sha256(raw).hexdigest() == artifacts["audit"]["sha256"],
             "build audit changed while reading")
-    audit = json.loads(raw)
+    audit = load_evidence(raw)
     require(audit.get("passed") is True and audit.get("module_checks_run") is True and
             isinstance(audit.get("checks"), dict) and CHECKS <= audit["checks"].keys() and
             all(v is True for v in audit["checks"].values()), "kernel audit incomplete or failed")
