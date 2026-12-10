@@ -318,12 +318,6 @@ impl Regs {
     pub fn wr(&self, a: u32, v: u32) {
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
     }
-
-    pub fn mask(&self, a: u32, m: u32, v: u32) -> u32 {
-        let o = self.rd(a);
-        self.wr(a, (o & !m) | v);
-        o
-    }
 }
 
 // ---- heap ----
@@ -5153,6 +5147,27 @@ pub(crate) fn gmc_active() -> bool {
 pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
     // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
     unsafe { Heap::<Ga10xGsp>::zeroed() }
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    let queues    = fw::Queues::new(3 * GSP_PAGE);
+    let mut shm   = std::vec![0u32; queues.total_bytes() as usize / 4];
+    let mut elem  = std::vec![0; fw::MAX_ELEMENT_BYTES];
+    let mut state = alloc_state().unwrap();
+    let gsp       = state.get();
+    gsp.queues    = queues;
+    gsp.shm_cpu   = shm.as_mut_ptr().cast();
+    gsp.shm_bytes = queues.total_bytes() as usize;
+    gsp.elem      = elem.as_mut_ptr();
+    gsp.running   = published;
+    // A queued zeroed record has no valid RPC header or page count.
+    gsp.shm_wr32(queues.msgq_write_ptr(), u32::from(published)).unwrap();
+
+    let result = run(gsp);
+    assert_eq!(gsp.shm_rd32(queues.cmdq_write_ptr()), u32::from(published));
+    assert!(!gsp.running);
+    result
 }
 
 #[cfg(test)]
