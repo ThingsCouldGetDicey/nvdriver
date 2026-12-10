@@ -5,6 +5,7 @@
 #include <linux/mm.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/vmalloc.h>
 #include <asm/barrier.h>
 #include "gsp_dma_adapter.h"
@@ -160,16 +161,13 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		size_t chunk = min_t(size_t, PAGE_SIZE, fw_len - off);
 		struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
 		dma_addr_t dma;
-		u8 *dst_page;
-		size_t j;
-
 		if (!pg) {
 			nv_rs_gsp_radix3_free(r);
 			return -ENOMEM;
 		}
-		dst_page = (u8 *)page_address(pg);
-		for (j = 0; j < chunk; ++j)
-			WRITE_ONCE(dst_page[j], fw_bytes[off + j]);
+		/* Private normal memory until dma_map_page publishes it. The
+		 * zeroed allocation also preserves padding on the final page. */
+		memcpy(page_address(pg), fw_bytes + off, chunk);
 		dma = dma_map_page(r->dev, pg, 0, PAGE_SIZE, DMA_TO_DEVICE);
 		if (dma_mapping_error(r->dev, dma)) {
 			__free_page(pg);
