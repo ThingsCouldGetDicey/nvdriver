@@ -4557,6 +4557,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     MODESET_OWNER,
+                    control_node,
                     escape,
                     top,
                     params,
@@ -4770,6 +4771,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     owner,
+                    control_node,
                     escape,
                     top,
                     params_slice,
@@ -5855,6 +5857,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
     unsafe {
         if !valid(node) {
             return EINVAL;
+        }
+        // the last file: gpu_release_full frees every device of the GPU
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(gpu_id) = (&*node).gpus.last_open_gpu(minor) {
+            crate::gsp_route::free_channel_groups_of_gpu(
+                &mut *node,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu_id,
+            );
         }
         #[cfg(not(nv_rs_edu_guest))]
         let freed = (&mut *node).gpu_release_full(

@@ -463,7 +463,10 @@ impl msgq_gmc::Regs for PciRegIo<'_> {
         Regs(self.0).rd(reg)
     }
     fn write(&mut self, reg: u32, value: u32) {
-        PciRegIo::write(self, reg, value);
+        let _ = PciRegIo::write(self, reg, value);
+    }
+    fn try_write(&mut self, reg: u32, value: u32) -> bool {
+        PciRegIo::write(self, reg, value) == 0
     }
 }
 
@@ -2315,6 +2318,64 @@ impl fw::LargeRpcIo for Ga10xGsp {
     }
 }
 
+/// [`fw::LargeRpcIo`] adapter for GMCAPI-generation RM RPCs (`CONTINUATION_RECORD` `0x47`).
+struct GmcLargeRpcIo<'a> {
+    gsp: &'a mut Ga10xGsp,
+    max: usize,
+    /// Shared reply deadline across all fragments of one logical large RPC.
+    end: u64,
+    /// Set if `push_gmc_record` failed ambiguously (after `msgqTxSubmitBuffers`), even on record 0.
+    published_on_err: bool,
+}
+
+impl fw::LargeRpcIo for GmcLargeRpcIo<'_> {
+    fn take_seq(&mut self) -> u32 {
+        let s = self.gsp.rpc_seq;
+        self.gsp.rpc_seq = self.gsp.rpc_seq.wrapping_add(1);
+        s
+    }
+
+    fn push_record(
+        &mut self,
+        function: u32,
+        payload: &[u8],
+        seq: u32,
+    ) -> core::result::Result<(), i32> {
+        self.gsp
+            .push_gmc_record(function, payload, seq, self.max, Some(self.end))
+            .map_err(|(e, published)| {
+                if published {
+                    self.published_on_err = true;
+                }
+                e
+            })
+    }
+
+    fn wait_record(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+    ) -> core::result::Result<(u32, usize), i32> {
+        self.gsp
+            .wait_gmc_record(function, seq, rx, self.max, self.end)
+    }
+
+    fn mark_stale_record(&mut self, function: u32, seq: u32) {
+        self.gsp.mark_stale(function, seq);
+    }
+
+    fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
+        self.gsp.error(
+            b"gmc: large rpc reply ended early (fn, len, tx_len)\0",
+            u64::from(function),
+            joined as u64,
+            tx_len as u64,
+            0,
+        );
+    }
+}
+
 impl Ga10xGsp {
     #[inline(never)]
     fn event(&mut self, m: &fw::RpcReply) -> Result<(), i32> {
@@ -2657,48 +2718,80 @@ impl Ga10xGsp {
         })
     }
 
-    /// 615: one RM RPC over the MCTP/NVDM queues (`_kgspRpcSendMessage` with `NVDM_TYPE_RM_RPC`, then
-    /// `_kgspRpcRecvPoll` for function and sequence; the sequence counter is shared with GMCAPI requests). The
-    /// message buffer is zeroed before the header is written (`rpcWriteCommonHeader`), so the tail of the last queue
-    /// element is zero. The reply payload replaces `buf` (up to its length): `(rpc_result, reply payload bytes)`.
-    /// Errors carry whether the request was published, as [`Self::rpc_inplace_staged`]'s do.
+    /// Stages and sends one RM RPC record over the MCTP/NVDM command queue (`_kgspRpcSendMessage` with
+    /// `NVDM_TYPE_RM_RPC`). The message buffer is zeroed before the header is written (`rpcWriteCommonHeader`
+    /// for record 0; zeroed `rpc_message_header_v` for `CONTINUATION_RECORD` per `rpc.c` `_issueRpcLarge`),
+    /// so the tail of the last queue element is zero.
+    ///
+    /// Returns `Err((errno, published))`: `ETIMEDOUT`, `E2BIG`, and `EFAULT` return before
+    /// `msgqTxSubmitBuffers`, so nothing was published; any other error is ambiguous and counted as published
+    /// (with `(function, seq)` marked stale).
     #[inline(never)]
-    fn rpc_gmc(
+    fn push_gmc_record(
         &mut self,
         function: u32,
-        buf: &mut [u8],
-        tx_len: usize,
-    ) -> Result<(u32, usize), (i32, bool)> {
-        use nv_rs_core::gpu::gsp_rpc::{RpcHeader, NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
-        let max = gsp_gmc::gmc::max_rpc_size() as usize;
-        if tx_len + RPC_HEADER_BYTES > max {
+        payload: &[u8],
+        seq: u32,
+        max: usize,
+        deadline: Option<u64>,
+    ) -> Result<(), (i32, bool)> {
+        use nv_rs_core::gpu::gsp_rpc::{func, RpcHeader, NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
+        if payload.len() + RPC_HEADER_BYTES > max {
             return Err((E2BIG, false));
         }
-        // before the request is staged: the drain below uses the same element scratch
-        self.gmc_head_settled().map_err(|e| (e, false))?;
-        let seq = self.rpc_seq;
-        self.rpc_seq = self.rpc_seq.wrapping_add(1);
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let msg = &mut elem[ELEM_PAYLOAD..ELEM_PAYLOAD + max];
         fw::zero(msg);
-        RpcHeader::request(function, tx_len as u32, seq, 0)
-            .encode(msg)
-            .map_err(|_| (EINVAL, false))?;
+        let hdr = if function == func::CONTINUATION_RECORD {
+            RpcHeader::continuation(payload.len() as u32, seq)
+        } else {
+            RpcHeader::request(function, payload.len() as u32, seq, 0)
+        };
+        hdr.encode(msg).map_err(|_| (EINVAL, false))?;
         fw::copy(
-            &mut msg[RPC_HEADER_BYTES..RPC_HEADER_BYTES + tx_len],
-            &buf[..tx_len],
+            &mut msg[RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload.len()],
+            payload,
         );
-        // the write pointer moves only in msgqTxSubmitBuffers: no room before it (ETIMEDOUT), a record too long
-        // (E2BIG) or a failed copy into the queue (EFAULT) published nothing; any other failure is counted as
-        // published (ambiguous)
-        self.send_gmc(NVDM_TYPE_RM_RPC, (RPC_HEADER_BYTES + tx_len) as u32)
-            .map_err(|e| (e, e != ETIMEDOUT && e != E2BIG && e != EFAULT))?;
-        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        // the write pointer moves only after a successful BAR0 head write in msgqTxSubmitBuffers:
+        // no room or expired deadline before it (ETIMEDOUT), a record too long (E2BIG), a failed
+        // queue copy (EFAULT), or a refused head write before writel (ENODEV) published nothing;
+        // any other failure is counted as published (ambiguous)
+        self.send_gmc_until(
+            NVDM_TYPE_RM_RPC,
+            (RPC_HEADER_BYTES + payload.len()) as u32,
+            deadline,
+        )
+        .map_err(|e| {
+            let published = e != ETIMEDOUT && e != E2BIG && e != EFAULT && e != ENODEV;
+            if published {
+                self.mark_stale(function, seq);
+            }
+            (e, published)
+        })
+    }
+
+    /// Waits for one RM RPC reply record `(function, seq)` over the MCTP/NVDM status queue
+    /// (`_kgspRpcRecvPoll`) until `end`, copying up to `rx.len()` payload bytes into `rx` and
+    /// returning `(rpc_result, payload_bytes)`. Marks `(function, seq)` stale if the wait aborts
+    /// before the reply arrives so any late reply is dropped by [`Self::rpc_event_gmc`].
+    #[inline(never)]
+    fn wait_gmc_record(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+        max: usize,
+        end: u64,
+    ) -> Result<(u32, usize), i32> {
+        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
         loop {
             match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
                 Ok(true) => break,
                 Ok(false) => {}
-                Err(e) => return Err((e, true)),
+                Err(e) => {
+                    self.mark_stale(function, seq);
+                    return Err(e);
+                }
             }
             if now_ns() > end {
                 self.error(
@@ -2709,24 +2802,97 @@ impl Ga10xGsp {
                     0,
                 );
                 self.dump_gmc();
-                return Err((ETIMEDOUT, true));
+                self.mark_stale(function, seq);
+                return Err(ETIMEDOUT);
             }
             sleep_us(20);
         }
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
-        // the reply is read from its own record only: a length past the record is a malformed reply
+        // the reply is read from its own record only: a length past the record or max_rpc_size is malformed
         let payload = status_payload(elem);
-        let m = fw::RpcReply::parse(payload).map_err(|_| (EIO, true))?;
-        if m.length as usize > payload.len() {
-            return Err((EIO, true));
-        }
-        let n = (m.length as usize)
-            .saturating_sub(RPC_HEADER_BYTES)
-            .min(max - RPC_HEADER_BYTES);
-        let c = n.min(buf.len());
+        let m = match fw::RpcReply::parse(payload) {
+            Ok(m) if (m.length as usize) <= payload.len() && (m.length as usize) <= max => m,
+            _ => return Err(EIO),
+        };
+        let n = m.payload_len();
+        let c = n.min(rx.len());
         let from = ELEM_PAYLOAD + RPC_HEADER_BYTES;
-        fw::copy(&mut buf[..c], &elem[from..from + c]);
+        fw::copy(&mut rx[..c], &elem[from..from + c]);
         Ok((m.result, n))
+    }
+
+    /// Multi-record GMCAPI RM RPC (`CONTINUATION_RECORD` `0x47`), matching stock `rpc.c` `_issueRpcLarge`
+    /// and paralleling 580's [`Self::rpc_large`] using the caller's scratch buffer (no large stack arrays).
+    #[inline(never)]
+    fn rpc_gmc_large(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+        max: usize,
+        max_payload: usize,
+    ) -> Result<(u32, usize), (i32, bool)> {
+        let buf_len = buf.len();
+        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        let mut io = GmcLargeRpcIo {
+            gsp: self,
+            max,
+            end,
+            published_on_err: false,
+        };
+        let res = fw::rpc_large_for(&mut io, function, buf, tx_len, max_payload);
+        let published_on_err = io.published_on_err;
+        res.map_err(|e| match e {
+            fw::LargeRpcErr::TooLarge => (E2BIG, false),
+            fw::LargeRpcErr::Push(e, pushed) => (e, pushed || published_on_err),
+            fw::LargeRpcErr::Wait(e) => (e, true),
+            fw::LargeRpcErr::Overflow(len) => {
+                self.error(
+                    b"gmc: large rpc reply does not fit the buffer (fn, len, buf)\0",
+                    u64::from(function),
+                    len as u64,
+                    buf_len as u64,
+                    0,
+                );
+                (EIO, true)
+            }
+        })
+    }
+
+    /// 615+: one RM RPC over the MCTP/NVDM queues (`_kgspRpcSendMessage` with `NVDM_TYPE_RM_RPC`, then
+    /// `_kgspRpcRecvPoll` for function and sequence; the sequence counter is shared with GMCAPI requests).
+    /// Requests larger than a single queue element are fragmented across `CONTINUATION_RECORD` (`0x47`)
+    /// records via [`Self::rpc_gmc_large`], matching stock `rpc.c` `_issueRpcLarge`. The reply payload
+    /// replaces `buf` (up to its length): `(rpc_result, reply payload bytes)`. Errors carry whether the
+    /// request was published, as [`Self::rpc_inplace_staged`]'s do.
+    #[inline(never)]
+    fn rpc_gmc(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+    ) -> Result<(u32, usize), (i32, bool)> {
+        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+        let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
+        let Some(max_payload) = max.checked_sub(RPC_HEADER_BYTES).filter(|&m| m > 0) else {
+            return Err((E2BIG, false));
+        };
+        if tx_len > max_payload
+            && fw::rpc_records_for(tx_len, max_payload) > fw::RPC_LARGE_MAX_RECORDS
+        {
+            return Err((E2BIG, false));
+        }
+        // before the request is staged: the drain below uses the same element scratch
+        self.gmc_head_settled().map_err(|e| (e, false))?;
+        if tx_len > max_payload {
+            return self.rpc_gmc_large(function, buf, tx_len, max, max_payload);
+        }
+        let seq = self.rpc_seq;
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        self.push_gmc_record(function, &buf[..tx_len], seq, max, None)?;
+        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        self.wait_gmc_record(function, seq, buf, max, end)
+            .map_err(|e| (e, true))
     }
 
     /// Whether the DMA context is closed: GSP-RM and the falcons are stopped and their system memory freed.
@@ -4319,19 +4485,73 @@ impl Ga10xGsp {
     /// reference waits up to 1 s per element; here the whole record gets 1 s per element.
     #[inline(never)]
     fn send_gmc(&mut self, nvdm_type: u8, size: u32) -> Result<(), i32> {
+        self.send_gmc_until(nvdm_type, size, None)
+    }
+
+    /// [`Self::send_gmc`] capped by an optional shared `deadline` (nanoseconds): refuses to wait
+    /// or publish the command-head write past `deadline`, returning `ETIMEDOUT` before publishing.
+    #[inline(never)]
+    fn send_gmc_until(
+        &mut self,
+        nvdm_type: u8,
+        size: u32,
+        deadline: Option<u64>,
+    ) -> Result<(), i32> {
+        struct DeadlineRegs<'a> {
+            inner: PciRegIo<'a>,
+            deadline: Option<u64>,
+            expired: bool,
+        }
+        impl msgq_gmc::Regs for DeadlineRegs<'_> {
+            fn read(&mut self, reg: u32) -> u32 {
+                msgq_gmc::Regs::read(&mut self.inner, reg)
+            }
+            fn write(&mut self, reg: u32, value: u32) {
+                msgq_gmc::Regs::write(&mut self.inner, reg, value);
+            }
+            fn try_write(&mut self, reg: u32, value: u32) -> bool {
+                if self.deadline.is_some_and(|d| now_ns() > d) {
+                    self.expired = true;
+                    return false;
+                }
+                msgq_gmc::Regs::try_write(&mut self.inner, reg, value)
+            }
+        }
+        if deadline.is_some_and(|d| now_ns() > d) {
+            self.error(
+                b"gmc: command queue: rpc deadline expired before send (nvdm type, bytes)\0",
+                u64::from(nvdm_type),
+                u64::from(size),
+                0,
+                0,
+            );
+            return Err(ETIMEDOUT);
+        }
         let (cmd, stat) = Self::stat_queue_offset_gmc();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let elements = msgq_gmc::bytes_to_elements(msgq_gmc::ELEMENT_HDR_BYTES.saturating_add(size));
-        let end = now_ns() + u64::from(elements.max(1)) * 1_000_000_000;
+        let default_end = now_ns() + u64::from(elements.max(1)) * 1_000_000_000;
+        let end = match deadline {
+            Some(d) => default_end.min(d),
+            None => default_end,
+        };
         let mut mem = ShmMem {
             dma: &mut self.dma,
             shm: self.shm,
             cmd,
             stat,
         };
+        let mut regs = DeadlineRegs {
+            inner: PciRegIo(
+                self.pci,
+                self.tearing_down.then_some(&self.teardown_write_failed),
+            ),
+            deadline,
+            expired: false,
+        };
         let r = msgq_gmc::send_command(
             &mut self.mq,
-            &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)),
+            &mut regs,
             &mut mem,
             elem,
             nvdm_type,
@@ -4346,9 +4566,27 @@ impl Ga10xGsp {
             },
         );
         if let Err(e) = r {
+            if e == msgq_gmc::QueueError::RegWrite && regs.expired {
+                self.error(
+                    b"gmc: command queue: rpc deadline expired before publish (nvdm type, bytes)\0",
+                    u64::from(nvdm_type),
+                    u64::from(size),
+                    0,
+                    0,
+                );
+                return Err(ETIMEDOUT);
+            }
             if e == msgq_gmc::QueueError::Memory {
                 self.error(
                     b"gmc: command queue: shared memory write failed (nvdm type, bytes)\0",
+                    u64::from(nvdm_type),
+                    u64::from(size),
+                    0,
+                    0,
+                );
+            } else if e == msgq_gmc::QueueError::RegWrite {
+                self.error(
+                    b"gmc: command queue: head register write refused (nvdm type, bytes)\0",
                     u64::from(nvdm_type),
                     u64::from(size),
                     0,
@@ -4363,11 +4601,12 @@ impl Ga10xGsp {
                     0,
                 );
             }
-            // the first three return before msgqTxSubmitBuffers, so the record was not published
+            // the first four return without advancing the command head, so the record was not published
             return Err(match e {
                 msgq_gmc::QueueError::BusyRetry => ETIMEDOUT,
                 msgq_gmc::QueueError::InvalidParamStruct => E2BIG,
                 msgq_gmc::QueueError::Memory => EFAULT,
+                msgq_gmc::QueueError::RegWrite => ENODEV,
                 _ => EIO,
             });
         }
@@ -4582,6 +4821,28 @@ impl Ga10xGsp {
                 return Ok(());
             }
         };
+        if self.take_stale(m.function, m.sequence) {
+            if m.result != 0 {
+                self.error(
+                    b"gmc: dropped reply carried an error (function, result, private, seq)\0",
+                    u64::from(m.function),
+                    u64::from(m.result),
+                    u64::from(m.result_private),
+                    u64::from(m.sequence),
+                );
+            }
+            return Ok(());
+        }
+        if m.function == nv_rs_core::gpu::gsp_rpc::func::CONTINUATION_RECORD {
+            self.note(
+                b"gmc: unsolicited continuation record dropped (result, seq, len)\0",
+                u64::from(m.result),
+                u64::from(m.sequence),
+                u64::from(m.length),
+                0,
+            );
+            return Ok(());
+        }
         if m.function == function::EVENT_RUN_CPU_SEQUENCER {
             self.error(b"gmc: GSP_RUN_CPU_SEQUENCER received (no CPU sequencer on the GMCAPI path): ignored (length)\0", u64::from(m.length), 0, 0, 0);
             return Ok(());
