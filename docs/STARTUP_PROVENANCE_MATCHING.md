@@ -94,3 +94,10 @@ Do not generate a signing key on behalf of a real reviewer or treat
 a synthetic test signature as a physical qualification.
 
 Qualification matrix schema 2 requires content-pinned build receipts for every architecture. The matcher revalidates them through the existing qualification gate and reports all_build_receipts_checked. Legacy matrix schema 1 reports false; neither mode independently proves source linkage or authorizes activation. The matrix schema is independent of the review/capture envelope schema.
+
+For both full and signed pre-start comparisons, the current envelope must
+select the last begin record for its BDF in the supplied log. An incomplete
+later attempt still supersedes an earlier successful one. Other BDFs remain
+independent; the reviewed historical reference may select its exact pinned
+attempt. This is consistency within the supplied log, not proof that the log
+is complete or that no newer device activity occurred outside it.
