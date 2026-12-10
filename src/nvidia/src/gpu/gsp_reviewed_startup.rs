@@ -16,6 +16,7 @@ pub const fn requirement(stage: Stage) -> Requirement {
         Stage::Display => (K::Display, 0),
         Stage::Telemetry(_) => (K::PowerThermal, 0),
         Stage::CopyClassDatabase => (K::Copy, 0),
+        Stage::CopyPceLce => (K::Copy, 1),
         Stage::Events => (K::InterruptReset, 0),
     };
     Requirement {
