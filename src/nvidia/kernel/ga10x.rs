@@ -60,7 +60,7 @@ fn boot_clk_offsets_mhz() -> (i32, i32) {
     }
 }
 
-const MAX_GPUS: usize = 8;
+pub(crate) const MAX_GPUS: usize = 8;
 const DUP_OBJECT_PAYLOAD_BYTES: usize = 28;
 const FREE: u32 = 0;
 const BOOTING: u32 = 1;
@@ -330,7 +330,7 @@ enum SubdevCtrlErr {
 
 /// Two elements: a control larger than one element (0x2080e0af, 80904 B, `nvidia-smi -lgc`) plus its header goes
 /// as a large RPC (`Ga10xGsp::rpc_large`), and its reply is joined here.
-const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
+pub(crate) const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
     pub(crate) fn acquire_nvenc_overflow(&mut self, client: u32, object: u32) -> bool {
