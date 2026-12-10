@@ -240,6 +240,11 @@ class MatchTests(unittest.TestCase):
             run(c=changed)
         with self.assertRaisesRegex(ValueError,"prestart input must end"):
             run(c=self.envelope("post-signed",[x.replace("generation=7","generation=8") for x in records],8))
+        later = prefix[0].replace("attempt=10", "attempt=11").replace("generation=8", "generation=9")
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            run(c=self.envelope("superseded-signed", prefix + [later], 8))
+        other = later.replace("0d:00.0", "0e:00.0")
+        self.assertTrue(run(c=self.envelope("other-device-signed", prefix + [other], 8))["prestart_match"])
         modified = self.report("signed.json",dict(review,extra="changed"))
         with self.assertRaisesRegex(ValueError,"signature verification failed"):
             run(r=modified)
@@ -258,6 +263,23 @@ class MatchTests(unittest.TestCase):
         ref3,sig3 = sign(bad)
         with self.assertRaisesRegex(ValueError,"incomplete startup"):
             run(r=ref3,signature=sig3)
+
+    def test_current_cannot_select_a_superseded_device_attempt(self):
+        records = [s.replace("generation=7", "generation=8") for s in lines(1)]
+        later = records[0].replace("attempt=10", "attempt=11").replace("generation=8", "generation=9")
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            self.run_match(current=self.envelope("superseded", records + [later], 8))
+        # Later attempts on a different BDF do not invalidate this device.
+        other = later.replace("0d:00.0", "0e:00.0")
+        self.assertTrue(self.run_match(current=self.envelope("independent", records + [other], 8))["observation_match"])
+        # A reviewed reference is historical, not a claim of latest state.
+        review = dict(self.review, reference=self.envelope("historical", lines(1) + [later]))
+        self.assertTrue(self.run_match(review=review)["observation_match"])
+        # Reject an attempt superseded in begin order even if its numeric
+        # counter happens to be lower in the captured log.
+        lower = later.replace("attempt=11", "attempt=9")
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            self.run_match(current=self.envelope("later-lower", records + [lower], 8))
 
     def test_incomplete_and_replay(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):
