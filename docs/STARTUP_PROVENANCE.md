@@ -102,6 +102,13 @@ attestation. V4 non-FMC capture requires all those records and the
 applicable auxiliary inputs; FMC retains the bootloader-only auxiliary set.
 The exact matcher compares these additional fields and format as before.
 
+The compiled-interface stream domain v2 additionally fingerprints the selected
+GMC profile major release, continuation-record function ID, plaintext/encrypted
+RPC length bounds, large-record/stale-slot limits and the eleven compiled
+GMCAPI command IDs. This is definition coverage, not evidence of actual
+command availability or behavior. V1 stream digests cannot match the new
+stream; older captures remain parseable and require their exact original digest.
+
 ## Version 5 pre-start and post-start evidence
 
 V5 records the actual selected StartupPlan's versioned policy bits immediately
