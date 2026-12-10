@@ -3644,6 +3644,54 @@ fn event_class_rules() {
     assert_eq!(world.node.classes.events.event_count(), 0);
 }
 
+/// An OS event on an `NV01_CONTEXT_DMA` (0x0002): 580.178.04 `ContextDma` is an `INotifier`, so
+/// the event registers against it and the registration goes with it (`CliDelObjectEvents`).
+#[test]
+fn event_on_a_context_dma_source() {
+    const CTXDMA: u32 = 0x5c00_00c0;
+    const EVENT: u32 = 0x5c00_00c1;
+    let mut world = World::new();
+    let client = world.client;
+    let who = world.who;
+    world.call(
+        &who,
+        event::ESC_ALLOC_OS_EVENT,
+        false,
+        &os_event(client, 0x24),
+        &[],
+        &mut [],
+    );
+    let mut top = [0u8; 0x30];
+    put(&mut top, 0, client);
+    put(&mut top, 4, CTXDMA);
+    put(&mut top, 8, EVENT);
+    put(&mut top, 12, 0x79);
+    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    // hParentClient 0 puts the event object under the client: it outlives its source.
+    for notifier_client in [client, 0] {
+        assert_eq!(world.alloc(DEVICE, CTXDMA, 0x0002, &[0u8; 0x20]).0, 0);
+        let params = event_params(notifier_client, 0, 0x24);
+        // A failed object insert takes the registration back.
+        world.node.classes.fail_entry_insert = true;
+        let (_, out, _) = world.call(&who, escape::RM_ALLOC, false, &top, &params, &mut []);
+        world.node.classes.fail_entry_insert = false;
+        assert_eq!(word(&out, 40), status::INSUFFICIENT_RESOURCES.0);
+        assert!(world.node.classes.events.event(client, EVENT).is_none());
+        let (result, out, _) = world.call(&who, escape::RM_ALLOC, false, &top, &params, &mut []);
+        assert_eq!((result, word(&out, 40)), (0, 0));
+        let registered = world.node.classes.events.event(client, EVENT).unwrap();
+        assert_eq!((registered.source, registered.notify_index), (CTXDMA, 0));
+        assert_eq!(world.free(CTXDMA), 0);
+        assert!(world.node.classes.events.event(client, EVENT).is_none());
+        assert_eq!(
+            world.node.server.object(client, EVENT).map(|o| o.parent),
+            (notifier_client == 0).then_some(client)
+        );
+    }
+    assert_eq!(world.free(EVENT), 0);
+    assert_eq!(world.free(client), 0);
+}
+
 /// The kernel node has no hardware side: after their parameter checks the channel classes
 /// answer NOT_SUPPORTED and leave nothing behind.
 #[test]
