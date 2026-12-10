@@ -8,6 +8,7 @@ attestation, kernel safety, or whole-driver qualification.
 import argparse
 import hashlib
 import json
+from evidence_json import loads as load_evidence
 from pathlib import Path
 import re
 
@@ -31,7 +32,7 @@ def checked_report(root, ref):
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f"{name}: digest mismatch")
-    obj = json.loads(raw)
+    obj = load_evidence(raw)
     if not isinstance(obj, dict):
         raise ValueError(f"{name}: expected object")
     return obj
@@ -149,7 +150,7 @@ def main():
     parser.add_argument("--artifact-dir", type=Path, required=True)
     args = parser.parse_args()
     try:
-        result = qualify(json.loads(args.matrix.read_text()), args.artifact_dir)
+        result = qualify(load_evidence(args.matrix.read_text()), args.artifact_dir)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))
