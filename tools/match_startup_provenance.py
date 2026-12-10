@@ -35,7 +35,7 @@ def checked_bytes(root, ref):
     return raw
 
 
-def scope(root, envelope, *, prestart_only=False):
+def scope(root, envelope, *, prestart_only=False, require_latest=False):
     for key in ("host_id", "kernel", "firmware", "lifetime", "bdf"):
         value = envelope[key]
         require(isinstance(value, str) and bool(value.strip()), f"missing {key}")
@@ -47,9 +47,21 @@ def scope(root, envelope, *, prestart_only=False):
                 f"invalid {key}")
     raw = checked_bytes(root, envelope["log"])
     rows = parse(raw.decode("utf-8", errors="strict"))
-    chosen = [r for r in rows if r["bdf"] == envelope["bdf"] and r["attempt"] == envelope["attempt"]]
-    require(len(chosen) == 1, "exact capture attempt not found")
-    row = chosen[0]
+    # The parser preserves begin-record order. A fresh observation must
+    # not select an older successful attempt when this device has begun
+    # another one (even if the later attempt failed or is incomplete).
+    # A reviewed historical reference can still pin an exact older attempt.
+    row = None
+    latest = None
+    for candidate in rows:
+        if candidate["bdf"] != envelope["bdf"]:
+            continue
+        latest = candidate
+        if candidate["attempt"] == envelope["attempt"]:
+            require(row is None, "ambiguous capture attempt")
+            row = candidate
+    require(row is not None, "exact capture attempt not found")
+    require(not require_latest or row is latest, "current capture superseded by later device attempt")
     require(row["generation"] == envelope["generation"], "capture generation mismatch")
     if prestart_only:
         require(row["format"] == 5 and row.get("prestart_complete") is True,
@@ -113,7 +125,7 @@ def _match(root, review_ref, review, current_ref, *, prestart_only=False):
     result = qualify(matrix, root)
     require(result["passes_declared_checks"] is True, "qualification matrix did not pass")
     reference = review["reference"]
-    old, new = scope(root, reference), scope(root, current, prestart_only=prestart_only)
+    old, new = scope(root, reference), scope(root, current, prestart_only=prestart_only, require_latest=True)
     for key in ("candidate_commit", "module_sha256", "host_id", "kernel", "firmware", "bdf"):
         require(reference[key] == current[key], f"{key} differs from reviewed capture")
     require(current["candidate_commit"] == matrix["candidate_commit"], "matrix commit mismatch")
