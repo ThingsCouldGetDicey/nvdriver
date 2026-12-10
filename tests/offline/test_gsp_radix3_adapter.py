@@ -28,6 +28,9 @@ struct device { int unused; };
 struct nv_rs_pci { struct device dev; };
 struct page { u8 bytes[PAGE_SIZE]; };
 static int leases, allocations, mappings, calls, fail_at, published;
+static int zero_pages, full_pages;
+static const u8 *expected_fw;
+static size_t expected_len, mapped_bytes;
 static bool fail(void) { return ++calls == fail_at; }
 static void *alloc_zero(size_t n, size_t bytes) {
     if (fail()) return NULL;
@@ -45,12 +48,32 @@ static bool nv_rs_pci_get(struct nv_rs_pci *p) {
 static void nv_rs_pci_put(struct nv_rs_pci *p) { (void)p; --leases; }
 static bool nv_rs_pci_is_removed(struct nv_rs_pci *p) { (void)p; return false; }
 static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { return &p->dev; }
-#define alloc_page(f) alloc_zero(1,sizeof(struct page))
+static struct page *alloc_page(int flags) {
+    if (fail()) return NULL;
+    struct page *p;
+    if (flags & __GFP_ZERO) {
+        ++zero_pages; p = calloc(1, sizeof(*p));
+    } else {
+        ++full_pages; p = malloc(sizeof(*p));
+#ifndef BENCHMARK
+        if (p) memset(p->bytes, 0xa5, PAGE_SIZE);
+#endif
+    }
+    assert(p); ++allocations; return p;
+}
 #define __free_page(p) release(p)
 #define page_address(p) ((p)->bytes)
 static dma_addr_t dma_map_page(struct device *d, struct page *p, size_t off,
                                size_t n, int dir) {
     (void)d; assert(off == 0 && n == PAGE_SIZE && dir == DMA_TO_DEVICE);
+    /* Check content at map time, before firmware can see the address. */
+    if (expected_fw) {
+        assert(mapped_bytes < expected_len);
+        size_t len = min_t(size_t, PAGE_SIZE, expected_len - mapped_bytes);
+        assert(!memcmp(p->bytes, expected_fw + mapped_bytes, len));
+        for (size_t i = len; i < PAGE_SIZE; ++i) assert(p->bytes[i] == 0);
+        mapped_bytes += len;
+    }
     if (fail()) return DMA_MAPPING_ERROR;
     ++mappings; return (uintptr_t)p->bytes;
 }
@@ -77,7 +100,8 @@ static int exercise(size_t len, int injected) {
     u8 *fw = malloc(len);
     assert(fw);
     for (size_t i = 0; i < len; ++i) fw[i] = (u8)(i*37+11);
-    calls = published = 0; fail_at = injected;
+    calls = published = zero_pages = full_pages = 0; fail_at = injected;
+    expected_fw = fw; expected_len = len; mapped_bytes = 0;
     u64 dma = 123; void *handle = (void *)1;
     int rc = nv_rs_gsp_radix3_alloc(&pci, fw, len, &dma, &handle);
     if (injected) {
@@ -86,6 +110,9 @@ static int exercise(size_t len, int injected) {
         assert(rc == 0 && handle && published == 1);
         struct nv_rs_gsp_radix3 *r = handle;
         assert(dma == r->lvl0_dma && leases == 1);
+        assert(mapped_bytes == len);
+        assert(zero_pages == (len % PAGE_SIZE != 0));
+        assert(full_pages == len / PAGE_SIZE);
         assert(r->num_data == (len+PAGE_SIZE-1)/PAGE_SIZE);
         for (size_t i = 0; i < r->num_data; ++i) {
             size_t n = min_t(size_t,PAGE_SIZE,len-i*PAGE_SIZE);
@@ -101,6 +128,7 @@ static int exercise(size_t len, int injected) {
         nv_rs_gsp_radix3_free(handle);
     }
     assert(leases == 0 && allocations == 0 && mappings == 0);
+    expected_fw = NULL;
     free(fw);
     return calls;
 }
