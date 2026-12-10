@@ -693,6 +693,52 @@ pub const FREE_PAYLOAD_BYTES: usize = 0x10;
 /// Fixed payload byte size of `DUP_OBJECT` (`func::DUP_OBJECT = 0x15`, `_nv054887rm`).
 pub const DUP_OBJECT_PAYLOAD_BYTES: usize = 0x1c;
 
+/// Encodes a fixed header of little-endian `u32` fields followed by `params`.
+/// The last field is the header's `params_size`. Byte loops keep the kernel
+/// object free of `memcpy`/`memset`.
+fn encode_header(
+    fields: &[u32],
+    params: &[u8],
+    out: &mut [u8],
+    header_bytes: usize,
+) -> Result<usize, Error> {
+    let total = header_bytes
+        .checked_add(params.len())
+        .ok_or(Error::BadLength)?;
+    if out.len() < total || fields.last().copied().unwrap_or(0) as usize != params.len() {
+        return Err(Error::BufferTooSmall);
+    }
+    idx::zero(&mut out[..header_bytes]);
+    for (i, &field) in fields.iter().enumerate() {
+        idx::put_u32(out, i * 4, field);
+    }
+    idx::copy(&mut out[header_bytes..total], params);
+    Ok(total)
+}
+
+/// Decodes a fixed header and returns its fields and the bounded body. The last
+/// field is the header's `params_size`.
+fn decode_header<'a, const N: usize>(
+    bytes: &'a [u8],
+    header_bytes: usize,
+    fields: &mut [u32; N],
+) -> Result<&'a [u8], Error> {
+    if bytes.len() < header_bytes {
+        return Err(Error::BufferTooSmall);
+    }
+    for (i, field) in fields.iter_mut().enumerate() {
+        let o = i * 4;
+        *field = u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    }
+    let total = header_bytes
+        .checked_add(fields[N - 1] as usize)
+        .ok_or(Error::BadLength)?;
+    if total > bytes.len() {
+        return Err(Error::BadLength);
+    }
+    Ok(&bytes[header_bytes..total])
+}
+
 /// Exact 40-byte `rpc_gsp_rm_control_v03_00` header (`_nv054869rm` `[A]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RmControlHeader {
@@ -705,43 +751,33 @@ pub struct RmControlHeader {
 
 impl RmControlHeader {
     pub fn encode(&self, params: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        let total = RM_CONTROL_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(Error::BadLength)?;
-        if out.len() < total || self.params_size as usize != params.len() {
-            return Err(Error::BufferTooSmall);
-        }
-        // byte loops (`le::idx`): the kernel builds its requests with this, and a run-time length copy would be `memcpy`
-        idx::zero(&mut out[..RM_CONTROL_HEADER_BYTES]);
-        idx::put_u32(out, 0x00, self.client);
-        idx::put_u32(out, 0x04, self.object);
-        idx::put_u32(out, 0x08, self.cmd);
-        idx::put_u32(out, 0x0c, self.status);
-        idx::put_u32(out, 0x10, self.params_size);
-        idx::copy(&mut out[RM_CONTROL_HEADER_BYTES..total], params);
-        Ok(total)
+        encode_header(
+            &[
+                self.client,
+                self.object,
+                self.cmd,
+                self.status,
+                self.params_size,
+            ],
+            params,
+            out,
+            RM_CONTROL_HEADER_BYTES,
+        )
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
-        if bytes.len() < RM_CONTROL_HEADER_BYTES {
-            return Err(Error::BufferTooSmall);
-        }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            client: rd(0x00),
-            object: rd(0x04),
-            cmd: rd(0x08),
-            status: rd(0x0c),
-            params_size: rd(0x10),
-        };
-        let total = RM_CONTROL_HEADER_BYTES
-            .checked_add(hdr.params_size as usize)
-            .ok_or(Error::BadLength)?;
-        if total > bytes.len() {
-            return Err(Error::BadLength);
-        }
-        Ok((hdr, &bytes[RM_CONTROL_HEADER_BYTES..total]))
+        let mut f = [0u32; 5];
+        let body = decode_header(bytes, RM_CONTROL_HEADER_BYTES, &mut f)?;
+        Ok((
+            Self {
+                client: f[0],
+                object: f[1],
+                cmd: f[2],
+                status: f[3],
+                params_size: f[4],
+            },
+            body,
+        ))
     }
 }
 
@@ -758,45 +794,35 @@ pub struct RmAllocHeader {
 
 impl RmAllocHeader {
     pub fn encode(&self, params: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        let total = RM_ALLOC_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(Error::BadLength)?;
-        if out.len() < total || self.params_size as usize != params.len() {
-            return Err(Error::BufferTooSmall);
-        }
-        // byte loops (`le::idx`), as in `RmControlHeader::encode`
-        idx::zero(&mut out[..RM_ALLOC_HEADER_BYTES]);
-        idx::put_u32(out, 0x00, self.client);
-        idx::put_u32(out, 0x04, self.parent);
-        idx::put_u32(out, 0x08, self.object);
-        idx::put_u32(out, 0x0c, self.class);
-        idx::put_u32(out, 0x10, self.status);
-        idx::put_u32(out, 0x14, self.params_size);
-        idx::copy(&mut out[RM_ALLOC_HEADER_BYTES..total], params);
-        Ok(total)
+        encode_header(
+            &[
+                self.client,
+                self.parent,
+                self.object,
+                self.class,
+                self.status,
+                self.params_size,
+            ],
+            params,
+            out,
+            RM_ALLOC_HEADER_BYTES,
+        )
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
-        if bytes.len() < RM_ALLOC_HEADER_BYTES {
-            return Err(Error::BufferTooSmall);
-        }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            client: rd(0x00),
-            parent: rd(0x04),
-            object: rd(0x08),
-            class: rd(0x0c),
-            status: rd(0x10),
-            params_size: rd(0x14),
-        };
-        let total = RM_ALLOC_HEADER_BYTES
-            .checked_add(hdr.params_size as usize)
-            .ok_or(Error::BadLength)?;
-        if total > bytes.len() {
-            return Err(Error::BadLength);
-        }
-        Ok((hdr, &bytes[RM_ALLOC_HEADER_BYTES..total]))
+        let mut f = [0u32; 6];
+        let body = decode_header(bytes, RM_ALLOC_HEADER_BYTES, &mut f)?;
+        Ok((
+            Self {
+                client: f[0],
+                parent: f[1],
+                object: f[2],
+                class: f[3],
+                status: f[4],
+                params_size: f[5],
+            },
+            body,
+        ))
     }
 }
 
@@ -2011,5 +2037,45 @@ mod tests {
         ring2.consume(4);
         assert_eq!(ring2.read_ptr, 12);
         assert_eq!(ring2.free_pages(), 4);
+    }
+    #[test]
+    fn gsp_rm_headers_reject_bad_sizes_and_short_bodies() {
+        let ctrl = RmControlHeader {
+            client: 1,
+            object: 2,
+            cmd: 3,
+            status: 0,
+            params_size: 4,
+        };
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            ctrl.encode(&[1, 2, 3], &mut buf),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            ctrl.encode(&[1, 2, 3, 4], &mut [0u8; 8]),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            RmControlHeader::decode(&[0u8; 8]),
+            Err(Error::BufferTooSmall)
+        );
+        let mut short_body = [0u8; RM_CONTROL_HEADER_BYTES];
+        idx::put_u32(&mut short_body, 0x10, 16);
+        assert_eq!(RmControlHeader::decode(&short_body), Err(Error::BadLength));
+
+        let alloc = RmAllocHeader {
+            client: 1,
+            parent: 2,
+            object: 3,
+            class: 4,
+            status: 0,
+            params_size: 2,
+        };
+        assert_eq!(alloc.encode(&[1], &mut buf), Err(Error::BufferTooSmall));
+        assert_eq!(RmAllocHeader::decode(&[0u8; 4]), Err(Error::BufferTooSmall));
+        let mut short_body = [0u8; RM_ALLOC_HEADER_BYTES];
+        idx::put_u32(&mut short_body, 0x14, 16);
+        assert_eq!(RmAllocHeader::decode(&short_body), Err(Error::BadLength));
     }
 }

@@ -10,7 +10,7 @@
 //! controls marked neither NON_PRIVILEGED nor PRIVILEGED kernel-only; the parameter size; the caller owns the
 //! client); the controls that are the kernel side's own are answered here; when GSP-RM refuses one, nvdriver's own
 //! answer is used. Frees and file closes are mirrored. All entry points run under the RM API node's lock.
-use crate::ga10x::{self, Ga10xGpu};
+use crate::ga10x::{self, Ga10xGpu, is_ga10x_ambiguous_staged};
 use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
@@ -475,13 +475,12 @@ fn scratch(len: usize) -> &'static mut [u8] {
     b
 }
 
-/// Returns `true` when a staged GSP-RM RPC result is ambiguous (post-publication transport/wait
-/// error or `NV_ERR_TIMEOUT` `0x65`), distinguishing pre-publication errors (`Err((_, false))`,
-/// such as an already-stopped transport returning `ENODEV` before push) from post-publication
-/// failures (`Err((_, true))`, including `ENODEV` if `drop_message` stops the transport in `wait`).
-#[inline]
-fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
-    matches!(r, Ok(0x65) | Err((_, true)))
+fn direct_sched_status(reply: Result<u32, (i32, bool)>) -> Option<u32> {
+    match reply {
+        Ok(ST_NOT_SUPPORTED) | Err((_, false)) => None,
+        Err((_, true)) => Some(ST_INVALID_STATE),
+        Ok(status) => Some(status),
+    }
 }
 
 #[inline]
@@ -803,7 +802,7 @@ fn pass_through_gmc(
 /// `None`: not an AD10x (the caller forwards as before).
 #[inline(never)]
 fn class_list_gmc(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
-    use nv_rs_core::gpu::class_list_gmc::{ad10x_db, class_list_into, Engines, CLASSLIST_MAX};
+    use nv_rs_core::gpu::class_list_gmc::{local_class_db, class_list_into, Engines, CLASSLIST_MAX};
     struct Seen<'a> {
         fifo: &'a [bool],
         caps: &'a [u32],
@@ -819,10 +818,10 @@ fn class_list_gmc(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
         }
     }
     let id = g.boot_id();
-    if id.architecture != 0x190 || params.len() < 4 + 4 * CLASSLIST_MAX {
+    if params.len() < 4 + 4 * CLASSLIST_MAX {
         return None;
     }
-    let db = ad10x_db(id.implementation)?;
+    let db = local_class_db(nv_rs_core::profile::current(), id.architecture, id.implementation)?;
     let seen = Seen {
         fifo: &g.runlist_valid,
         caps: &g.mem.info.engine_caps,
@@ -858,7 +857,9 @@ fn answer_cpu_rm_entries(g: &Ga10xGpu, cmd: u32, v2: &mut [u8]) {
     }
     let n = (rd(v2, 0) as usize).min((v2.len() - 4) / 8);
     match cmd {
-        0x2080_1823 => cpu_rm_info::patch_bus_info_list(v2, 4, n, || g.link_caps()),
+        0x2080_1823 => {
+            cpu_rm_info::patch_bus_info_list(v2, 4, n, g.boot_id().arch_family(), || g.link_caps())
+        }
         0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n),
         _ => {}
     }
@@ -1900,34 +1901,17 @@ pub(crate) fn pre(
             let written_us = u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32);
             let p = scratch(8);
             fw::copy(p, &params[..8]);
-            match g.rm_control_staged(client, object, cmd, p) {
-                Ok(ST_NOT_SUPPORTED) => return None,
-                r @ Err(_) => {
-                    if is_ga10x_ambiguous_staged(r) {
-                        node.gpu_nice.invalidate_tsg_timeslice_by_obj(
-                            client,
-                            object,
-                            Some(written_us),
-                        );
-                    }
-                    return None;
-                }
-                Ok(st) => {
-                    if st == 0 {
-                        node.gpu_nice
-                            .reconcile_direct_timeslice_write(client, object, written_us);
-                        crate::rmapi_node::drain_gpu_nice_sync_node(node);
-                    } else if is_ga10x_ambiguous_staged(Ok(st)) {
-                        node.gpu_nice.invalidate_tsg_timeslice_by_obj(
-                            client,
-                            object,
-                            Some(written_us),
-                        );
-                    }
-                    wr(top, 28, st);
-                    return Some(0);
-                }
+            let reply = g.rm_control_staged(client, object, cmd, p);
+            if is_ga10x_ambiguous_staged(reply) {
+                node.gpu_nice.invalidate_tsg_timeslice_by_obj(client, object, Some(written_us));
             }
+            let st = direct_sched_status(reply)?;
+            if st == 0 {
+                node.gpu_nice.reconcile_direct_timeslice_write(client, object, written_us);
+                crate::rmapi_node::drain_gpu_nice_sync_node(node);
+            }
+            wr(top, 28, st);
+            return Some(0);
         }
         // SET_INTERLEAVE_LEVEL of a group or channel. As a GSP client, stock CPU-RM sends the control to GSP-RM first
         // and answers NOT_SUPPORTED for any failure of that RPC (`NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK,
@@ -1980,53 +1964,22 @@ pub(crate) fn pre(
             let cilp_mode = rd(params, 12);
             let p = scratch(32);
             fw::copy(p, &params[..32]);
-            let r = g.rm_control_staged(client, object, cmd, p);
-            match r {
-                Ok(ST_NOT_SUPPORTED) => return None,
-                Err(_) => {
-                    if is_ga10x_ambiguous_staged(r) {
-                        use nv_rs_core::gpu_nice::ChannelModeWriteResult;
-                        let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
-                        let compute_res =
-                            ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
-                        node.gpu_nice.record_channel_preempt_result(
-                            client,
-                            h_channel,
-                            gfx_res,
-                            compute_res,
-                        );
-                    }
-                    return None;
-                }
-                Ok(st) => {
-                    if st == 0 {
-                        fw::copy(&mut params[..32], p);
-                        let (obs_gfx, obs_compute) =
-                            nv_rs_core::gpu_nice::direct_ctxsw_preempt_observation(
-                                flags, gfxp_mode, cilp_mode,
-                            );
-                        node.gpu_nice.observe_channel_preempt_ioctl(
-                            client,
-                            h_channel,
-                            obs_gfx,
-                            obs_compute,
-                        );
-                    } else if is_ga10x_ambiguous_staged(Ok(st)) {
-                        use nv_rs_core::gpu_nice::ChannelModeWriteResult;
-                        let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
-                        let compute_res =
-                            ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
-                        node.gpu_nice.record_channel_preempt_result(
-                            client,
-                            h_channel,
-                            gfx_res,
-                            compute_res,
-                        );
-                    }
-                    wr(top, 28, st);
-                    return Some(0);
-                }
+            let reply = g.rm_control_staged(client, object, cmd, p);
+            if is_ga10x_ambiguous_staged(reply) {
+                use nv_rs_core::gpu_nice::ChannelModeWriteResult;
+                let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
+                let compute_res = ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
+                node.gpu_nice.record_channel_preempt_result(client, h_channel, gfx_res, compute_res);
             }
+            let st = direct_sched_status(reply)?;
+            if st == 0 {
+                fw::copy(&mut params[..32], p);
+                let (obs_gfx, obs_compute) =
+                    nv_rs_core::gpu_nice::direct_ctxsw_preempt_observation(flags, gfxp_mode, cilp_mode);
+                node.gpu_nice.observe_channel_preempt_ioctl(client, h_channel, obs_gfx, obs_compute);
+            }
+            wr(top, 28, st);
+            return Some(0);
         }
         _ => {}
     }
@@ -7152,6 +7105,16 @@ pub(crate) fn ga10x_flush_all() {
     });
 }
 
+pub(crate) fn ga10x_page_directory_target(client: u32, vas: u32) -> Option<(u32, u32)> {
+    let m = find(client, vas)?;
+    if m.class != 0x90f1 {
+        return None;
+    }
+    let parent = find(client, m.parent)?;
+    let device = if parent.class == 0x2080 { parent.parent } else { parent.object };
+    Some((m.gpu, device))
+}
+
 /// The UVM page directory of an externally owned VA space of a GA10x GPU: SET_PAGE_DIRECTORY (root, its
 /// entries, aperture) or UNSET_PAGE_DIRECTORY in GSP-RM, on the device above the space. `None`: not one.
 #[inline(never)]
@@ -7160,17 +7123,9 @@ pub(crate) fn ga10x_page_directory(
     vas: u32,
     root: Option<u64>,
     sysmem: bool,
-) -> Option<u32> {
-    let m = find(client, vas)?;
-    if m.class != 0x90f1 {
-        return None;
-    }
-    let g = ga10x::get(m.gpu)?;
-    let device = match find(client, m.parent) {
-        Some(p) if p.class == 0x2080 => p.parent,
-        Some(p) => p.object,
-        None => return None,
-    };
+) -> Option<Result<u32, (i32, bool)>> {
+    let (gpu, device) = ga10x_page_directory_target(client, vas)?;
+    let g = ga10x::get(gpu)?;
     let r = match root {
         Some(r) => objs::set_page_directory(g, client, device, vas, r, sysmem),
         None => objs::unset_page_directory(g, client, device, vas),
@@ -7180,9 +7135,9 @@ pub(crate) fn ga10x_page_directory(
         vas,
         u32::from(root.is_some()),
         (root.unwrap_or(0) >> 12) as u32,
-        err(r),
+        err(r.map_err(|(errno, _)| errno)),
     );
-    Some(status(r))
+    Some(r)
 }
 
 /// UVM_REGISTER_CHANNEL on a GA10x channel, out of line (keeps nvdriver's generic frame small): fills `out` with
@@ -8227,6 +8182,88 @@ mod tests {
             Ok(ST_NOT_SUPPORTED)
         );
         assert_eq!(require_copyback(Err(ETIMEDOUT)), Err(ETIMEDOUT));
+    }
+
+    #[test]
+    fn dispatch_scheduling_enodev_respects_publication() {
+        use nv_rs_core::rmapi::channel::{CMD_SET_TIMESLICE, ENGINE_GR0, NoEngine};
+        use nv_rs_core::rmapi::gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+
+        let gpu       = 1;
+        let client    = 2;
+        let tsg       = 3;
+        let subdevice = 4;
+        let channel   = 5;
+        let owner     = 1;
+
+        let mut preempt_params = [0; 32];
+        wr(&mut preempt_params, 0, 3);
+        wr(&mut preempt_params, 4, channel);
+        for (cmd, object, class, params) in [
+            (CMD_SET_TIMESLICE, tsg, 0xa06c, &8000u64.to_le_bytes()[..]),
+            (CMD_GR_SET_CTXSW_PREEMPTION_MODE, subdevice, 0x2080, &preempt_params[..]),
+        ] {
+            for published in [false, true] {
+                let mut node = Node::new();
+                let policy   = node.gpu_nice
+                    .register_tsg(6, 7, 1000, b"worker", false, 0, gpu, client, tsg, subdevice, ENGINE_GR0)
+                    .unwrap();
+                node.gpu_nice.attach_gr_object(client, tsg, channel, false).unwrap();
+                node.gpu_nice.mark_tsg_channels_preempt_synced(
+                    client, tsg, policy.gfx_preempt_mode, policy.compute_preempt_mode,
+                );
+                node.gpu_nice.confirm_tsg_applied(client, tsg, policy);
+                assert!(node.gpu_nice.pop_next_sync().is_none());
+
+                let mut top = [0; 32];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, object);
+                wr(&mut top, 8, cmd);
+                wr(&mut top, 24, params.len() as u32);
+                wr(&mut top, 28, ST_BUSY_RETRY);
+                let mut params = params.to_vec();
+                let result     = crate::ga10x_gsp::with_test_enodev_transport(published, |gsp| {
+                    ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                        assert!(add(Mirror { gpu, owner, client, parent: client, object, class, ..EMPTY }));
+                        let result = pre(&mut node, &mut NoEngine, owner, 0x2a, &mut top, &mut params, &mut []);
+                        drop_client(gpu, client);
+                        result
+                    })
+                });
+
+                let state = node.gpu_nice.channel_preempt_state(client, channel).unwrap();
+                let sync  = node.gpu_nice.pop_next_sync();
+                if !published {
+                    assert_eq!(result, None, "{cmd:#x}");
+                    assert_eq!(rd(&top, 28), ST_BUSY_RETRY, "{cmd:#x}");
+                    assert!(sync.is_none());
+                    assert!(!state.gfx_unknown && !state.compute_unknown && !state.preempt_needs_sync);
+                    continue;
+                }
+
+                assert_eq!(result, Some(0), "{cmd:#x}");
+                assert_eq!(rd(&top, 28), ST_INVALID_STATE, "{cmd:#x}");
+                let sync = sync.unwrap();
+                assert_eq!((sync.client, sync.handle), (client, tsg));
+                if cmd == CMD_SET_TIMESLICE {
+                    assert!(sync.sched_now);
+                    assert_eq!(sync.prev_applied_policy, None);
+                } else {
+                    assert!(state.gfx_unknown && state.compute_unknown && state.preempt_needs_sync);
+                    assert!(sync.channel_preempt_now);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_scheduling_status_maps_staged_replies() {
+        assert_eq!(direct_sched_status(Err((ENODEV, true))), Some(ST_INVALID_STATE));
+        assert_eq!(direct_sched_status(Err((ENODEV, false))), None);
+        assert_eq!(direct_sched_status(Ok(ST_NOT_SUPPORTED)), None);
+        assert_eq!(direct_sched_status(Ok(ST_TIMEOUT)), Some(ST_TIMEOUT));
+        assert_eq!(direct_sched_status(Ok(0)), Some(0));
     }
 
     #[test]
