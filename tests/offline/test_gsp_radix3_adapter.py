@@ -114,6 +114,10 @@ static int exercise(size_t len, int injected) {
         assert(zero_pages == (len % PAGE_SIZE != 0));
         assert(full_pages == len / PAGE_SIZE);
         assert(r->num_data == (len+PAGE_SIZE-1)/PAGE_SIZE);
+        size_t gsp_pages = (len+4095)/4096;
+        assert(r->num_lvl2 == (gsp_pages+511)/512);
+        assert(r->num_lvl1 == (gsp_pages+262143)/262144);
+
         for (size_t i = 0; i < r->num_data; ++i) {
             size_t n = min_t(size_t,PAGE_SIZE,len-i*PAGE_SIZE);
             assert(!memcmp(r->data_pages[i]->bytes,fw+i*PAGE_SIZE,n));
@@ -135,6 +139,9 @@ static int exercise(size_t len, int injected) {
 int main(void) {
     exercise(1,0); exercise(PAGE_SIZE,0); exercise(PAGE_SIZE+1,0);
     exercise(2*1024*1024+7,0);
+    /* Large planned image, failure before any data page exists. */
+    exercise(72*1024*1024+7,9);
+
     int n = exercise(2*PAGE_SIZE+7,0);
     for (int i = 1; i <= n; ++i) exercise(2*PAGE_SIZE+7,i);
     return 0;
