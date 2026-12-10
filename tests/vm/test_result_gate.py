@@ -74,8 +74,12 @@ class ResultGate(unittest.TestCase):
                                     serial + "\nrefcount_t: underflow\n",
                                     serial + "\nBUG: scheduling while atomic\n",
                                     serial + "\nuse-after-free\n",
+                                    serial.replace("NV_RS_VM_BATCH_PARTIAL_FAIL", "missing", 1),
+                                    serial.replace("NV_RS_VM_BATCH_RETRY_PASS", "missing", 1),
+                                    serial.replace("NV_RS_VM_PAGE_BATCH_PAIR", "missing", 1),
+                                    serial.replace('"maps":8', '"maps":7', 1),
                                     serial.replace("NV_RS_VM_RMAPI_PASS", "missing", 1),
-                                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":457', 'NV_RS_VM_RMAPI_PASS {"checks":456', 1),
+                                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":459', 'NV_RS_VM_RMAPI_PASS {"checks":458', 1),
                                     serial + "\nNV_RS_VM_RMAPI_FAIL line 1 errno 0\n"):
                 self.assertTrue(validate_guest_results(results, modified_serial, iommu))
             self.assertTrue(validate_guest_results(results[:1], serial, iommu))

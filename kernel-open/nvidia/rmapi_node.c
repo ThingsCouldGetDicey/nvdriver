@@ -8805,6 +8805,14 @@ static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation)
 
 #include "rmapi_plat_io.h"
 
+#if defined(NV_RS_PCI_TEST_EDU) && defined(NV_RS_HAVE_VM_INSERT_PAGES)
+/* Guest-only controls. The production build has no runtime toggle. */
+static bool nv_rs_guest_batch_pages = true;
+static bool nv_rs_guest_batch_fail;
+module_param_named(rmapi_guest_batch_pages, nv_rs_guest_batch_pages, bool, 0600);
+module_param_named(rmapi_guest_batch_fail, nv_rs_guest_batch_fail, bool, 0600);
+#endif
+
 static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -8944,6 +8952,41 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     vma->vm_ops = &nv_rs_rmapi_vm_operations;
     /* NV_VMA_PRIVATE(vma) = at (580.178.04 nv-mmap.c:706); read by nv_rs_rmapi_area_alloc */
     vma->vm_private_data = alloc;
+#ifdef NV_RS_HAVE_VM_INSERT_PAGES
+    /* Batch only the existing ordinary struct-page path. Large mappings
+     * benefit from amortized page-table locks. Keep small maps, coherent
+     * DMA, USERD and I/O mappings on their original paths. */
+    if (pages >= 16
+#ifdef NV_RS_PCI_TEST_EDU
+        && READ_ONCE(nv_rs_guest_batch_pages)
+#endif
+       ) {
+        unsigned long remaining = pages;
+        int rc;
+#ifdef NV_RS_PCI_TEST_EDU
+        if (READ_ONCE(nv_rs_guest_batch_fail)) {
+            /* Simulate an error after real insertion of a prefix. The
+             * mmap unwind must release those page references, not retry. */
+            unsigned long prefix = 8;
+            WRITE_ONCE(nv_rs_guest_batch_fail, false);
+            rc = vm_insert_pages(vma, address,
+                                 &alloc->pages[mapping.page_index], &prefix);
+            if (rc || prefix)
+                pr_err("NV_RS_VM_FAIL batch prefix insertion\n");
+            else
+                pr_info("NV_RS_VM_BATCH_PARTIAL_FAIL\n");
+            return -EAGAIN;
+        }
+#endif
+        rc = vm_insert_pages(vma, address, &alloc->pages[mapping.page_index],
+                             &remaining);
+        /* The mmap caller tears down any partial insertion. Do not
+         * replay the same address range or release the file's allocation. */
+        if (rc || remaining)
+            return -EAGAIN;
+        return 0;
+    }
+#endif
     for (index = mapping.page_index; index < mapping.page_index + pages; index++) {
         /* On failure the caller removes the area and with it the pages inserted so far. */
         if (vm_insert_page(vma, address, alloc->pages[index]))

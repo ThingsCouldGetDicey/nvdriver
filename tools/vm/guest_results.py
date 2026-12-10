@@ -5,7 +5,7 @@ import json
 import re
 
 # Assertions of tests/vm/rmapi_user_test.c.
-RMAPI_USER_CHECKS = 457
+RMAPI_USER_CHECKS = 459
 
 
 def _exact_int(record, field, expected):
@@ -68,6 +68,26 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"result {index}: invalid GPU parity claim")
         if not _exact_int(result, "dma_roundtrip_bytes", 64):
             errors.append(f"result {index}: missing DMA round trip")
+    for marker in ("NV_RS_VM_BATCH_PARTIAL_FAIL", "NV_RS_VM_BATCH_RETRY_PASS"):
+        if serial.count(marker) != 2:
+            errors.append("expected two " + marker + " results")
+    blocks = re.findall(r"NV_RS_VM_PAGE_BATCH_BEGIN(.*?)NV_RS_VM_PAGE_BATCH_END", serial, re.S)
+    if len(blocks) != 2:
+        errors.append("expected two page batch benchmark blocks")
+    for block in blocks:
+        pairs = re.findall(r"NV_RS_VM_PAGE_BATCH_PAIR (\{[^\n]*\})", block)
+        try:
+            rows = [json.loads(row) for row in pairs]
+            expected = [(pages, pair) for pages in (16, 512) for pair in range(16)]
+            if (len(rows) != 32 or
+                any(set(row) != {"pages", "pair", "maps", "scalar_ns", "batch_ns"}
+                    or any(type(value) is not int for value in row.values())
+                    or row["maps"] != 8 or min(row["scalar_ns"], row["batch_ns"]) <= 0
+                    for row in rows) or
+                [(row["pages"], row["pair"]) for row in rows] != expected):
+                errors.append("invalid page batch pairs")
+        except (TypeError, ValueError, KeyError):
+            errors.append("unreadable page batch pairs")
     # RM API control node driven from guest userspace, once per module load.
     rmapi = re.findall(r"NV_RS_VM_RMAPI_PASS (\{[^\n]*\})", serial)
     if len(rmapi) != 2:
