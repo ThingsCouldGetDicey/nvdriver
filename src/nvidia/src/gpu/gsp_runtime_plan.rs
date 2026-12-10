@@ -76,14 +76,16 @@ impl StartupPlan {
         }
     }
 
-    /// Diagnostic encoding of the exact selected policy (version 1).
+    /// Diagnostic encoding of the exact selected policy (version 2).
     /// No hardware operations: bit 0 MMU v3, bit 1 copy class DB,
-    /// bit 2 Turing BAR1, bit 3 suppressed GMC telemetry.
+    /// bit 2 Turing BAR1, bit 3 suppressed GMC telemetry,
+    /// bit 4 GA100 PCE-LCE setup.
     pub const fn observation_bits(&self) -> u32 {
         self.v3 as u32
-            | ((matches!(self.copy, CopySetup::ClassDatabase) as u32) << 1)
+            | (((!matches!(self.copy, CopySetup::Legacy)) as u32) << 1)
             | ((matches!(self.bar1, Bar1Setup::Turing) as u32) << 2)
             | ((matches!(self.telemetry, TelemetrySetup::SuppressedForGmc) as u32) << 3)
+            | ((matches!(self.copy, CopySetup::Ga100ClassDatabase) as u32) << 4)
     }
 
     /// Invoke real owner-supplied providers in dependency order. A required
@@ -179,13 +181,13 @@ mod tests {
                     plan.execute(|stage| {
                         match stage {
                             Stage::Memory { v3, copy } => {
-                                bits |= u32::from(v3)
-                                    | (u32::from(copy == CopySetup::ClassDatabase) << 1);
+                                bits |= u32::from(v3) | (u32::from(copy != CopySetup::Legacy) << 1);
                             }
                             Stage::Bar1(mode) => bits |= u32::from(mode == Bar1Setup::Turing) << 2,
                             Stage::Telemetry(mode) => {
                                 bits |= u32::from(mode == TelemetrySetup::SuppressedForGmc) << 3
                             }
+                            Stage::CopyPceLce => bits |= 1 << 4,
                             _ => {}
                         }
                         Ok::<(), i32>(())
