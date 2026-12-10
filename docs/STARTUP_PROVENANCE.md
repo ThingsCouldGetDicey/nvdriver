@@ -121,3 +121,5 @@ The caller must still bind the log to its exact module lifetime and device
 lease. This snapshot is collected after GSP boot, not before firmware boot.
 It cannot be substituted for a full verified DeviceScope or independently
 authenticated physical qualification, and grants no activation permission.
+
+Selection policy encoding version 2 adds bit 4 for the upstream GA100 PCE-LCE mapping stage, which precedes class-database synchronization. Its use is restricted to exact GA100 and requires the class DB bit. Old version-1 snapshots remain readable but cannot match version-2 selection fingerprints.
