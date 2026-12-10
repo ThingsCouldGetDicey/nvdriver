@@ -70,6 +70,7 @@ step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py
 step composable_qualification python3 tests/offline/test_qualify_composable_hardware.py
 step qualification_assembly python3 tests/offline/test_assemble_qualification_evidence.py
 step build_receipt python3 tests/offline/test_build_receipt.py
+step qualification_cargo python3 tests/offline/test_qualification_cargo.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step modules make modules
 step audit make -C src/nvidia audit-codegen
