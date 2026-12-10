@@ -8809,6 +8809,12 @@ static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation)
 /* Guest-only controls. The production build has no runtime toggle. */
 static bool nv_rs_guest_batch_pages = true;
 static bool nv_rs_guest_batch_fail;
+/* Sequential guest fixture only: remember scalar identities and counts,
+ * never a dereferenceable reference to retired backing. */
+static unsigned long nv_rs_guest_batch_retry_owner;
+static u64 nv_rs_guest_batch_retry_index;
+static int nv_rs_guest_batch_retry_refs[8];
+
 module_param_named(rmapi_guest_batch_pages, nv_rs_guest_batch_pages, bool, 0600);
 module_param_named(rmapi_guest_batch_fail, nv_rs_guest_batch_fail, bool, 0600);
 #endif
@@ -8968,14 +8974,38 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             /* Simulate an error after real insertion of a prefix. The
              * mmap unwind must release those page references, not retry. */
             unsigned long prefix = 8;
+            unsigned int n;
             WRITE_ONCE(nv_rs_guest_batch_fail, false);
+            if (nv_rs_guest_batch_retry_owner) {
+                pr_err("NV_RS_VM_FAIL batch retry not consumed\n");
+                return -EAGAIN;
+            }
+            for (n = 0; n < ARRAY_SIZE(nv_rs_guest_batch_retry_refs); ++n)
+                nv_rs_guest_batch_retry_refs[n] =
+                    page_count(alloc->pages[mapping.page_index + n]);
             rc = vm_insert_pages(vma, address,
                                  &alloc->pages[mapping.page_index], &prefix);
             if (rc || prefix)
                 pr_err("NV_RS_VM_FAIL batch prefix insertion\n");
-            else
+            else {
+                nv_rs_guest_batch_retry_index = mapping.page_index;
+                nv_rs_guest_batch_retry_owner = (unsigned long)file;
                 pr_info("NV_RS_VM_BATCH_PARTIAL_FAIL\n");
+            }
             return -EAGAIN;
+        }
+        if (nv_rs_guest_batch_retry_owner == (unsigned long)file &&
+            nv_rs_guest_batch_retry_index == mapping.page_index) {
+            unsigned int n;
+            nv_rs_guest_batch_retry_owner = 0;
+            for (n = 0; n < ARRAY_SIZE(nv_rs_guest_batch_retry_refs); ++n) {
+                if (page_count(alloc->pages[mapping.page_index + n]) !=
+                    nv_rs_guest_batch_retry_refs[n]) {
+                    pr_err("NV_RS_VM_FAIL batch prefix reference leak\n");
+                    return -EAGAIN;
+                }
+            }
+            pr_info("NV_RS_VM_BATCH_REFS_RESTORED\n");
         }
 #endif
         rc = vm_insert_pages(vma, address, &alloc->pages[mapping.page_index],

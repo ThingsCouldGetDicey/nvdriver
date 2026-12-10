@@ -68,7 +68,8 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"result {index}: invalid GPU parity claim")
         if not _exact_int(result, "dma_roundtrip_bytes", 64):
             errors.append(f"result {index}: missing DMA round trip")
-    for marker in ("NV_RS_VM_BATCH_PARTIAL_FAIL", "NV_RS_VM_BATCH_RETRY_PASS"):
+    for marker in ("NV_RS_VM_BATCH_PARTIAL_FAIL", "NV_RS_VM_BATCH_REFS_RESTORED",
+                   "NV_RS_VM_BATCH_RETRY_PASS"):
         if serial.count(marker) != 2:
             errors.append("expected two " + marker + " results")
     blocks = re.findall(r"NV_RS_VM_PAGE_BATCH_BEGIN(.*?)NV_RS_VM_PAGE_BATCH_END", serial, re.S)

@@ -76,6 +76,7 @@ class ResultGate(unittest.TestCase):
                                     serial + "\nuse-after-free\n",
                                     serial.replace("NV_RS_VM_BATCH_PARTIAL_FAIL", "missing", 1),
                                     serial.replace("NV_RS_VM_BATCH_RETRY_PASS", "missing", 1),
+                                    serial.replace("NV_RS_VM_BATCH_REFS_RESTORED", "missing", 1),
                                     serial.replace("NV_RS_VM_PAGE_BATCH_PAIR", "missing", 1),
                                     serial.replace('"maps":8', '"maps":7', 1),
                                     serial.replace("NV_RS_VM_RMAPI_PASS", "missing", 1),
