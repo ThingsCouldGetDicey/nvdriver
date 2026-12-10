@@ -10,6 +10,34 @@ Thank you for contributing to `nvdriver` (`nvidia_rs.ko`)! This guide outlines o
 4. **Keep C Minimal & Stateless:** New tables, refcounting, and lifecycle state machines belong in `#![no_std]` Rust (`src/nvidia/src/` and `src/nvidia/kernel/`). Keep C in `kernel-open/` limited to thin Linux kernel header wrappers (see #142).
 5. **Keep Evidence Categories Separate:** In commit messages, PR descriptions, and comments, distinguish static analysis/emulation (`[A]`/`[D]`/`[E]`), observed stock behavior (`[T]`/`[O]`), software QEMU EDU guest tests, and live physical silicon runs. Never claim physical-silicon verification that was not actually run.
 
+## Future-generation GPU architecture
+
+Start with [hardware onboarding](docs/COMPOSABLE_HARDWARE_ONBOARDING.md),
+the [integration plan](docs/GENERATION_INTEGRATION_PLAN.md) and the
+[generated contributor map](docs/GENERATION_CONTRIBUTOR_MAP.md).
+
+Extend shared selectors and versioned capability contracts instead of copying
+a generation's entire implementation. Identify the exact device, firmware and
+resource dependencies; implement only the verified deltas. Record unknowns
+explicitly, preserve older-device regressions and do not enable a new device
+without the [qualification evidence](docs/COMPOSABLE_HARDWARE_QUALIFICATION.md).
+
+When changing a mapped source, review its linked guidance and regenerate the
+map in the same PR:
+
+```sh
+python3 tools/generate_generation_guide.py
+python3 tools/generate_generation_guide.py --check
+```
+
+The validation gate detects stale maps, not stale explanations. The PR author
+must describe the architectural impact and update the human-authored guides
+where behavior or onboarding changes; otherwise explain why no guide change
+is required. Maintainers should route review to the relevant domain role in
+the map; these roles do not designate named owners. Repository maintainers
+must configure the Future-generation documentation check as required if they
+want it to prevent merges.
+
 ## Strict Kernel-Module Hygiene Rules
 
 `nvidia_rs.ko` links `#![no_std]` Rust directly into a Linux kernel module and enforces strict static checks via `tools/check_kernel_module.py`:
