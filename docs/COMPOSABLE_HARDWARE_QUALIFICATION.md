@@ -111,3 +111,37 @@ silently ignores. Schema 2 passing is still only caller-attested evidence
 consistency, not proof of physical operation or a trusted build service.
 
 Build receipt validation additionally requires kmod/modinfo and independently reads the pinned module name, vermagic kernel release and PCI aliases without loading it. An inconsistent claimed kernel, unexpected module name or PCI autoload alias is rejected even if the receipt and audit have matching hashes. This is metadata consistency, not proof of kernel ABI compatibility.
+
+## Isolated workspace qualification cache
+
+Do not share a Cargo target directory between unrelated worktrees or source
+revisions for qualification. An older checkout may appear fresh relative to
+another checkout's compiled output even though their source differs. In a
+minimal two-checkout experiment, Cargo reused checkout A's test executable
+for checkout B with a shared target. Separate targets returned the correct
+test names and still reused the cache on repeated runs of each checkout.
+
+For default workspace test evidence, use an external, owner-controlled
+cache root (preferably on the development drive):
+
+```sh
+python3 tools/qualification_cargo.py \
+  --repo /path/to/candidate --cache-root /path/to/qualification-cache \
+  --candidate-commit EXACT_COMMIT
+```
+
+This selects a namespace derived from the canonical checkout path, exact
+commit/tree and reported Cargo/Rust toolchain versions. It isolates both
+Cargo target and intermediate build directories, and disables compiler
+wrappers only for the qualification invocation. Normal development caches
+and settings are unchanged. Repeated runs with the same identity can reuse
+the Cargo output. Old namespaces remain on disk; the owner may retire them
+when their retained evidence is no longer needed.
+
+The runner rejects a dirty or wrong checkout before testing, checks the
+source again afterward, and propagates the workspace test exit status.
+Keep the checkout and cache under exclusive trusted control throughout;
+the checks cannot prove the absence of transient source mutations, tampered
+cache contents or toolchain overrides. The printed identity and test output
+are caller-observed software evidence, not a build receipt, independent
+attestation or proof of physical execution. No driver is loaded.
