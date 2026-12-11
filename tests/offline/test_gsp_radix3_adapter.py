@@ -29,16 +29,33 @@ struct nv_rs_pci { struct device dev; };
 struct page { u8 bytes[PAGE_SIZE]; };
 static int leases, allocations, mappings, calls, fail_at, published;
 static int zero_pages, full_pages;
+static size_t bulk_bytes, bulk_calls, scalar_writes, acquired_tables, acquired_data;
+static void *radix_state;
+static const char *mode;
+static void check_prefix(void);
 static const u8 *expected_fw;
 static size_t expected_len, mapped_bytes;
-static bool fail(void) { return ++calls == fail_at; }
+static bool fail(void) {
+    check_prefix();
+    return ++calls == fail_at;
+}
 static void *alloc_zero(size_t n, size_t bytes) {
     if (fail()) return NULL;
     void *p = calloc(n, bytes);
     assert(p); ++allocations; return p;
 }
 static void release(void *p) { if (p) { --allocations; free(p); } }
-#define kzalloc(n,f) alloc_zero(1,n)
+static void *alloc_state(size_t n) {
+    radix_state = alloc_zero(1,n);
+    return radix_state;
+}
+#define kzalloc(n,f) alloc_state(n)
+#define WRITE_ONCE(dst, value) (++scalar_writes, (dst) = (value))
+static void *record_copy(void *dst, const void *src, size_t n) {
+    ++bulk_calls; bulk_bytes += n;
+    return memcpy(dst, src, n);
+}
+#define memcpy(dst,src,n) record_copy(dst,src,n)
 #define kvcalloc(n,b,f) alloc_zero(n,b)
 #define kfree(p) release(p)
 #define kvfree(p) release(p)
@@ -75,7 +92,7 @@ static dma_addr_t dma_map_page(struct device *d, struct page *p, size_t off,
         mapped_bytes += len;
     }
     if (fail()) return DMA_MAPPING_ERROR;
-    ++mappings; return (uintptr_t)p->bytes;
+    ++mappings; ++acquired_data; return (uintptr_t)p->bytes;
 }
 static bool dma_mapping_error(struct device *d, dma_addr_t a) {
     (void)d; return a == DMA_MAPPING_ERROR;
@@ -86,15 +103,29 @@ static void dma_unmap_page(struct device *d, dma_addr_t a, size_t n, int dir) {
 }
 static void *dma_alloc_coherent(struct device *d, size_t n, dma_addr_t *a, int f) {
     (void)d; (void)f; void *p = alloc_zero(1,n);
-    if (p) *a = (uintptr_t)p;
+    if (p) { *a = (uintptr_t)p; ++acquired_tables; }
     return p;
 }
 static void dma_free_coherent(struct device *d, size_t n, void *p, dma_addr_t a) {
     (void)d; (void)n; assert((uintptr_t)p == a); release(p);
 }
-#define dma_wmb() (++published)
+#define dma_wmb() (check_prefix(), ++published)
 """
 MAIN = r"""
+#undef memcpy
+static void check_prefix(void) {
+    if (!radix_state || strcmp(mode, "prefix")) return;
+    struct nv_rs_gsp_radix3 *r = radix_state;
+    size_t gsp_pages = (expected_len+4095)/4096;
+    size_t lvl2 = (gsp_pages+511)/512;
+    size_t lvl1 = (gsp_pages+262143)/262144;
+    size_t expected_lvl2 = min_t(size_t, acquired_tables, lvl2);
+    size_t expected_lvl1 = acquired_tables > lvl2 ?
+        min_t(size_t, acquired_tables-lvl2, lvl1) : 0;
+    assert(r->num_data == acquired_data);
+    assert(r->num_lvl2 == expected_lvl2);
+    assert(r->num_lvl1 == expected_lvl1);
+}
 static int exercise(size_t len, int injected) {
     struct nv_rs_pci pci = {0};
     u8 *fw = malloc(len);
@@ -102,8 +133,11 @@ static int exercise(size_t len, int injected) {
     for (size_t i = 0; i < len; ++i) fw[i] = (u8)(i*37+11);
     calls = published = zero_pages = full_pages = 0; fail_at = injected;
     expected_fw = fw; expected_len = len; mapped_bytes = 0;
+    radix_state = NULL;
+    bulk_bytes = bulk_calls = scalar_writes = acquired_tables = acquired_data = 0;
     u64 dma = 123; void *handle = (void *)1;
     int rc = nv_rs_gsp_radix3_alloc(&pci, fw, len, &dma, &handle);
+    radix_state = NULL;
     if (injected) {
         assert(rc < 0 && dma == 0 && handle == NULL && published == 0);
     } else {
@@ -111,8 +145,15 @@ static int exercise(size_t len, int injected) {
         struct nv_rs_gsp_radix3 *r = handle;
         assert(dma == r->lvl0_dma && leases == 1);
         assert(mapped_bytes == len);
-        assert(zero_pages == (len % PAGE_SIZE != 0));
-        assert(full_pages == len / PAGE_SIZE);
+        if (!strcmp(mode, "zero")) {
+            assert(zero_pages == (len % PAGE_SIZE != 0));
+            assert(full_pages == len / PAGE_SIZE);
+        }
+        if (!strcmp(mode, "bulk")) {
+            assert(scalar_writes == 0);
+            assert(bulk_bytes == len);
+            assert(bulk_calls == (len+PAGE_SIZE-1)/PAGE_SIZE);
+        }
         assert(r->num_data == (len+PAGE_SIZE-1)/PAGE_SIZE);
         size_t gsp_pages = (len+4095)/4096;
         assert(r->num_lvl2 == (gsp_pages+511)/512);
@@ -136,7 +177,9 @@ static int exercise(size_t len, int injected) {
     free(fw);
     return calls;
 }
-int main(void) {
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    mode = argv[1];
     exercise(1,0); exercise(PAGE_SIZE,0); exercise(PAGE_SIZE+1,0);
     exercise(2*1024*1024+7,0);
     /* Large planned image, failure before any data page exists. */
@@ -150,8 +193,12 @@ int main(void) {
 
 
 class Radix3AdapterTests(unittest.TestCase):
-    def test_page_layout_copy_and_all_partial_failures(self):
-        source = (ROOT / "kernel-open/nvidia/gsp_dma_adapter.c").read_text()
+    def run_fixture(self, mode):
+        # An explicit source override lets reviewers run the identical fixture
+        # against a pinned master revision or a locally mutated candidate.
+        source_path = Path(os.environ.get(
+            "NV_GSP_RADIX3_SOURCE", ROOT / "kernel-open/nvidia/gsp_dma_adapter.c"))
+        source = source_path.read_text()
         source = source[source.index("#define NV_GSP_PAGE_SHIFT"):
                         source.index("struct nv_rs_gsp_queue {")]
         with tempfile.TemporaryDirectory() as d:
@@ -162,7 +209,19 @@ class Radix3AdapterTests(unittest.TestCase):
                     subprocess.run([os.environ.get("CC", "cc"), "-std=c11",
                                     "-O2", f"-DPAGE_SHIFT={shift}", str(p / "fixture.c"),
                                     "-o", str(p / "fixture")], check=True)
-                    subprocess.run([str(p / "fixture")], check=True)
+                    subprocess.run([str(p / "fixture"), mode], check=True)
+
+    def test_page_layout_copy_and_all_partial_failures(self):
+        self.run_fixture("semantics")
+
+    def test_bulk_copy_per_host_page(self):
+        self.run_fixture("bulk")
+
+    def test_only_partial_page_requests_zeroing(self):
+        self.run_fixture("zero")
+
+    def test_acquired_prefix_counts_at_allocation_boundaries(self):
+        self.run_fixture("prefix")
 
 
 if __name__ == "__main__":
