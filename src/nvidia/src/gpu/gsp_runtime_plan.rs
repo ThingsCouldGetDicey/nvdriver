@@ -74,6 +74,18 @@ pub struct StartupComponents {
 }
 
 impl StartupComponents {
+    /// Diagnostic encoding of the exact selected policy (version 2).
+    /// No hardware operations: bit 0 MMU v3, bit 1 copy class DB,
+    /// bit 2 Turing BAR1, bit 3 suppressed GMC telemetry,
+    /// bit 4 GA100 PCE-LCE setup.
+    pub const fn observation_bits(&self) -> u32 {
+        self.v3 as u32
+            | (((!matches!(self.copy, CopySetup::Legacy)) as u32) << 1)
+            | ((matches!(self.bar1, Bar1Setup::Turing) as u32) << 2)
+            | ((matches!(self.telemetry, TelemetrySetup::SuppressedForGmc) as u32) << 3)
+            | ((matches!(self.copy, CopySetup::Ga100ClassDatabase) as u32) << 4)
+    }
+
     /// Compatibility selection for the existing already-admitted boot path.
     /// This is not permission to activate a different or unknown device.
     pub fn for_existing_boot(boot: BootId, gmc: bool) -> Self {
@@ -167,16 +179,8 @@ impl StartupPlan {
         self.components
     }
 
-    /// Diagnostic encoding of the exact selected policy (version 2).
-    /// No hardware operations: bit 0 MMU v3, bit 1 copy class DB,
-    /// bit 2 Turing BAR1, bit 3 suppressed GMC telemetry,
-    /// bit 4 GA100 PCE-LCE setup.
     pub const fn observation_bits(&self) -> u32 {
-        self.components.v3 as u32
-            | (((!matches!(self.components.copy, CopySetup::Legacy)) as u32) << 1)
-            | ((matches!(self.components.bar1, Bar1Setup::Turing) as u32) << 2)
-            | ((matches!(self.components.telemetry, TelemetrySetup::SuppressedForGmc) as u32) << 3)
-            | ((matches!(self.components.copy, CopySetup::Ga100ClassDatabase) as u32) << 4)
+        self.components.observation_bits()
     }
 
     /// Resolve the selected providers before invoking any hardware callback.
@@ -386,6 +390,10 @@ impl ResolvedStartup {
         self.components
     }
 
+    pub const fn observation_bits(&self) -> u32 {
+        self.components.observation_bits()
+    }
+
     pub fn stages(&self) -> &[Stage] {
         &self.order[..self.length]
     }
@@ -430,6 +438,7 @@ mod tests {
                     let old = StartupPlan::for_existing_boot(chip, gmc).resolve().unwrap();
                     let enabled = facts.resolve().unwrap();
                     assert_eq!(old.stages(), enabled.stages());
+                    assert_eq!(old.observation_bits(), enabled.observation_bits());
                     let fused = ObservedStartup {
                         display_fused_off: true,
                         ..facts

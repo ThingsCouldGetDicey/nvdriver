@@ -9,6 +9,16 @@ pub enum MemoryKinds {
     GenericOnly,
 }
 
+impl MemoryKinds {
+    pub const fn for_existing_boot(boot: BootId) -> Self {
+        if matches!(boot.arch_family(), Some(ArchFamily::Blackwell2)) {
+            Self::GenericOnly
+        } else {
+            Self::Existing
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphicsResources {
     pub default_context_sizes: [u64; 3],
@@ -23,13 +33,72 @@ pub struct ContextSizes {
 }
 
 impl GraphicsResources {
+    pub const fn default_context_sizes_for_boot(boot: BootId) -> [u64; 3] {
+        match boot.arch_family() {
+            Some(ArchFamily::Turing) => [0x18_0000, 0x1_0000, 0x5000],
+            Some(ArchFamily::Hopper) => [0x24_0000, 0x2_0000, 0x8000],
+            Some(ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin) => {
+                [0x28_0000, 0x2_0000, 0x8000]
+            }
+            _ => [0x19_6000, 0x1_1b00, 0x5000],
+        }
+    }
+
+    /// Preserve the historical Rubin golden capture compatibility classes,
+    /// separately from the primary class metadata.
+    pub const fn golden_classes_for_boot(boot: BootId) -> (u32, u32) {
+        match boot.arch_family() {
+            Some(ArchFamily::Rubin) => (0xca6f, 0xce97),
+            Some(f) if f.uses_gsp_rm() => {
+                let classes = primary_classes(f, boot.implementation);
+                (classes.channel as u32, classes.graphics as u32)
+            }
+            _ => (0xc56f, 0xc797),
+        }
+    }
+
+    pub const fn for_existing_boot(boot: BootId) -> Self {
+        Self {
+            default_context_sizes: Self::default_context_sizes_for_boot(boot),
+            golden_classes: Self::golden_classes_for_boot(boot),
+        }
+    }
+
     pub const fn resolve_context_sizes(
         self,
         reported: [u32; 3],
         max_subctx: u32,
         per_subctx_header: bool,
     ) -> ContextSizes {
-        let mut bytes = self.default_context_sizes;
+        Self::resolve_sizes(
+            self.default_context_sizes,
+            reported,
+            max_subctx,
+            per_subctx_header,
+        )
+    }
+
+    pub const fn context_sizes_for_boot(
+        boot: BootId,
+        reported: [u32; 3],
+        max_subctx: u32,
+        per_subctx_header: bool,
+    ) -> ContextSizes {
+        Self::resolve_sizes(
+            Self::default_context_sizes_for_boot(boot),
+            reported,
+            max_subctx,
+            per_subctx_header,
+        )
+    }
+
+    const fn resolve_sizes(
+        defaults: [u64; 3],
+        reported: [u32; 3],
+        max_subctx: u32,
+        per_subctx_header: bool,
+    ) -> ContextSizes {
+        let mut bytes = defaults;
         let mut observed_mask = 0;
         if reported[0] != 0 {
             bytes[0] = main_ctx_buffer_size(reported[0], max_subctx, per_subctx_header);
@@ -62,34 +131,9 @@ impl ResourceProfile {
     /// classes; these differ from the primary class metadata. Do not infer
     /// new hardware support from a fallback or a known family number.
     pub const fn for_existing_boot(boot: BootId) -> Self {
-        let family = boot.arch_family();
-        let default_context_sizes = match family {
-            Some(ArchFamily::Turing) => [0x18_0000, 0x1_0000, 0x5000],
-            Some(ArchFamily::Hopper) => [0x24_0000, 0x2_0000, 0x8000],
-            Some(ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin) => {
-                [0x28_0000, 0x2_0000, 0x8000]
-            }
-            _ => [0x19_6000, 0x1_1b00, 0x5000],
-        };
-        let golden_classes = match family {
-            Some(ArchFamily::Rubin) => (0xca6f, 0xce97),
-            Some(f) if f.uses_gsp_rm() => {
-                let classes = primary_classes(f, boot.implementation);
-                (classes.channel as u32, classes.graphics as u32)
-            }
-            _ => (0xc56f, 0xc797),
-        };
-        let memory_kinds = if matches!(family, Some(ArchFamily::Blackwell2)) {
-            MemoryKinds::GenericOnly
-        } else {
-            MemoryKinds::Existing
-        };
         Self {
-            graphics: GraphicsResources {
-                default_context_sizes,
-                golden_classes,
-            },
-            memory_kinds,
+            graphics: GraphicsResources::for_existing_boot(boot),
+            memory_kinds: MemoryKinds::for_existing_boot(boot),
         }
     }
 }
@@ -119,6 +163,12 @@ mod tests {
                     0x1b | 0x1c => (0xca6f, 0xce97),
                     _ => (0xc56f, 0xc797),
                 };
+                assert_eq!(
+                    GraphicsResources::default_context_sizes_for_boot(boot),
+                    sizes
+                );
+                assert_eq!(GraphicsResources::golden_classes_for_boot(boot), classes);
+                assert_eq!(MemoryKinds::for_existing_boot(boot), selected.memory_kinds);
                 assert_eq!(selected.graphics.default_context_sizes, sizes);
                 assert_eq!(selected.graphics.golden_classes, classes);
                 assert_eq!(
@@ -135,6 +185,10 @@ mod tests {
                         let result = selected
                             .graphics
                             .resolve_context_sizes(reported, 64, headers);
+                        assert_eq!(
+                            GraphicsResources::context_sizes_for_boot(boot, reported, 64, headers),
+                            result
+                        );
                         assert_eq!(result.observed_mask, mask);
                         assert_eq!(
                             result.bytes,
