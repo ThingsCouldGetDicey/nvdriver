@@ -3,6 +3,7 @@
 //! obligations. This plan never admits a new chip or certifies physical evidence.
 use super::capability_contract::{ComponentId, ComponentKind as K, InterfaceVersion, Requirement};
 use super::chip_arch::{ArchFamily, BootId, MmuFormat};
+use super::component_manifest::resolve_dependencies;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopySetup {
@@ -148,28 +149,95 @@ impl StartupPlan {
             | ((matches!(self.components.copy, CopySetup::Ga100ClassDatabase) as u32) << 4)
     }
 
-    /// Invoke real owner-supplied providers in dependency order. A required
-    /// provider error stops immediately, returning the unchanged error to the
-    /// existing boot owner; the owner performs cleanup/retention. Do not add
-    /// rollback here, which would compete with that ownership.
+    /// Resolve the selected providers before invoking any hardware callback.
+    /// The existing admitted route requires no invented qualification scope.
+    #[inline(never)]
+    pub fn resolve(&self) -> Result<ResolvedStartup, StartupGraphError> {
+        let c = self.components;
+        let memory = Stage::Memory {
+            v3: c.v3,
+            copy: c.copy,
+        };
+        let bar1 = Stage::Bar1(c.bar1);
+        let telemetry = Stage::Telemetry(c.telemetry);
+        let mut order = [Stage::Events; 10];
+        let mut scratch = [None; 10];
+        let length = resolve_dependencies(
+            &[Stage::Events],
+            &mut order,
+            &mut scratch,
+            |_| Ok(()),
+            |stage, index| {
+                Ok(if index != 0 {
+                    None
+                } else {
+                    match stage {
+                        Stage::Memory { .. } => None,
+                        Stage::Bar1(_) => Some(memory),
+                        Stage::SystemMemory => Some(bar1),
+                        Stage::Graphics => Some(Stage::SystemMemory),
+                        Stage::DeviceInfo => Some(Stage::Graphics),
+                        Stage::Display => Some(Stage::DeviceInfo),
+                        Stage::Telemetry(_) => Some(Stage::Display),
+                        Stage::CopyPceLce => Some(telemetry),
+                        Stage::CopyClassDatabase => {
+                            Some(if c.copy == CopySetup::Ga100ClassDatabase {
+                                Stage::CopyPceLce
+                            } else {
+                                telemetry
+                            })
+                        }
+                        Stage::Events => Some(if c.copy == CopySetup::Legacy {
+                            telemetry
+                        } else {
+                            Stage::CopyClassDatabase
+                        }),
+                    }
+                })
+            },
+            |_| StartupGraphError::Cycle,
+            || StartupGraphError::Capacity,
+        )?
+        .len();
+        Ok(ResolvedStartup {
+            components: c,
+            order,
+            length,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupGraphError {
+    Cycle,
+    Capacity,
+}
+
+/// The fully resolved startup sequence. Only successful preflight produces
+/// this value; no dependency traversal occurs between hardware callbacks.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedStartup {
+    components: StartupComponents,
+    order: [Stage; 10],
+    length: usize,
+}
+
+impl ResolvedStartup {
+    pub const fn components(&self) -> StartupComponents {
+        self.components
+    }
+
+    pub fn stages(&self) -> &[Stage] {
+        &self.order[..self.length]
+    }
+
+    /// Stop immediately on required-provider failure. The existing boot
+    /// owner retains cleanup and resource lifetime responsibilities.
     pub fn execute<E>(&self, mut provider: impl FnMut(Stage) -> Result<(), E>) -> Result<(), E> {
-        provider(Stage::Memory {
-            v3: self.components.v3,
-            copy: self.components.copy,
-        })?;
-        provider(Stage::Bar1(self.components.bar1))?;
-        provider(Stage::SystemMemory)?;
-        provider(Stage::Graphics)?;
-        provider(Stage::DeviceInfo)?;
-        provider(Stage::Display)?;
-        provider(Stage::Telemetry(self.components.telemetry))?;
-        if self.components.copy == CopySetup::Ga100ClassDatabase {
-            provider(Stage::CopyPceLce)?;
+        for &stage in self.stages() {
+            provider(stage)?;
         }
-        if self.components.copy != CopySetup::Legacy {
-            provider(Stage::CopyClassDatabase)?;
-        }
-        provider(Stage::Events)
+        Ok(())
     }
 }
 
@@ -238,21 +306,26 @@ mod tests {
                         StartupPlan::for_existing_boot(BootId::decode(0, a << 24 | i << 20), gmc);
                     let observed = plan.observation_bits();
                     let mut bits = 0;
-                    plan.execute(|stage| {
-                        match stage {
-                            Stage::Memory { v3, copy } => {
-                                bits |= u32::from(v3) | (u32::from(copy != CopySetup::Legacy) << 1);
+                    plan.resolve()
+                        .unwrap()
+                        .execute(|stage| {
+                            match stage {
+                                Stage::Memory { v3, copy } => {
+                                    bits |=
+                                        u32::from(v3) | (u32::from(copy != CopySetup::Legacy) << 1);
+                                }
+                                Stage::Bar1(mode) => {
+                                    bits |= u32::from(mode == Bar1Setup::Turing) << 2
+                                }
+                                Stage::Telemetry(mode) => {
+                                    bits |= u32::from(mode == TelemetrySetup::SuppressedForGmc) << 3
+                                }
+                                Stage::CopyPceLce => bits |= 1 << 4,
+                                _ => {}
                             }
-                            Stage::Bar1(mode) => bits |= u32::from(mode == Bar1Setup::Turing) << 2,
-                            Stage::Telemetry(mode) => {
-                                bits |= u32::from(mode == TelemetrySetup::SuppressedForGmc) << 3
-                            }
-                            Stage::CopyPceLce => bits |= 1 << 4,
-                            _ => {}
-                        }
-                        Ok::<(), i32>(())
-                    })
-                    .unwrap();
+                            Ok::<(), i32>(())
+                        })
+                        .unwrap();
                     assert_eq!(observed, bits);
                 }
             }
@@ -267,6 +340,8 @@ mod tests {
                 for gmc in [false, true] {
                     let mut actual = Vec::new();
                     StartupPlan::for_existing_boot(boot, gmc)
+                        .resolve()
+                        .unwrap()
                         .execute(|stage| {
                             actual.push(stage);
                             Ok::<(), i32>(())
@@ -296,6 +371,8 @@ mod tests {
         assert!(!ga102.contains(&Stage::CopyPceLce));
         let mut actual = Vec::new();
         StartupPlan::for_existing_boot(BootId::decode(0, 0x17000000), false)
+            .resolve()
+            .unwrap()
             .execute(|s| {
                 actual.push(s);
                 Ok::<(), i32>(())
@@ -317,14 +394,17 @@ mod tests {
             let expected = previous(boot, gmc);
             for stop in 0..expected.len() {
                 let mut actual = Vec::new();
-                let result = StartupPlan::for_existing_boot(boot, gmc).execute(|stage| {
-                    actual.push(stage);
-                    if actual.len() == stop + 1 {
-                        Err(-12)
-                    } else {
-                        Ok(())
-                    }
-                });
+                let result = StartupPlan::for_existing_boot(boot, gmc)
+                    .resolve()
+                    .unwrap()
+                    .execute(|stage| {
+                        actual.push(stage);
+                        if actual.len() == stop + 1 {
+                            Err(-12)
+                        } else {
+                            Ok(())
+                        }
+                    });
                 assert_eq!(result, Err(-12));
                 assert_eq!(actual, &expected[..=stop]);
             }
@@ -337,16 +417,20 @@ mod tests {
         let b = StartupPlan::for_existing_boot(BootId::decode(0, 0x19200000), true);
         let mut aa = Vec::new();
         let mut bb = Vec::new();
-        b.execute(|s| {
-            bb.push(s);
-            Ok::<(), i32>(())
-        })
-        .unwrap();
-        a.execute(|s| {
-            aa.push(s);
-            Ok::<(), i32>(())
-        })
-        .unwrap();
+        b.resolve()
+            .unwrap()
+            .execute(|s| {
+                bb.push(s);
+                Ok::<(), i32>(())
+            })
+            .unwrap();
+        a.resolve()
+            .unwrap()
+            .execute(|s| {
+                aa.push(s);
+                Ok::<(), i32>(())
+            })
+            .unwrap();
         assert_eq!(aa, previous(BootId::decode(0, 0x16200000), false));
         assert_eq!(bb, previous(BootId::decode(0, 0x19200000), true));
         assert_ne!(aa, bb);
