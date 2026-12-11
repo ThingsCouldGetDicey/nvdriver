@@ -1,6 +1,7 @@
 use super::capability_contract::Requirement;
 use super::component_manifest::{
-    BindError, BoundPlan, DeviceScope, Firmware, Implementation, Manifest, Policy, ResolveFrame,
+    BindError, BoundPlan, DeviceScope, Firmware, Implementation, Manifest, Policy, RegistryPlan,
+    ResolveFrame,
 };
 use super::gsp_runtime_plan::{ResolvedStartup, Stage, StartupPlan};
 
@@ -105,6 +106,40 @@ pub fn prepare_reviewed_roots<E>(
     prepare_bound(scope, &bound)
 }
 
+/// Select the reviewed startup providers directly from a shared registry.
+/// Other devices and interface versions can coexist without caller filtering.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_reviewed_registry<E>(
+    scope: DeviceScope,
+    manifest: &Manifest<'_>,
+    roots: &[Requirement],
+    output: &mut [Requirement],
+    stack: &mut [Option<ResolveFrame>],
+    registry: &[Implementation<'_, Stage>],
+    selected: &mut [usize],
+) -> Result<PreparedStartup, ReviewedError<E>> {
+    require_evidence(scope)?;
+    let bound = RegistryPlan::from_roots(
+        manifest,
+        scope,
+        roots,
+        Policy::PhysicallyQualified,
+        output,
+        stack,
+        registry,
+        selected,
+    )
+    .map_err(ReviewedError::Binding)?;
+    let order = bound.order(scope).map_err(ReviewedError::Binding)?;
+    prepare_order(scope, order, |index, _| {
+        bound
+            .provider_at(scope, index)
+            .map_err(ReviewedError::Binding)?
+            .copied()
+            .ok_or(ReviewedError::InvalidStartup)
+    })
+}
+
 fn require_evidence<E>(scope: DeviceScope) -> Result<(), ReviewedError<E>> {
     // A split-RM startup necessarily follows firmware boot. Reject missing
     // digest sentinels; nonzero hashes are not by themselves proof.
@@ -130,9 +165,22 @@ fn prepare_bound<E>(
     bound: &BoundPlan<'_, Stage>,
 ) -> Result<PreparedStartup, ReviewedError<E>> {
     let order = bound.order(scope).map_err(ReviewedError::Binding)?;
+    prepare_order(scope, order, |_, r| {
+        bound
+            .provider(scope, r)
+            .copied()
+            .map_err(ReviewedError::Binding)
+    })
+}
+
+fn prepare_order<E>(
+    scope: DeviceScope,
+    order: &[Requirement],
+    provider: impl Fn(usize, Requirement) -> Result<Stage, ReviewedError<E>>,
+) -> Result<PreparedStartup, ReviewedError<E>> {
     let stage = |index: usize| -> Result<Stage, ReviewedError<E>> {
         let r = *order.get(index).ok_or(ReviewedError::InvalidStartup)?;
-        let s = *bound.provider(scope, r).map_err(ReviewedError::Binding)?;
+        let s = provider(index, r)?;
         if requirement(s) != r {
             return Err(ReviewedError::InvalidStartup);
         }
@@ -329,6 +377,43 @@ mod tests {
             })
             .unwrap();
         assert_eq!(automatic_calls, STAGES);
+        let foreign = DeviceScope {
+            generation: NonZeroU64::new(2).unwrap(),
+            ..s
+        };
+        let mut registry = STAGES
+            .iter()
+            .map(|st| Implementation {
+                scope: foreign,
+                requirement: requirement(*st),
+                provider: st,
+            })
+            .collect::<Vec<_>>();
+        registry.extend(STAGES.iter().rev().map(|st| Implementation {
+            scope: s,
+            requirement: requirement(*st),
+            provider: st,
+        }));
+        let mut selected = [0; STAGES.len()];
+        let prepared_registry = prepare_reviewed_registry::<i32>(
+            s,
+            &manifest,
+            &order[order.len() - 1..],
+            &mut output,
+            &mut stack,
+            &registry,
+            &mut selected,
+        )
+        .unwrap();
+        let mut registry_calls = Vec::new();
+        prepared_registry
+            .execute(s, |stage| {
+                registry_calls.push(stage);
+                Ok::<(), i32>(())
+            })
+            .unwrap();
+        assert_eq!(registry_calls, STAGES);
+
         let mut short = [None; 1];
         assert!(matches!(
             prepare_reviewed_roots::<i32>(
