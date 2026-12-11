@@ -5323,13 +5323,19 @@ mod tests {
         let glue = include_str!("../../kernel/ga10x.rs");
         assert!(glue.contains("Stage::CopyPceLce => self.ce_pce_lce_update(),"));
         assert!(glue.contains("self.mem.ce_class_db = copy != CopySetup::Legacy;"));
-        let plan = include_str!("gsp_runtime_plan.rs");
-        assert!(plan.contains("provider(Stage::CopyPceLce)?;"));
-        assert!(plan.contains("provider(Stage::CopyClassDatabase)?;"));
-        assert!(
-            plan.find("provider(Stage::CopyPceLce)?;").unwrap()
-                < plan.find("provider(Stage::CopyClassDatabase)?;").unwrap()
+        use super::super::gsp_runtime_plan::{Stage, StartupPlan};
+        let plan = StartupPlan::for_existing_boot(
+            super::super::chip_arch::BootId::decode(0, 0x1700_0000),
+            false,
+        )
+        .resolve()
+        .unwrap();
+        let stages = plan.stages();
+        assert_eq!(
+            &stages[stages.len() - 3..],
+            &[Stage::CopyPceLce, Stage::CopyClassDatabase, Stage::Events]
         );
+        assert!(glue.contains("resolved.execute(|stage|"));
     }
 
     #[test]

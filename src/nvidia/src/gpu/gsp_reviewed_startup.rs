@@ -2,7 +2,7 @@ use super::capability_contract::Requirement;
 use super::component_manifest::{
     BindError, BoundPlan, DeviceScope, Firmware, Implementation, Manifest, Policy, ResolveFrame,
 };
-use super::gsp_runtime_plan::{Stage, StartupPlan};
+use super::gsp_runtime_plan::{ResolvedStartup, Stage, StartupPlan};
 
 /// Compatibility alias for existing generated provider fixtures.
 pub const fn requirement(stage: Stage) -> Requirement {
@@ -24,7 +24,7 @@ pub enum ReviewedError<E> {
 /// current scope at execution. This type does not authenticate evidence.
 pub struct PreparedStartup {
     scope: DeviceScope,
-    plan: StartupPlan,
+    plan: ResolvedStartup,
 }
 
 impl PreparedStartup {
@@ -38,7 +38,10 @@ impl PreparedStartup {
         if self.scope != current {
             return Err(ReviewedError::StaleScope);
         }
-        Ok(self.plan == StartupPlan::for_existing_boot(current.chip, gmc))
+        Ok(
+            self.plan.components()
+                == StartupPlan::for_existing_boot(current.chip, gmc).components(),
+        )
     }
 
     /// Consume the prepared selection, rechecking exact scope before any
@@ -144,7 +147,9 @@ fn prepare_bound<E>(
     let Stage::Telemetry(telemetry) = stage(6)? else {
         return Err(ReviewedError::InvalidStartup);
     };
-    let plan = StartupPlan::from_reviewed_choices(v3, copy, bar1, telemetry);
+    let plan = StartupPlan::from_reviewed_choices(v3, copy, bar1, telemetry)
+        .resolve()
+        .map_err(|_| ReviewedError::InvalidStartup)?;
     let mut i = 0;
     plan.execute(|expected| {
         if stage(i)? != expected {
@@ -348,6 +353,8 @@ mod tests {
         let matching = StartupPlan::for_existing_boot(s.chip, true);
         let mut expected = Vec::new();
         matching
+            .resolve()
+            .unwrap()
             .execute(|st| {
                 expected.push(st);
                 Ok::<(), i32>(())
@@ -411,6 +418,8 @@ mod tests {
         };
         let mut stages = Vec::new();
         StartupPlan::for_existing_boot(s.chip, false)
+            .resolve()
+            .unwrap()
             .execute(|stage| {
                 stages.push(stage);
                 Ok::<(), i32>(())

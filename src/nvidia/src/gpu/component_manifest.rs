@@ -61,9 +61,66 @@ pub enum Error {
 /// Caller-owned, reusable traversal storage. No recursive kernel stack or heap
 /// allocation is required by the automatic dependency resolver.
 #[derive(Clone, Copy)]
-pub struct ResolveFrame {
-    requirement: Requirement,
+pub struct ResolveFrame<T = Requirement> {
+    requirement: T,
     next_dependency: usize,
+}
+
+/// Shared allocation-free traversal for reviewed manifests and the already
+/// admitted production startup graph. The caller supplies dependency policy;
+/// traversing a graph does not establish compatibility or physical evidence.
+pub(super) fn resolve_dependencies<'out, T: Copy + Eq, E>(
+    roots: &[T],
+    output: &'out mut [T],
+    stack: &mut [Option<ResolveFrame<T>>],
+    mut validate: impl FnMut(T) -> Result<(), E>,
+    mut dependency: impl FnMut(T, usize) -> Result<Option<T>, E>,
+    cycle: impl Fn(T) -> E,
+    capacity: impl Fn() -> E,
+) -> Result<&'out [T], E> {
+    let mut count = 0;
+    for &root in roots {
+        validate(root)?;
+        if output[..count].contains(&root) {
+            continue;
+        }
+        *stack.first_mut().ok_or_else(&capacity)? = Some(ResolveFrame {
+            requirement: root,
+            next_dependency: 0,
+        });
+        let mut depth = 1;
+        while depth != 0 {
+            let frame = stack[depth - 1].ok_or_else(&capacity)?;
+            if let Some(dep) = dependency(frame.requirement, frame.next_dependency)? {
+                validate(dep)?;
+                stack[depth - 1] = Some(ResolveFrame {
+                    next_dependency: frame.next_dependency + 1,
+                    ..frame
+                });
+                if output[..count].contains(&dep) {
+                    continue;
+                }
+                if stack[..depth]
+                    .iter()
+                    .flatten()
+                    .any(|f| f.requirement == dep)
+                {
+                    return Err(cycle(dep));
+                }
+                *stack.get_mut(depth).ok_or_else(&capacity)? = Some(ResolveFrame {
+                    requirement: dep,
+                    next_dependency: 0,
+                });
+                depth += 1;
+            } else {
+                *output.get_mut(count).ok_or_else(&capacity)? = frame.requirement;
+                count += 1;
+                depth -= 1;
+                stack[depth] = None;
+            }
+        }
+    }
+    Ok(&output[..count])
 }
 
 /// A validated, immutable view of exactly one device's component metadata.
@@ -126,50 +183,22 @@ impl<'a> Manifest<'a> {
         if scope != self.scope {
             return Err(Error::ForeignScope);
         }
-        let mut count = 0;
-        for &root in roots {
-            self.find(root, policy)?;
-            if output[..count].contains(&root) {
-                continue;
-            }
-            *stack.first_mut().ok_or(Error::ResolutionCapacity)? = Some(ResolveFrame {
-                requirement: root,
-                next_dependency: 0,
-            });
-            let mut depth = 1;
-            while depth != 0 {
-                let frame = stack[depth - 1].ok_or(Error::ResolutionCapacity)?;
-                let entry = self.find(frame.requirement, policy)?;
-                if let Some(&dep) = entry.contract.requires.get(frame.next_dependency) {
-                    self.find(dep, policy)?;
-                    stack[depth - 1] = Some(ResolveFrame {
-                        next_dependency: frame.next_dependency + 1,
-                        ..frame
-                    });
-                    if output[..count].contains(&dep) {
-                        continue;
-                    }
-                    if stack[..depth]
-                        .iter()
-                        .flatten()
-                        .any(|f| f.requirement == dep)
-                    {
-                        return Err(Error::DependencyCycle(dep.component));
-                    }
-                    *stack.get_mut(depth).ok_or(Error::ResolutionCapacity)? = Some(ResolveFrame {
-                        requirement: dep,
-                        next_dependency: 0,
-                    });
-                    depth += 1;
-                } else {
-                    *output.get_mut(count).ok_or(Error::ResolutionCapacity)? = frame.requirement;
-                    count += 1;
-                    depth -= 1;
-                    stack[depth] = None;
-                }
-            }
-        }
-        Ok(&output[..count])
+        resolve_dependencies(
+            roots,
+            output,
+            stack,
+            |requirement| self.find(requirement, policy).map(|_| ()),
+            |requirement, index| {
+                Ok(self
+                    .find(requirement, policy)?
+                    .contract
+                    .requires
+                    .get(index)
+                    .copied())
+            },
+            |dep| Error::DependencyCycle(dep.component),
+            || Error::ResolutionCapacity,
+        )
     }
 
     /// Validate a proposed provider-before-consumer order for a set of roots.

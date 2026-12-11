@@ -1649,12 +1649,13 @@ impl Ga10xGpu {
         unsafe { (*self.gsp).observe_startup(&pci, &info) };
         use nv_rs_core::gpu::gsp_runtime_plan::{Bar1Setup, CopySetup, Stage, StartupPlan, TelemetrySetup};
         let plan = StartupPlan::for_existing_boot(self.boot_id(), self.gmc());
+        let resolved = plan.resolve().map_err(|_| EINVAL)?;
         let attempt = unsafe { (*self.gsp).provenance_attempt() };
         if attempt != 0 {
             ga10x_gsp::note(self.pci, b"provenance v5 prestart (attempt, policy version, selection bits, reserved)\0",
                             attempt, 2, u64::from(plan.observation_bits()), 0);
         }
-        plan.execute(|stage| {
+        resolved.execute(|stage| {
             match stage {
                 Stage::Memory { v3, copy } => {
                     self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1], copy == CopySetup::Ga100ClassDatabase)?;
