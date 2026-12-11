@@ -3,7 +3,7 @@ use super::component_manifest::{
     BindError, BoundPlan, DeviceScope, Firmware, Implementation, Manifest, Policy, RegistryPlan,
     ResolveFrame,
 };
-use super::gsp_runtime_plan::{ResolvedStartup, Stage, StartupPlan};
+use super::gsp_runtime_plan::{ObservedStartup, ResolvedStartup, Stage, StartupPlan};
 
 /// Compatibility alias for existing generated provider fixtures.
 pub const fn requirement(stage: Stage) -> Requirement {
@@ -137,6 +137,96 @@ pub fn prepare_reviewed_registry<E>(
             .map_err(ReviewedError::Binding)?
             .copied()
             .ok_or(ReviewedError::InvalidStartup)
+    })
+}
+
+/// Reviewed selection tied both to independently established scope and to
+/// the owner's current observations. Neither value authenticates the other.
+/// The owner must retain the device lease and establish a fresh exact scope.
+pub struct PreparedObservedStartup {
+    prepared: PreparedStartup,
+    observed: ObservedStartup,
+}
+
+impl PreparedObservedStartup {
+    pub fn execute<E>(
+        self,
+        current: DeviceScope,
+        observed: ObservedStartup,
+        invoke: impl FnMut(Stage) -> Result<(), E>,
+    ) -> Result<(), ReviewedError<E>> {
+        if self.observed != observed {
+            return Err(ReviewedError::StaleScope);
+        }
+        self.prepared.execute(current, invoke)
+    }
+}
+
+fn scope_matches_observed(scope: DeviceScope, observed: ObservedStartup) -> bool {
+    // Linux pci_dev_id is PCI_DEVID(bus, devfn), independent of domain.
+    // DMA generation is NOT the independently established scope generation.
+    let pci = scope.pci;
+    pci.slot < 32
+        && pci.function < 8
+        && observed.vendor == 0x10de
+        && observed.pci_domain == pci.domain
+        && observed.pci_dev_id
+            == (u32::from(pci.bus) << 8 | u32::from(pci.slot) << 3 | u32::from(pci.function))
+        && observed.chip == scope.chip
+        && observed.product == scope.product
+        && observed.subsystem_vendor == scope.subsystem_vendor
+        && observed.subsystem_device == scope.subsystem_device
+}
+
+/// Bind a reviewed registry to the current owner-admitted startup graph,
+/// including optional providers absent on this card. This is a parity
+/// bridge, not admission for new hardware or evidence authentication.
+/// Scope must come from independently verified current evidence; a live
+/// observation alone cannot establish its firmware/topology/limit digests.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_observed_registry<E>(
+    scope: DeviceScope,
+    observed: ObservedStartup,
+    manifest: &Manifest<'_>,
+    roots: &[Requirement],
+    output: &mut [Requirement],
+    stack: &mut [Option<ResolveFrame>],
+    registry: &[Implementation<'_, Stage>],
+    selected: &mut [usize],
+) -> Result<PreparedObservedStartup, ReviewedError<E>> {
+    require_evidence(scope)?;
+    if !scope_matches_observed(scope, observed) {
+        return Err(ReviewedError::StaleScope);
+    }
+    let plan = observed
+        .resolve()
+        .map_err(|_| ReviewedError::InvalidStartup)?;
+    let bound = RegistryPlan::from_roots(
+        manifest,
+        scope,
+        roots,
+        Policy::PhysicallyQualified,
+        output,
+        stack,
+        registry,
+        selected,
+    )
+    .map_err(ReviewedError::Binding)?;
+    let order = bound.order(scope).map_err(ReviewedError::Binding)?;
+    if order.len() != plan.stages().len() {
+        return Err(ReviewedError::InvalidStartup);
+    }
+    for (index, (&required, &expected)) in order.iter().zip(plan.stages()).enumerate() {
+        let actual = bound
+            .provider_at(scope, index)
+            .map_err(ReviewedError::Binding)?;
+        if required != expected.requirement() || actual != Some(&expected) {
+            return Err(ReviewedError::InvalidStartup);
+        }
+    }
+    Ok(PreparedObservedStartup {
+        prepared: PreparedStartup { scope, plan },
+        observed,
     })
 }
 
@@ -321,6 +411,145 @@ mod tests {
         Stage::CopyClassDatabase,
         Stage::Events,
     ];
+    #[test]
+    fn observed_registry_matches_optional_display_and_rechecks_owner_facts() {
+        let s = DeviceScope {
+            chip: BootId::decode(0, 0x1b210100),
+            ..scope()
+        };
+        for display_fused_off in [false, true] {
+            let observed = ObservedStartup {
+                pci_domain: s.pci.domain,
+                pci_dev_id: 0x100,
+                vendor: 0x10de,
+                product: s.product,
+                subsystem_vendor: s.subsystem_vendor,
+                subsystem_device: s.subsystem_device,
+                revision: 0,
+                dma_generation: 7,
+                chip: s.chip,
+                driver_version: b"615.71.09",
+                gmc: true,
+                display_fused_off,
+                engine_caps: [1, 2, 3],
+            };
+            let stages: Vec<_> = STAGES
+                .iter()
+                .copied()
+                .filter(|st| !display_fused_off || *st != Stage::Display)
+                .collect();
+            let order: Vec<_> = stages.iter().copied().map(requirement).collect();
+            let entries: Vec<_> = stages
+                .iter()
+                .enumerate()
+                .map(|(i, st)| {
+                    let r = requirement(*st);
+                    Candidate {
+                        scope: s,
+                        contract: Contract {
+                            component: r.component,
+                            version: r.version,
+                            requires: if i == 0 { &[] } else { &order[i - 1..i] },
+                        },
+                        capability: Capability::Compatible {
+                            activation: Activation::Disabled,
+                            qualification: Qualification::Physical,
+                        },
+                    }
+                })
+                .collect();
+            let manifest = Manifest::new(s, &entries).unwrap();
+            let registry: Vec<_> = STAGES
+                .iter()
+                .rev()
+                .map(|st| Implementation {
+                    scope: s,
+                    requirement: requirement(*st),
+                    provider: st,
+                })
+                .collect();
+            let mut output = [order[0]; STAGES.len()];
+            let mut stack = [None; STAGES.len()];
+            let mut selected = [0; STAGES.len()];
+            let mut prepare = |scope, facts| {
+                prepare_observed_registry::<i32>(
+                    scope,
+                    facts,
+                    &manifest,
+                    &order[order.len() - 1..],
+                    &mut output,
+                    &mut stack,
+                    &registry,
+                    &mut selected,
+                )
+            };
+            let mut calls = Vec::new();
+            prepare(s, observed)
+                .unwrap()
+                .execute(s, observed, |stage| {
+                    calls.push(stage);
+                    Ok::<(), i32>(())
+                })
+                .unwrap();
+            assert_eq!(calls, stages);
+            for changed in [
+                ObservedStartup {
+                    dma_generation: 8,
+                    ..observed
+                },
+                ObservedStartup {
+                    driver_version: b"different",
+                    ..observed
+                },
+                ObservedStartup {
+                    display_fused_off: !display_fused_off,
+                    ..observed
+                },
+                ObservedStartup {
+                    engine_caps: [4, 5, 6],
+                    ..observed
+                },
+            ] {
+                assert_eq!(
+                    prepare(s, observed)
+                        .unwrap()
+                        .execute::<i32>(s, changed, |_| panic!("stale plan executed")),
+                    Err(ReviewedError::StaleScope)
+                );
+            }
+            assert!(matches!(
+                prepare(
+                    s,
+                    ObservedStartup {
+                        pci_dev_id: 0x108,
+                        ..observed
+                    }
+                ),
+                Err(ReviewedError::StaleScope)
+            ));
+            assert!(matches!(
+                prepare(
+                    s,
+                    ObservedStartup {
+                        display_fused_off: !display_fused_off,
+                        ..observed
+                    }
+                ),
+                Err(ReviewedError::InvalidStartup)
+            ));
+            assert!(matches!(
+                prepare(
+                    DeviceScope {
+                        firmware: Firmware::VerifiedNoFirmware,
+                        ..s
+                    },
+                    observed
+                ),
+                Err(ReviewedError::EvidenceMissing)
+            ));
+        }
+    }
+
     #[test]
     fn prepared_plan_rechecks_scope_and_compares_without_dispatch() {
         // Synthetic reviewed scope; a compatible choice is not physical evidence.
