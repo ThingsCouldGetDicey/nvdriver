@@ -5321,7 +5321,7 @@ mod tests {
         );
         // the kernel sends it at boot on GA100 before the class DB sync, which then decides the exposed engines
         let glue = include_str!("../../kernel/ga10x.rs");
-        assert!(glue.contains("Stage::CopyPceLce => self.ce_pce_lce_update(),"));
+        assert!(glue.contains("copy_pce_lce: |g, _, _, _| { g.ce_pce_lce_update(); Ok(()) },"));
         assert!(glue.contains("self.mem.ce_class_db = copy != CopySetup::Legacy;"));
         use super::super::gsp_runtime_plan::{Stage, StartupPlan};
         let plan = StartupPlan::for_existing_boot(
@@ -5335,7 +5335,7 @@ mod tests {
             &stages[stages.len() - 3..],
             &[Stage::CopyPceLce, Stage::CopyClassDatabase, Stage::Events]
         );
-        assert!(glue.contains("resolved.execute(|stage|"));
+        assert!(glue.contains("plan.execute(|provider| provider(self, info, pci, c))"));
     }
 
     #[test]

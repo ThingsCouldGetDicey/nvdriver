@@ -113,6 +113,77 @@ impl StartupComponents {
     }
 }
 
+/// Local graph root, not a hardware engine identifier.
+pub const STARTUP_ROOT: u16 = 10;
+
+/// Payloads are supplied by the admitted owner: diagnostic stages or actual
+/// executable implementations use identical dependency registrations.
+pub struct StartupImplementations<T> {
+    pub memory: T,
+    pub bar1: T,
+    pub system_memory: T,
+    pub graphics: T,
+    pub device_info: T,
+    pub display: T,
+    pub telemetry: T,
+    pub copy_pce_lce: T,
+    pub copy_class_db: T,
+    pub events: T,
+}
+
+impl StartupComponents {
+    pub fn registrations<T>(
+        self,
+        display: bool,
+        implementations: StartupImplementations<T>,
+    ) -> [RegisteredProvider<'static, T>; 10] {
+        // These are local graph keys, not firmware engine IDs or interface
+        // versions. Each registration owns its declared dependencies.
+        const MEMORY: u16 = 1;
+        const BAR1: u16 = 2;
+        const SYSTEM: u16 = 3;
+        const GRAPHICS: u16 = 4;
+        const DEVICE: u16 = 5;
+        const DISPLAY: u16 = 6;
+        const TELEMETRY: u16 = 7;
+        const PCE: u16 = 8;
+        const COPY: u16 = 9;
+        const EVENTS: u16 = STARTUP_ROOT;
+        [
+            RegisteredProvider::new(MEMORY, implementations.memory, &[]),
+            RegisteredProvider::new(BAR1, implementations.bar1, &[MEMORY]),
+            RegisteredProvider::new(SYSTEM, implementations.system_memory, &[BAR1]),
+            RegisteredProvider::new(GRAPHICS, implementations.graphics, &[SYSTEM]),
+            RegisteredProvider::new(DEVICE, implementations.device_info, &[GRAPHICS]),
+            RegisteredProvider::new(DISPLAY, implementations.display, &[DEVICE]),
+            RegisteredProvider::new(
+                TELEMETRY,
+                implementations.telemetry,
+                if display { &[DISPLAY] } else { &[DEVICE] },
+            ),
+            RegisteredProvider::new(PCE, implementations.copy_pce_lce, &[TELEMETRY]),
+            RegisteredProvider::new(
+                COPY,
+                implementations.copy_class_db,
+                if self.copy == CopySetup::Ga100ClassDatabase {
+                    &[PCE]
+                } else {
+                    &[TELEMETRY]
+                },
+            ),
+            RegisteredProvider::new(
+                EVENTS,
+                implementations.events,
+                if self.copy == CopySetup::Legacy {
+                    &[TELEMETRY]
+                } else {
+                    &[COPY]
+                },
+            ),
+        ]
+    }
+}
+
 /// Facts observed by the already-admitted boot owner, before split-RM
 /// initialization. These are not a physically qualified DeviceScope.
 /// The DMA generation is an owner lifecycle value, not a globally unique
@@ -135,6 +206,10 @@ pub struct ObservedStartup {
 }
 
 impl ObservedStartup {
+    pub fn components(self) -> StartupComponents {
+        StartupComponents::for_existing_boot(self.chip, self.gmc)
+    }
+
     /// Resolve only providers usable with the current observed facts.
     /// Existing firmware admission and lifecycle ownership remain unchanged.
     pub fn resolve(self) -> Result<ResolvedStartup, StartupGraphError> {
@@ -193,61 +268,28 @@ impl StartupPlan {
     #[inline(never)]
     fn resolve_with_display(&self, display: bool) -> Result<ResolvedStartup, StartupGraphError> {
         let c = self.components;
-        // These are local graph keys, not firmware engine IDs or interface
-        // versions. Each registration owns its declared dependencies.
-        const MEMORY: u16 = 1;
-        const BAR1: u16 = 2;
-        const SYSTEM: u16 = 3;
-        const GRAPHICS: u16 = 4;
-        const DEVICE: u16 = 5;
-        const DISPLAY: u16 = 6;
-        const TELEMETRY: u16 = 7;
-        const PCE: u16 = 8;
-        const COPY: u16 = 9;
-        const EVENTS: u16 = 10;
-        let providers = [
-            RegisteredProvider::new(
-                MEMORY,
-                Stage::Memory {
+        let providers = c.registrations(
+            display,
+            StartupImplementations {
+                memory: Stage::Memory {
                     v3: c.v3,
                     copy: c.copy,
                 },
-                &[],
-            ),
-            RegisteredProvider::new(BAR1, Stage::Bar1(c.bar1), &[MEMORY]),
-            RegisteredProvider::new(SYSTEM, Stage::SystemMemory, &[BAR1]),
-            RegisteredProvider::new(GRAPHICS, Stage::Graphics, &[SYSTEM]),
-            RegisteredProvider::new(DEVICE, Stage::DeviceInfo, &[GRAPHICS]),
-            RegisteredProvider::new(DISPLAY, Stage::Display, &[DEVICE]),
-            RegisteredProvider::new(
-                TELEMETRY,
-                Stage::Telemetry(c.telemetry),
-                if display { &[DISPLAY] } else { &[DEVICE] },
-            ),
-            RegisteredProvider::new(PCE, Stage::CopyPceLce, &[TELEMETRY]),
-            RegisteredProvider::new(
-                COPY,
-                Stage::CopyClassDatabase,
-                if c.copy == CopySetup::Ga100ClassDatabase {
-                    &[PCE]
-                } else {
-                    &[TELEMETRY]
-                },
-            ),
-            RegisteredProvider::new(
-                EVENTS,
-                Stage::Events,
-                if c.copy == CopySetup::Legacy {
-                    &[TELEMETRY]
-                } else {
-                    &[COPY]
-                },
-            ),
-        ];
+                bar1: Stage::Bar1(c.bar1),
+                system_memory: Stage::SystemMemory,
+                graphics: Stage::Graphics,
+                device_info: Stage::DeviceInfo,
+                display: Stage::Display,
+                telemetry: Stage::Telemetry(c.telemetry),
+                copy_pce_lce: Stage::CopyPceLce,
+                copy_class_db: Stage::CopyClassDatabase,
+                events: Stage::Events,
+            },
+        );
         let mut positions = [0usize; 10];
         let mut scratch = [None; 10];
         let selected =
-            RegisteredPlan::resolve(&providers, &[EVENTS], &mut positions, &mut scratch)?;
+            RegisteredPlan::resolve(&providers, &[STARTUP_ROOT], &mut positions, &mut scratch)?;
         let mut order = [Stage::Events; 10];
         let length = selected.len();
         for (i, slot) in order[..length].iter_mut().enumerate() {
@@ -456,6 +498,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn executable_registrations_share_real_startup_graph_and_extend_it() {
+        type Callback = fn(&mut Vec<u16>) -> Result<(), i32>;
+        let c = StartupComponents::for_existing_boot(BootId::decode(0, 0x1700_0000), false);
+        let implementations = StartupImplementations::<Callback> {
+            memory: |v| {
+                v.push(1);
+                Ok(())
+            },
+            bar1: |v| {
+                v.push(2);
+                Ok(())
+            },
+            system_memory: |v| {
+                v.push(3);
+                Ok(())
+            },
+            graphics: |v| {
+                v.push(4);
+                Ok(())
+            },
+            device_info: |v| {
+                v.push(5);
+                Ok(())
+            },
+            display: |v| {
+                v.push(6);
+                Ok(())
+            },
+            telemetry: |v| {
+                v.push(7);
+                Ok(())
+            },
+            copy_pce_lce: |v| {
+                v.push(8);
+                Ok(())
+            },
+            copy_class_db: |v| {
+                v.push(9);
+                Ok(())
+            },
+            events: |v| {
+                v.push(10);
+                Ok(())
+            },
+        };
+        let [a, b, c, d, e, f, g, h, i, j] = c.registrations(false, implementations);
+        let providers = [
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            h,
+            i,
+            j,
+            RegisteredProvider::new(
+                42,
+                (|v: &mut Vec<u16>| {
+                    v.push(42);
+                    Ok(())
+                }) as Callback,
+                &[STARTUP_ROOT],
+            ),
+            RegisteredProvider::new(
+                43,
+                (|_: &mut Vec<u16>| panic!("unselected")) as Callback,
+                &[],
+            ),
+        ];
+        let mut positions = [0; 10];
+        let mut scratch = [None; 10];
+        let plan = RegisteredPlan::resolve(
+            &providers,
+            &[STARTUP_ROOT, 42],
+            &mut positions,
+            &mut scratch,
+        )
+        .unwrap();
+        let mut calls = Vec::new();
+        plan.execute(|f| f(&mut calls)).unwrap();
+        assert_eq!(calls, [1, 2, 3, 4, 5, 7, 8, 9, 10, 42]);
     }
 
     #[test]

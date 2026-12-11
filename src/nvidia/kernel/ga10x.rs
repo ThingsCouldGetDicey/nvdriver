@@ -1639,124 +1639,164 @@ impl Ga10xGpu {
         }
         // GSP boot succeeded and the existing owner has obtained these facts.
         unsafe { (*self.gsp).observe_startup(&pci, &info) };
-        use nv_rs_core::gpu::gsp_runtime_plan::{Bar1Setup, CopySetup, Stage, TelemetrySetup};
         let observed = unsafe { (*self.gsp).observed_startup(&pci, &info) };
-        let resolved = observed.resolve().map_err(|_| EINVAL)?;
         let attempt = unsafe { (*self.gsp).provenance_attempt() };
-        if attempt != 0 {
-            ga10x_gsp::note(self.pci, b"provenance v5 prestart (attempt, policy version, selection bits, reserved)\0",
-                            attempt, 2, u64::from(resolved.observation_bits()), 0);
-        }
-        resolved.execute(|stage| {
-            match stage {
-                Stage::Memory { v3, copy } => {
-                    self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1], copy == CopySetup::Ga100ClassDatabase)?;
-                    self.mem.v3 = v3;
-                    self.mem.ce_class_db = copy != CopySetup::Legacy;
-                    ga10x_gsp::note(
-                        self.pci,
-                        b"heap split: user video memory to, kernel-side from, to, stock CPU-RM heap size (GMCAPI release)\0",
-                        self.mem.client_last,
-                        self.mem.int_floor,
-                        self.mem.int_top,
-                        self.mem.info.pma_total,
-                    );
-                }
-                Stage::Bar1(mode) => self.mem.bar1_identity(mode == Bar1Setup::Turing)?,
-                Stage::SystemMemory => self.sys.open(self.pci)?,
-                Stage::Graphics => self.gr_buffer_info()?,
-                Stage::DeviceInfo => self.device_info()?,
-                Stage::Display => {
-                    // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
-                    // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
-                    if !self.display_fused_off()
-                        && let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000)
-                    {
-                        let _ = self.mem.fill(pa, 0, 0x1_0000);
-                        let _ = self.mem.fb_flush();
-                        let mut p = [0u8; 24];
-                        let _ = fw::wr64(&mut p, 0x00, pa);
-                        let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
-                        let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
-                        let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
-                        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-                        let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
-                        let note_rc = match rc {
-                            Ok(0) => 0u64,
-                            Ok(st) => u64::from(st),
-                            Err((e, _)) => e as u64,
-                        };
-                        ga10x_gsp::note(
-                            self.pci,
-                            b"display instmem: pa, size, rc\0",
-                            pa,
-                            0x1_0000,
-                            note_rc,
-                            0,
-                        );
-                        match rc {
-                            Ok(0) => {
-                                self.disp_instmem_pa = pa;
-                            }
-                            Ok(_) | Err((_, false)) => {
-                                // Confirmed rejection by GSP-RM or transport error before publication.
-                                self.mem.free(pa, 0x1_0000);
-                            }
-                            Err((_, true)) => {
-                                // Published to GSP-RM with unconfirmed outcome: keep backing allocated
-                                // (without exposing `disp_instmem_pa`) until teardown when firmware can no
-                                // longer access the region.
-                            }
-                        }
-                    }
-                }
-                Stage::Telemetry(mode) => {
-                    if mode == TelemetrySetup::SuppressedForGmc {
-                        // the PMGR/CLK/PERF telemetry controls are not in the open 615 headers: their 615 layouts are not
-                        // verified, so they are not sent to GSP-RM 615
-                        ga10x_gsp::note(
-                            self.pci,
-                            b"gmc: telemetry (PMGR/CLK/PERF/thermal controls) off: their GMCAPI-release layouts are not verified\0",
-                            0,
-                            0,
-                            0,
-                            0,
-                        );
-                    } else {
-                        self.init_telemetry();
-                    }
-                }
-                Stage::CopyPceLce => self.ce_pce_lce_update(),
-                Stage::CopyClassDatabase => {
-                    self.ce_class_db();
-                    // Only copy-engine flags affect copy-engine admission.
-                    self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist_flags(
-                        self.mem.ce_stubbed,
-                        &self.mem.info.engine_caps,
-                        &self.runlist_valid,
-                    );
-                    ga10x_gsp::note(
-                        self.pci,
-                        b"runlists COPY0, COPY1, COPY4; copy engines not exposed (mask)\0",
-                        u64::from(self.runlist[9]),
-                        u64::from(self.runlist[0xa]),
-                        u64::from(self.runlist[0xd]),
-                        u64::from(self.mem.ce_stubbed),
-                    );
-                }
-                Stage::Events => {
-                    // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
-                    if let Err(e) = crate::ga10x_events::setup(self) {
-                        ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
-                    }
-                }
-            }
-            Ok::<(), i32>(())
-        })?;
+        self.execute_startup_providers(&info, &pci, observed, attempt)?;
         self.observe_initialized_topology();
         if attempt != 0 {
             ga10x_gsp::note(self.pci, b"provenance v5 poststart (attempt, reserved, reserved, reserved)\0",
                             attempt, 0, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// Bind the actual admitted startup callbacks to the common dependency
+    /// graph. Every required callback is resolved before hardware execution.
+    /// The existing owner retains cleanup, including best-effort providers.
+    #[inline(never)]
+    fn execute_startup_providers(
+        &mut self, info: &fw::StaticInfo, pci: &PciInfo,
+        observed: nv_rs_core::gpu::gsp_runtime_plan::ObservedStartup, attempt: u64,
+    ) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_runtime_plan::{
+            Bar1Setup, RegisteredPlan, StartupComponents, StartupImplementations, STARTUP_ROOT,
+        };
+        type Provider = fn(&mut Ga10xGpu, &fw::StaticInfo, &PciInfo, StartupComponents) -> Result<(), i32>;
+        let c = observed.components();
+        let providers = c.registrations(!observed.display_fused_off, StartupImplementations::<Provider> {
+            memory: Ga10xGpu::startup_memory,
+            bar1: |g, _, _, c| g.mem.bar1_identity(c.bar1 == Bar1Setup::Turing),
+            system_memory: |g, _, _, _| g.sys.open(g.pci),
+            graphics: |g, _, _, _| g.gr_buffer_info(),
+            device_info: |g, _, _, _| g.device_info(),
+            display: |g, _, _, _| g.startup_display(),
+            telemetry: |g, _, _, c| g.startup_telemetry(c.telemetry),
+            copy_pce_lce: |g, _, _, _| { g.ce_pce_lce_update(); Ok(()) },
+            copy_class_db: |g, _, _, _| g.startup_copy_class_db(),
+            events: |g, _, _, _| g.startup_events(),
+        });
+        let mut positions = [0usize; 10];
+        let mut scratch = [None; 10];
+        let plan = RegisteredPlan::resolve(&providers, &[STARTUP_ROOT], &mut positions, &mut scratch)
+            .map_err(|_| EINVAL)?;
+        if attempt != 0 {
+            ga10x_gsp::note(self.pci, b"provenance v5 prestart (attempt, policy version, selection bits, reserved)\0",
+                            attempt, 2, u64::from(c.observation_bits()), 0);
+        }
+        plan.execute(|provider| provider(self, info, pci, c))
+    }
+
+    #[inline(never)]
+    fn startup_memory(&mut self, info: &fw::StaticInfo, pci: &PciInfo, c: nv_rs_core::gpu::gsp_runtime_plan::StartupComponents) -> Result<(), i32> {
+        let v3 = c.v3;
+        let copy = c.copy;
+        use nv_rs_core::gpu::gsp_runtime_plan::CopySetup;
+        self.mem.init(self.pci, *info, pci.bar[1], pci.bar_len[1], copy == CopySetup::Ga100ClassDatabase)?;
+        self.mem.v3 = v3;
+        self.mem.ce_class_db = copy != CopySetup::Legacy;
+        ga10x_gsp::note(
+            self.pci,
+            b"heap split: user video memory to, kernel-side from, to, stock CPU-RM heap size (GMCAPI release)\0",
+            self.mem.client_last,
+            self.mem.int_floor,
+            self.mem.int_top,
+            self.mem.info.pma_total,
+        );
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn startup_display(&mut self) -> Result<(), i32> {
+        // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
+        // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
+        if !self.display_fused_off()
+            && let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000)
+        {
+            let _ = self.mem.fill(pa, 0, 0x1_0000);
+            let _ = self.mem.fb_flush();
+            let mut p = [0u8; 24];
+            let _ = fw::wr64(&mut p, 0x00, pa);
+            let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
+            let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
+            let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
+            let note_rc = match rc {
+                Ok(0) => 0u64,
+                Ok(st) => u64::from(st),
+                Err((e, _)) => e as u64,
+            };
+            ga10x_gsp::note(
+                self.pci,
+                b"display instmem: pa, size, rc\0",
+                pa,
+                0x1_0000,
+                note_rc,
+                0,
+            );
+            match rc {
+                Ok(0) => {
+                    self.disp_instmem_pa = pa;
+                }
+                Ok(_) | Err((_, false)) => {
+                    // Confirmed rejection by GSP-RM or transport error before publication.
+                    self.mem.free(pa, 0x1_0000);
+                }
+                Err((_, true)) => {
+                    // Published to GSP-RM with unconfirmed outcome: keep backing allocated
+                    // (without exposing `disp_instmem_pa`) until teardown when firmware can no
+                    // longer access the region.
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn startup_telemetry(&mut self, mode: nv_rs_core::gpu::gsp_runtime_plan::TelemetrySetup) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_runtime_plan::TelemetrySetup;
+        if mode == TelemetrySetup::SuppressedForGmc {
+            // the PMGR/CLK/PERF telemetry controls are not in the open 615 headers: their 615 layouts are not
+            // verified, so they are not sent to GSP-RM 615
+            ga10x_gsp::note(
+                self.pci,
+                b"gmc: telemetry (PMGR/CLK/PERF/thermal controls) off: their GMCAPI-release layouts are not verified\0",
+                0,
+                0,
+                0,
+                0,
+            );
+        } else {
+            self.init_telemetry();
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn startup_copy_class_db(&mut self) -> Result<(), i32> {
+        self.ce_class_db();
+        // Only copy-engine flags affect copy-engine admission.
+        self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist_flags(
+            self.mem.ce_stubbed,
+            &self.mem.info.engine_caps,
+            &self.runlist_valid,
+        );
+        ga10x_gsp::note(
+            self.pci,
+            b"runlists COPY0, COPY1, COPY4; copy engines not exposed (mask)\0",
+            u64::from(self.runlist[9]),
+            u64::from(self.runlist[0xa]),
+            u64::from(self.runlist[0xd]),
+            u64::from(self.mem.ce_stubbed),
+        );
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn startup_events(&mut self) -> Result<(), i32> {
+        // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
+        if let Err(e) = crate::ga10x_events::setup(self) {
+            ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
         }
         Ok(())
     }
