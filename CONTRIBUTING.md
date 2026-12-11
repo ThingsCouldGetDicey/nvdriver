@@ -22,19 +22,21 @@ resource dependencies; implement only the verified deltas. Record unknowns
 explicitly, preserve older-device regressions and do not enable a new device
 without the [qualification evidence](docs/COMPOSABLE_HARDWARE_QUALIFICATION.md).
 
-When changing a mapped source, review its linked guidance and regenerate the
-map in the same PR:
+When changing a mapped source, review its linked guidance. Check the map;
+regenerate it only when the domain definitions or guidance change:
 
 ```sh
 python3 tools/generate_generation_guide.py
 python3 tools/generate_generation_guide.py --check
 ```
 
-The validation gate detects stale maps, not stale explanations. The PR author
+The structural check detects missing or unmapped paths within the declared
+composable-hardware namespaces, not changes to file contents or stale explanations. The PR author
 must describe the architectural impact and update the human-authored guides
 where behavior or onboarding changes; otherwise explain why no guide change
 is required. Maintainers should route review to the relevant domain role in
-the map; these roles do not designate named owners. Repository maintainers
+the map; these roles do not designate named owners, and any contributor with relevant
+evidence and expertise may review any domain. Repository maintainers
 must configure the Future-generation documentation check as required if they
 want it to prevent merges.
 

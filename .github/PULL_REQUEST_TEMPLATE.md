@@ -14,7 +14,7 @@
 - Evidence and remaining unknowns:
 - Human-authored guide updated, or explanation of why no update is needed:
 - Relevant domain reviewer requested:
-- [ ] Generated contributor map refreshed and checked
+- [ ] Contributor map checked; regenerated only if its domain definitions or guidance changed
 
 ## Validation Checklist
 
