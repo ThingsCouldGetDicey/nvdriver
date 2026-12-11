@@ -130,3 +130,9 @@ It cannot be substituted for a full verified DeviceScope or independently
 authenticated physical qualification, and grants no activation permission.
 
 Selection policy encoding version 2 adds bit 4 for the upstream GA100 PCE-LCE mapping stage, which precedes class-database synchronization. Its use is restricted to exact GA100 and requires the class DB bit. Old version-1 snapshots remain readable but cannot match version-2 selection fingerprints.
+
+Attempt IDs come from a module-wide atomic counter. The parser rejects reuse
+of an ID even on a different PCI device in the same capture. Interleaved
+observations with distinct IDs remain valid; numeric begin order is not
+required across concurrent devices. Keep separate module lifetimes in
+separate captures.
