@@ -528,29 +528,21 @@ impl Ga10xGpu {
     /// `bPerSubctxHeaderSupported` and `0x20800a2a` (`+0x164`) reports `max_subctx`.
     /// Falls back to architecture defaults only when a queried slot is 0.
     pub fn ctx_sizes(&self) -> [u64; 3] {
-        self.resource_profile()
-            .graphics
-            .resolve_context_sizes(
-                [self.gr_size[0], self.gr_size[9], self.gr_size[0x10]],
-                self.gr_max_subctx,
-                self.gr_per_subctx_header,
-            )
-            .bytes
-    }
-
-    fn resource_profile(&self) -> nv_rs_core::gpu::gsp_resource_profile::ResourceProfile {
-        nv_rs_core::gpu::gsp_resource_profile::ResourceProfile::for_existing_boot(self.boot_id())
+        nv_rs_core::gpu::gsp_resource_profile::GraphicsResources::context_sizes_for_boot(
+            self.boot_id(), [self.gr_size[0], self.gr_size[9], self.gr_size[0x10]],
+            self.gr_max_subctx, self.gr_per_subctx_header,
+        ).bytes
     }
 
     /// GB20x: preserve the existing generic memory-kind policy.
     pub fn gmk_only_kinds(&self) -> bool {
-        self.resource_profile().memory_kinds
-            == nv_rs_core::gpu::gsp_resource_profile::MemoryKinds::GenericOnly
+        use nv_rs_core::gpu::gsp_resource_profile::MemoryKinds;
+        MemoryKinds::for_existing_boot(self.boot_id()) == MemoryKinds::GenericOnly
     }
 
     /// Existing golden capture classes, separate from primary class identity.
     pub fn golden_classes(&self) -> (u32, u32) {
-        self.resource_profile().graphics.golden_classes
+        nv_rs_core::gpu::gsp_resource_profile::GraphicsResources::golden_classes_for_boot(self.boot_id())
     }
 
     /// GSP-RM 615.71.09 (`ga10x_gsp_rm=615`).
@@ -1647,14 +1639,13 @@ impl Ga10xGpu {
         }
         // GSP boot succeeded and the existing owner has obtained these facts.
         unsafe { (*self.gsp).observe_startup(&pci, &info) };
-        use nv_rs_core::gpu::gsp_runtime_plan::{Bar1Setup, CopySetup, Stage, StartupPlan, TelemetrySetup};
-        let plan = StartupPlan::for_existing_boot(self.boot_id(), self.gmc());
+        use nv_rs_core::gpu::gsp_runtime_plan::{Bar1Setup, CopySetup, Stage, TelemetrySetup};
         let observed = unsafe { (*self.gsp).observed_startup(&pci, &info) };
         let resolved = observed.resolve().map_err(|_| EINVAL)?;
         let attempt = unsafe { (*self.gsp).provenance_attempt() };
         if attempt != 0 {
             ga10x_gsp::note(self.pci, b"provenance v5 prestart (attempt, policy version, selection bits, reserved)\0",
-                            attempt, 2, u64::from(plan.observation_bits()), 0);
+                            attempt, 2, u64::from(resolved.observation_bits()), 0);
         }
         resolved.execute(|stage| {
             match stage {
