@@ -101,6 +101,36 @@ impl StartupComponents {
     }
 }
 
+/// Facts observed by the already-admitted boot owner, before split-RM
+/// initialization. These are not a physically qualified DeviceScope.
+/// The DMA generation is an owner lifecycle value, not a globally unique
+/// device incarnation; this snapshot must not be cached across boots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObservedStartup {
+    pub pci_domain: u32,
+    pub pci_dev_id: u32,
+    pub vendor: u16,
+    pub product: u16,
+    pub subsystem_vendor: u16,
+    pub subsystem_device: u16,
+    pub revision: u8,
+    pub dma_generation: u64,
+    pub chip: BootId,
+    pub driver_version: &'static [u8],
+    pub gmc: bool,
+    pub display_fused_off: bool,
+    pub engine_caps: [u32; 3],
+}
+
+impl ObservedStartup {
+    /// Resolve only providers usable with the current observed facts.
+    /// Existing firmware admission and lifecycle ownership remain unchanged.
+    pub fn resolve(self) -> Result<ResolvedStartup, StartupGraphError> {
+        StartupPlan::for_existing_boot(self.chip, self.gmc)
+            .resolve_with_display(!self.display_fused_off)
+    }
+}
+
 /// Short-lived selection for an already booted device. It is not a cached
 /// DeviceScope or a substitute for firmware/topology/board evidence in Manifest.
 #[derive(Debug, Eq, PartialEq)]
@@ -153,6 +183,11 @@ impl StartupPlan {
     /// The existing admitted route requires no invented qualification scope.
     #[inline(never)]
     pub fn resolve(&self) -> Result<ResolvedStartup, StartupGraphError> {
+        self.resolve_with_display(true)
+    }
+
+    #[inline(never)]
+    fn resolve_with_display(&self, display: bool) -> Result<ResolvedStartup, StartupGraphError> {
         let c = self.components;
         let memory = Stage::Memory {
             v3: c.v3,
@@ -178,7 +213,11 @@ impl StartupPlan {
                         Stage::Graphics => Some(Stage::SystemMemory),
                         Stage::DeviceInfo => Some(Stage::Graphics),
                         Stage::Display => Some(Stage::DeviceInfo),
-                        Stage::Telemetry(_) => Some(Stage::Display),
+                        Stage::Telemetry(_) => Some(if display {
+                            Stage::Display
+                        } else {
+                            Stage::DeviceInfo
+                        }),
                         Stage::CopyPceLce => Some(telemetry),
                         Stage::CopyClassDatabase => {
                             Some(if c.copy == CopySetup::Ga100ClassDatabase {
@@ -246,6 +285,49 @@ mod tests {
     use super::*;
     extern crate std;
     use std::vec::Vec;
+
+    #[test]
+    fn observed_display_fuse_changes_only_display_provider() {
+        for a in 0..64 {
+            for i in 0..16 {
+                let chip = BootId::decode(0, a << 24 | i << 20);
+                for gmc in [false, true] {
+                    let facts = ObservedStartup {
+                        pci_domain: 0,
+                        pci_dev_id: 0x100,
+                        vendor: 0x10de,
+                        product: 1,
+                        subsystem_vendor: 2,
+                        subsystem_device: 3,
+                        revision: 0,
+                        dma_generation: 1,
+                        chip,
+                        driver_version: b"580.178.04",
+                        gmc,
+                        display_fused_off: false,
+                        engine_caps: [0; 3],
+                    };
+                    let old = StartupPlan::for_existing_boot(chip, gmc).resolve().unwrap();
+                    let enabled = facts.resolve().unwrap();
+                    assert_eq!(old.stages(), enabled.stages());
+                    let fused = ObservedStartup {
+                        display_fused_off: true,
+                        ..facts
+                    }
+                    .resolve()
+                    .unwrap();
+                    let expected: Vec<_> = old
+                        .stages()
+                        .iter()
+                        .copied()
+                        .filter(|s| *s != Stage::Display)
+                        .collect();
+                    assert_eq!(fused.stages(), expected);
+                    assert_eq!(fused.components(), old.components());
+                }
+            }
+        }
+    }
 
     // Independent record of the previous kernel control flow, including the
     // original per-family and profile decisions. Do not change alongside a

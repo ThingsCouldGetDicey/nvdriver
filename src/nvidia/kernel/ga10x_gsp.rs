@@ -1564,6 +1564,28 @@ impl Ga10xGsp {
                                         version.as_ptr(), version.len() as u32) };
     }
 
+    pub(crate) fn observed_startup(
+        &self,
+        pci: &PciInfo,
+        info: &fw::StaticInfo,
+    ) -> nv_rs_core::gpu::gsp_runtime_plan::ObservedStartup {
+        nv_rs_core::gpu::gsp_runtime_plan::ObservedStartup {
+            pci_domain: pci.domain,
+            pci_dev_id: pci.dev_id,
+            vendor: pci.vendor,
+            product: pci.device,
+            subsystem_vendor: pci.subsystem_vendor,
+            subsystem_device: pci.subsystem_device,
+            revision: pci.revision,
+            dma_generation: self.suspend_gen,
+            chip: self.boot_id,
+            driver_version: self.booted_driver_version(),
+            gmc: self.gmc,
+            display_fused_off: self.display_fused_off,
+            engine_caps: info.engine_caps,
+        }
+    }
+
     pub(crate) fn provenance_attempt(&self) -> u64 {
         self.provenance_id
     }
