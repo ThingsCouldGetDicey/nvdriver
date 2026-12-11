@@ -50,10 +50,20 @@ pub enum Error {
     VersionMismatch(ComponentId),
     Unavailable(ComponentId),
     Unqualified(ComponentId),
+    DependencyCycle(ComponentId),
+    ResolutionCapacity,
     DependencyOrder {
         consumer: ComponentId,
         provider: ComponentId,
     },
+}
+
+/// Caller-owned, reusable traversal storage. No recursive kernel stack or heap
+/// allocation is required by the automatic dependency resolver.
+#[derive(Clone, Copy)]
+pub struct ResolveFrame {
+    requirement: Requirement,
+    next_dependency: usize,
 }
 
 /// A validated, immutable view of exactly one device's component metadata.
@@ -95,6 +105,71 @@ impl<'a> Manifest<'a> {
             return Err(Error::Unqualified(required.component));
         }
         Ok(entry)
+    }
+
+    /// Compute the transitive provider-before-consumer order for the requested
+    /// roots. Root order and declared dependency order break ties; unrelated
+    /// manifest entries are not selected. Each exact interface is emitted once.
+    ///
+    /// Supply enough output slots for the selected closure and stack slots for
+    /// its deepest dependency chain. Scratch contents on error are unspecified;
+    /// only the returned slice on success is a resolved plan. This does not
+    /// confer activation authority or establish authenticity of scope evidence.
+    pub fn resolve_order<'out>(
+        &self,
+        scope: DeviceScope,
+        roots: &[Requirement],
+        policy: Policy,
+        output: &'out mut [Requirement],
+        stack: &mut [Option<ResolveFrame>],
+    ) -> Result<&'out [Requirement], Error> {
+        if scope != self.scope {
+            return Err(Error::ForeignScope);
+        }
+        let mut count = 0;
+        for &root in roots {
+            self.find(root, policy)?;
+            if output[..count].contains(&root) {
+                continue;
+            }
+            *stack.first_mut().ok_or(Error::ResolutionCapacity)? = Some(ResolveFrame {
+                requirement: root,
+                next_dependency: 0,
+            });
+            let mut depth = 1;
+            while depth != 0 {
+                let frame = stack[depth - 1].ok_or(Error::ResolutionCapacity)?;
+                let entry = self.find(frame.requirement, policy)?;
+                if let Some(&dep) = entry.contract.requires.get(frame.next_dependency) {
+                    self.find(dep, policy)?;
+                    stack[depth - 1] = Some(ResolveFrame {
+                        next_dependency: frame.next_dependency + 1,
+                        ..frame
+                    });
+                    if output[..count].contains(&dep) {
+                        continue;
+                    }
+                    if stack[..depth]
+                        .iter()
+                        .flatten()
+                        .any(|f| f.requirement == dep)
+                    {
+                        return Err(Error::DependencyCycle(dep.component));
+                    }
+                    *stack.get_mut(depth).ok_or(Error::ResolutionCapacity)? = Some(ResolveFrame {
+                        requirement: dep,
+                        next_dependency: 0,
+                    });
+                    depth += 1;
+                } else {
+                    *output.get_mut(count).ok_or(Error::ResolutionCapacity)? = frame.requirement;
+                    count += 1;
+                    depth -= 1;
+                    stack[depth] = None;
+                }
+            }
+        }
+        Ok(&output[..count])
     }
 
     /// Validate a proposed provider-before-consumer order for a set of roots.
@@ -228,6 +303,23 @@ impl<'a, T> BoundPlan<'a, T> {
         })
     }
 
+    /// Resolve the dependency closure automatically before binding the
+    /// existing concrete providers. All ordinary binding checks still apply.
+    pub fn from_roots(
+        manifest: &Manifest<'_>,
+        scope: DeviceScope,
+        roots: &[Requirement],
+        policy: Policy,
+        output: &'a mut [Requirement],
+        stack: &mut [Option<ResolveFrame>],
+        providers: &'a [Implementation<'a, T>],
+    ) -> Result<Self, BindError> {
+        let order = manifest
+            .resolve_order(scope, roots, policy, output, stack)
+            .map_err(BindError::Plan)?;
+        Self::new(manifest, scope, roots, order, policy, providers)
+    }
+
     /// Scope must still match at selection time; callers own device lifetime
     /// and locking. This method does not certify caller-supplied evidence.
     pub fn provider(
@@ -326,6 +418,194 @@ mod tests {
             component: id,
             version: VERSION,
         }
+    }
+
+    #[test]
+    fn automatic_resolution_selects_only_dependency_closure() {
+        let s = scope(1);
+        let compute = ComponentId {
+            kind: ComponentKind::Compute,
+            instance: 0,
+        };
+        let media = ComponentId {
+            kind: ComponentKind::Media,
+            instance: 0,
+        };
+        let unrelated = ComponentId {
+            kind: ComponentKind::Display,
+            instance: 0,
+        };
+        let root_deps = [req(compute), req(media)];
+        let entries = [
+            entry(s, NEW, &root_deps, Qualification::Offline),
+            entry(s, unrelated, &[], Qualification::Offline),
+            entry(s, media, &DEP, Qualification::Offline),
+            entry(s, MEM, &[], Qualification::Offline),
+            entry(s, compute, &DEP, Qualification::Offline),
+        ];
+        let m = Manifest::new(s, &entries).unwrap();
+        let mut output = [req(NEW); 4];
+        let mut stack = [None; 3];
+        let roots = [req(NEW), req(MEM)];
+        let order = m
+            .resolve_order(
+                s,
+                &roots,
+                Policy::CompatibilityOnly,
+                &mut output,
+                &mut stack,
+            )
+            .unwrap();
+        assert_eq!(order, [req(MEM), req(compute), req(media), req(NEW)]);
+        m.validate_plan(s, &roots, order, Policy::CompatibilityOnly)
+            .unwrap();
+        let reordered = [entries[4], entries[3], entries[2], entries[1], entries[0]];
+        assert_eq!(
+            Manifest::new(s, &reordered)
+                .unwrap()
+                .resolve_order(
+                    s,
+                    &roots,
+                    Policy::CompatibilityOnly,
+                    &mut output,
+                    &mut stack
+                )
+                .unwrap(),
+            [req(MEM), req(compute), req(media), req(NEW)]
+        );
+        let providers = [
+            Implementation {
+                scope: s,
+                requirement: req(media),
+                provider: &3u32,
+            },
+            Implementation {
+                scope: s,
+                requirement: req(NEW),
+                provider: &4u32,
+            },
+            Implementation {
+                scope: s,
+                requirement: req(MEM),
+                provider: &1u32,
+            },
+            Implementation {
+                scope: s,
+                requirement: req(compute),
+                provider: &2u32,
+            },
+        ];
+        let bound = BoundPlan::from_roots(
+            &m,
+            s,
+            &roots,
+            Policy::CompatibilityOnly,
+            &mut output,
+            &mut stack,
+            &providers,
+        )
+        .unwrap();
+        assert_eq!(
+            bound.order(s).unwrap(),
+            [req(MEM), req(compute), req(media), req(NEW)]
+        );
+        assert_eq!(bound.provider(s, req(compute)), Ok(&2));
+        assert!(matches!(
+            bound.provider(scope(2), req(compute)),
+            Err(BindError::ForeignScope)
+        ));
+    }
+
+    #[test]
+    fn automatic_resolution_rejects_cycles_and_capacity_without_recursion() {
+        let s = scope(1);
+        let dep = [req(NEW)];
+        let cyclic = [
+            entry(s, NEW, &DEP, Qualification::Offline),
+            entry(s, MEM, &dep, Qualification::Offline),
+        ];
+        let mut output = [req(NEW); 2];
+        let mut stack = [None; 2];
+        let m = Manifest::new(s, &cyclic).unwrap();
+        assert_eq!(
+            m.resolve_order(
+                s,
+                &[req(NEW)],
+                Policy::CompatibilityOnly,
+                &mut output,
+                &mut stack
+            ),
+            Err(Error::DependencyCycle(NEW))
+        );
+        let entries = [cyclic[0], entry(s, MEM, &[], Qualification::Offline)];
+        let m = Manifest::new(s, &entries).unwrap();
+        for (out, depth) in [(1, 2), (2, 1), (0, 2), (2, 0)] {
+            assert_eq!(
+                m.resolve_order(
+                    s,
+                    &[req(NEW)],
+                    Policy::CompatibilityOnly,
+                    &mut output[..out],
+                    &mut stack[..depth]
+                ),
+                Err(Error::ResolutionCapacity)
+            );
+        }
+        assert_eq!(
+            m.resolve_order(
+                s,
+                &[req(NEW)],
+                Policy::CompatibilityOnly,
+                &mut output,
+                &mut stack
+            ),
+            Ok(&[req(MEM), req(NEW)][..])
+        );
+        assert_eq!(
+            m.resolve_order(
+                scope(2),
+                &[req(NEW)],
+                Policy::CompatibilityOnly,
+                &mut output,
+                &mut stack
+            ),
+            Err(Error::ForeignScope)
+        );
+        assert_eq!(
+            m.resolve_order(
+                s,
+                &[req(NEW)],
+                Policy::PhysicallyQualified,
+                &mut output,
+                &mut stack
+            ),
+            Err(Error::Unqualified(NEW))
+        );
+        let wrong = [Requirement {
+            version: InterfaceVersion { major: 2, minor: 0 },
+            ..req(MEM)
+        }];
+        let entries = [entry(s, NEW, &wrong, Qualification::Offline), entries[1]];
+        assert_eq!(
+            Manifest::new(s, &entries).unwrap().resolve_order(
+                s,
+                &[req(NEW)],
+                Policy::CompatibilityOnly,
+                &mut output,
+                &mut stack
+            ),
+            Err(Error::VersionMismatch(MEM))
+        );
+        assert_eq!(
+            Manifest::new(s, &entries[..1]).unwrap().resolve_order(
+                s,
+                &[req(NEW)],
+                Policy::CompatibilityOnly,
+                &mut output,
+                &mut stack
+            ),
+            Err(Error::Missing(MEM))
+        );
     }
 
     #[test]
