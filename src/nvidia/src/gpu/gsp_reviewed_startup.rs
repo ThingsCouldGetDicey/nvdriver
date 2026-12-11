@@ -1,28 +1,12 @@
-use super::capability_contract::{ComponentId, ComponentKind as K, InterfaceVersion, Requirement};
+use super::capability_contract::Requirement;
 use super::component_manifest::{
-    BindError, BoundPlan, DeviceScope, Firmware, Implementation, Manifest, Policy,
+    BindError, BoundPlan, DeviceScope, Firmware, Implementation, Manifest, Policy, ResolveFrame,
 };
 use super::gsp_runtime_plan::{Stage, StartupPlan};
 
-/// Exact interface identity for the existing startup execution seam.
-/// Multiple memory instances distinguish the ordered providers, not GPU engines.
+/// Compatibility alias for existing generated provider fixtures.
 pub const fn requirement(stage: Stage) -> Requirement {
-    let (kind, instance) = match stage {
-        Stage::Memory { .. } => (K::Memory, 0),
-        Stage::Bar1(_) => (K::Memory, 1),
-        Stage::SystemMemory => (K::Memory, 2),
-        Stage::Graphics => (K::Graphics, 0),
-        Stage::DeviceInfo => (K::Scheduler, 0),
-        Stage::Display => (K::Display, 0),
-        Stage::Telemetry(_) => (K::PowerThermal, 0),
-        Stage::CopyClassDatabase => (K::Copy, 0),
-        Stage::CopyPceLce => (K::Copy, 1),
-        Stage::Events => (K::InterruptReset, 0),
-    };
-    Requirement {
-        component: ComponentId { kind, instance },
-        version: InterfaceVersion { major: 1, minor: 0 },
-    }
+    stage.requirement()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,6 +65,44 @@ pub fn prepare_reviewed<E>(
     order: &[Requirement],
     providers: &[Implementation<'_, Stage>],
 ) -> Result<PreparedStartup, ReviewedError<E>> {
+    require_evidence(scope)?;
+    let bound = BoundPlan::new(
+        manifest,
+        scope,
+        order,
+        order,
+        Policy::PhysicallyQualified,
+        providers,
+    )
+    .map_err(ReviewedError::Binding)?;
+    prepare_bound(scope, &bound)
+}
+
+/// Resolve dependencies from requested roots, then bind the actual startup
+/// providers. The owner still supplies verified scope and qualified contracts.
+pub fn prepare_reviewed_roots<E>(
+    scope: DeviceScope,
+    manifest: &Manifest<'_>,
+    roots: &[Requirement],
+    output: &mut [Requirement],
+    stack: &mut [Option<ResolveFrame>],
+    providers: &[Implementation<'_, Stage>],
+) -> Result<PreparedStartup, ReviewedError<E>> {
+    require_evidence(scope)?;
+    let bound = BoundPlan::from_roots(
+        manifest,
+        scope,
+        roots,
+        Policy::PhysicallyQualified,
+        output,
+        stack,
+        providers,
+    )
+    .map_err(ReviewedError::Binding)?;
+    prepare_bound(scope, &bound)
+}
+
+fn require_evidence<E>(scope: DeviceScope) -> Result<(), ReviewedError<E>> {
     // A split-RM startup necessarily follows firmware boot. Reject missing
     // digest sentinels; nonzero hashes are not by themselves proof.
     let Firmware::Verified {
@@ -97,15 +119,14 @@ pub fn prepare_reviewed<E>(
     {
         return Err(ReviewedError::EvidenceMissing);
     }
-    let bound = BoundPlan::new(
-        manifest,
-        scope,
-        order,
-        order,
-        Policy::PhysicallyQualified,
-        providers,
-    )
-    .map_err(ReviewedError::Binding)?;
+    Ok(())
+}
+
+fn prepare_bound<E>(
+    scope: DeviceScope,
+    bound: &BoundPlan<'_, Stage>,
+) -> Result<PreparedStartup, ReviewedError<E>> {
+    let order = bound.order(scope).map_err(ReviewedError::Binding)?;
     let stage = |index: usize| -> Result<Stage, ReviewedError<E>> {
         let r = *order.get(index).ok_or(ReviewedError::InvalidStartup)?;
         let s = *bound.provider(scope, r).map_err(ReviewedError::Binding)?;
@@ -284,6 +305,38 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let prepared = || prepare_reviewed::<i32>(s, &manifest, &order, &providers).unwrap();
+        let mut output = [order[0]; STAGES.len()];
+        let mut stack = [None; STAGES.len()];
+        let automatic = prepare_reviewed_roots::<i32>(
+            s,
+            &manifest,
+            &order[order.len() - 1..],
+            &mut output,
+            &mut stack,
+            &providers,
+        )
+        .unwrap();
+        let mut automatic_calls = Vec::new();
+        automatic
+            .execute(s, |stage| {
+                automatic_calls.push(stage);
+                Ok::<(), i32>(())
+            })
+            .unwrap();
+        assert_eq!(automatic_calls, STAGES);
+        let mut short = [None; 1];
+        assert!(matches!(
+            prepare_reviewed_roots::<i32>(
+                s,
+                &manifest,
+                &order[order.len() - 1..],
+                &mut output,
+                &mut short,
+                &providers
+            ),
+            Err(ReviewedError::Binding(_))
+        ));
+
         let stale = DeviceScope {
             generation: NonZeroU64::new(2).unwrap(),
             ..s
