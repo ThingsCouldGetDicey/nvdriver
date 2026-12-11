@@ -134,16 +134,41 @@ pub struct StartupImplementations<T> {
 /// An executable implementation with the exact existing startup contract.
 /// The owner supplies the implementation; the tag does not authenticate
 /// executable code or establish physical qualification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupIdentity {
+    Existing(Stage),
+    /// Explicit extension namespace; no existing stage or version fallback.
+    Extension(Requirement),
+}
+
 pub struct StartupProvider<T> {
-    pub stage: Stage,
+    pub identity: StartupIdentity,
     pub implementation: T,
 }
 
 impl<T> StartupProvider<T> {
     pub const fn new(stage: Stage, implementation: T) -> Self {
         Self {
-            stage,
+            identity: StartupIdentity::Existing(stage),
             implementation,
+        }
+    }
+
+    pub fn extension(requirement: Requirement, implementation: T) -> Option<Self> {
+        if matches!(requirement.component.kind, K::Extension { .. }) {
+            Some(Self {
+                identity: StartupIdentity::Extension(requirement),
+                implementation,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub const fn requirement(&self) -> Requirement {
+        match self.identity {
+            StartupIdentity::Existing(stage) => stage.requirement(),
+            StartupIdentity::Extension(requirement) => requirement,
         }
     }
 }

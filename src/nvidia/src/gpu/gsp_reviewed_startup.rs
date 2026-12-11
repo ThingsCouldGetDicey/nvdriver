@@ -1,10 +1,11 @@
 use super::capability_contract::Requirement;
 use super::component_manifest::{
-    BindError, BoundPlan, DeviceScope, Firmware, Implementation, Manifest, Policy, RegistryPlan,
-    ResolveFrame,
+    BindError, BoundPlan, DeviceScope, ExecutionError, Firmware, Implementation, Manifest, Policy,
+    RegistryPlan, ResolveFrame,
 };
 use super::gsp_runtime_plan::{
-    ObservedStartup, RegisteredPlan, ResolvedStartup, Stage, StartupPlan, StartupProvider,
+    ObservedStartup, RegisteredPlan, ResolvedStartup, Stage, StartupIdentity, StartupPlan,
+    StartupProvider,
 };
 
 /// Compatibility alias for existing generated provider fixtures.
@@ -171,7 +172,9 @@ impl PreparedObservedStartup {
             return Err(ReviewedError::InvalidStartup);
         }
         for (index, &stage) in expected.iter().enumerate() {
-            if registered.provider_at(index).map(|p| p.stage) != Some(stage) {
+            if registered.provider_at(index).map(|p| p.identity)
+                != Some(StartupIdentity::Existing(stage))
+            {
                 return Err(ReviewedError::InvalidStartup);
             }
         }
@@ -258,6 +261,115 @@ pub fn prepare_observed_registry<E>(
     Ok(PreparedObservedStartup {
         prepared: PreparedStartup { scope, plan },
         observed,
+    })
+}
+
+/// A single-use, exact bound executable plan. The selected implementations
+/// remain borrowed from the immutable registry used during preflight;
+/// callers cannot substitute another registry at execution. The owner must
+/// independently verify evidence, implementation lineage and hold the lease.
+pub struct QualifiedStartup<'a, T> {
+    scope: DeviceScope,
+    observed: ObservedStartup,
+    bound: RegistryPlan<'a, StartupProvider<T>>,
+}
+
+impl<T> QualifiedStartup<'_, T> {
+    pub fn execute<E>(
+        self,
+        current: DeviceScope,
+        observed: ObservedStartup,
+        mut invoke: impl FnMut(Requirement, &T) -> Result<(), E>,
+    ) -> Result<(), ReviewedError<E>> {
+        if self.scope != current || self.observed != observed {
+            return Err(ReviewedError::StaleScope);
+        }
+        self.bound
+            .execute(current, |requirement, provider| {
+                invoke(requirement, &provider.implementation)
+            })
+            .map_err(|error| match error {
+                ExecutionError::ForeignScope => ReviewedError::StaleScope,
+                ExecutionError::Provider { error, .. } => ReviewedError::Provider(error),
+            })
+    }
+}
+
+/// Resolve reviewed extension roots through the exact scoped executable
+/// registry. Every mandatory existing stage must remain in its original
+/// relative order; extension contracts may add independently reviewed work.
+/// No extension can impersonate an existing stage, replace a fused-off
+/// provider, or run merely because it appears in the registry. This is not
+/// admission of new silicon or independent authentication of evidence.
+/// In the absence of a verified owner-supplied manifest the existing
+/// admitted startup remains the production path.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_qualified_executables<'a, T, E>(
+    scope: DeviceScope,
+    observed: ObservedStartup,
+    manifest: &Manifest<'_>,
+    roots: &[Requirement],
+    output: &'a mut [Requirement],
+    stack: &mut [Option<ResolveFrame>],
+    registry: &'a [Implementation<'a, StartupProvider<T>>],
+    selected: &'a mut [usize],
+) -> Result<QualifiedStartup<'a, T>, ReviewedError<E>> {
+    require_evidence(scope)?;
+    if !scope_matches_observed(scope, observed) {
+        return Err(ReviewedError::StaleScope);
+    }
+    let existing = observed
+        .resolve()
+        .map_err(|_| ReviewedError::InvalidStartup)?;
+    let bound = RegistryPlan::from_roots(
+        manifest,
+        scope,
+        roots,
+        Policy::PhysicallyQualified,
+        output,
+        stack,
+        registry,
+        selected,
+    )
+    .map_err(ReviewedError::Binding)?;
+    let mut next = 0;
+    for (i, &required) in bound
+        .order(scope)
+        .map_err(ReviewedError::Binding)?
+        .iter()
+        .enumerate()
+    {
+        let provider = bound
+            .provider_at(scope, i)
+            .map_err(ReviewedError::Binding)?
+            .ok_or(ReviewedError::InvalidStartup)?;
+        if required != provider.requirement() {
+            return Err(ReviewedError::InvalidStartup);
+        }
+        match provider.identity {
+            StartupIdentity::Existing(stage) => {
+                if existing.stages().get(next) != Some(&stage) {
+                    return Err(ReviewedError::InvalidStartup);
+                }
+                next += 1;
+            }
+            StartupIdentity::Extension(req) => {
+                if !matches!(
+                    req.component.kind,
+                    super::capability_contract::ComponentKind::Extension { .. }
+                ) {
+                    return Err(ReviewedError::InvalidStartup);
+                }
+            }
+        }
+    }
+    if next != existing.stages().len() {
+        return Err(ReviewedError::InvalidStartup);
+    }
+    Ok(QualifiedStartup {
+        scope,
+        observed,
+        bound,
     })
 }
 
@@ -442,6 +554,205 @@ mod tests {
         Stage::CopyClassDatabase,
         Stage::Events,
     ];
+    #[test]
+    fn qualified_extension_binds_exact_shared_executable_payloads() {
+        use super::super::capability_contract::{ComponentId, ComponentKind, InterfaceVersion};
+        use super::super::gsp_runtime_plan::{StartupImplementations, STARTUP_ROOT};
+        let s = DeviceScope {
+            chip: BootId::decode(0, 0x1b210100),
+            ..scope()
+        };
+        let observed = ObservedStartup {
+            pci_domain: s.pci.domain,
+            pci_dev_id: 0x100,
+            vendor: 0x10de,
+            product: s.product,
+            subsystem_vendor: s.subsystem_vendor,
+            subsystem_device: s.subsystem_device,
+            revision: 0,
+            dma_generation: 7,
+            chip: s.chip,
+            driver_version: b"615.71.09",
+            gmc: true,
+            display_fused_off: true,
+            engine_caps: [1, 2, 3],
+        };
+        let callbacks = observed.components().executable_registrations(
+            false,
+            StartupImplementations {
+                memory: 1u16,
+                bar1: 2,
+                system_memory: 3,
+                graphics: 4,
+                device_info: 5,
+                display: 6,
+                telemetry: 7,
+                copy_pce_lce: 8,
+                copy_class_db: 9,
+                events: 10,
+            },
+        );
+        let mut positions = [0; 10];
+        let mut graph_stack = [None; 10];
+        let baseline = RegisteredPlan::resolve(
+            &callbacks,
+            &[STARTUP_ROOT],
+            &mut positions,
+            &mut graph_stack,
+        )
+        .unwrap();
+        let mut providers: Vec<_> = (0..baseline.len())
+            .map(|i| baseline.provider_at(i).unwrap())
+            .collect();
+        let req = Requirement {
+            component: ComponentId {
+                kind: ComponentKind::Extension {
+                    namespace: 42,
+                    kind: 1,
+                },
+                instance: 0,
+            },
+            version: InterfaceVersion { major: 1, minor: 0 },
+        };
+        let extension = StartupProvider::extension(req, 42u16).unwrap();
+        assert!(StartupProvider::extension(STAGES[0].requirement(), 99).is_none());
+        providers.push(&extension);
+        let order: Vec<_> = providers.iter().map(|p| p.requirement()).collect();
+        let entries: Vec<_> = order
+            .iter()
+            .enumerate()
+            .map(|(i, r)| Candidate {
+                scope: s,
+                contract: Contract {
+                    component: r.component,
+                    version: r.version,
+                    requires: if i == 0 { &[] } else { &order[i - 1..i] },
+                },
+                capability: Capability::Compatible {
+                    activation: Activation::Disabled,
+                    qualification: Qualification::Physical,
+                },
+            })
+            .collect();
+        let registry: Vec<_> = providers
+            .iter()
+            .rev()
+            .map(|p| Implementation {
+                scope: s,
+                requirement: p.requirement(),
+                provider: *p,
+            })
+            .collect();
+        let mut output = [req; 10];
+        let mut stack = [None; 10];
+        let mut selected = [0; 10];
+        let manifest = Manifest::new(s, &entries).unwrap();
+        let mut calls = Vec::new();
+        let plan = prepare_qualified_executables::<_, i32>(
+            s,
+            observed,
+            &manifest,
+            &[req],
+            &mut output,
+            &mut stack,
+            &registry,
+            &mut selected,
+        )
+        .unwrap();
+        plan.execute(s, observed, |r, v| {
+            assert_eq!(r, order[calls.len()]);
+            calls.push(*v);
+            Ok::<(), i32>(())
+        })
+        .unwrap();
+        assert_eq!(calls, [1, 2, 3, 4, 5, 7, 9, 10, 42]);
+        let plan = prepare_qualified_executables::<_, i32>(
+            s,
+            observed,
+            &manifest,
+            &[req],
+            &mut output,
+            &mut stack,
+            &registry,
+            &mut selected,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.execute::<i32>(
+                s,
+                ObservedStartup {
+                    dma_generation: 8,
+                    ..observed
+                },
+                |_, _| panic!("stale execution")
+            ),
+            Err(ReviewedError::StaleScope)
+        );
+        let mut offline = entries.clone();
+        offline.last_mut().unwrap().capability = Capability::Compatible {
+            activation: Activation::Disabled,
+            qualification: Qualification::Offline,
+        };
+        let m = Manifest::new(s, &offline).unwrap();
+        assert!(matches!(
+            prepare_qualified_executables::<_, i32>(
+                s,
+                observed,
+                &m,
+                &[req],
+                &mut output,
+                &mut stack,
+                &registry,
+                &mut selected
+            ),
+            Err(ReviewedError::Binding(BindError::Plan(
+                super::super::component_manifest::Error::Unqualified(_)
+            )))
+        ));
+        // Removing a dependency may not silently remove mandatory startup.
+        let mut missing = entries.clone();
+        missing.last_mut().unwrap().contract.requires = &[];
+        let m = Manifest::new(s, &missing).unwrap();
+        assert!(matches!(
+            prepare_qualified_executables::<_, i32>(
+                s,
+                observed,
+                &m,
+                &[req],
+                &mut output,
+                &mut stack,
+                &registry,
+                &mut selected
+            ),
+            Err(ReviewedError::InvalidStartup)
+        ));
+        // Provider failure stops before the independently registered extension.
+        let plan = prepare_qualified_executables::<_, i32>(
+            s,
+            observed,
+            &manifest,
+            &[req],
+            &mut output,
+            &mut stack,
+            &registry,
+            &mut selected,
+        )
+        .unwrap();
+        let mut failed = Vec::new();
+        assert_eq!(
+            plan.execute(s, observed, |_, v| {
+                failed.push(*v);
+                if *v == 3 {
+                    Err(-5)
+                } else {
+                    Ok::<(), i32>(())
+                }
+            }),
+            Err(ReviewedError::Provider(-5))
+        );
+        assert_eq!(failed, [1, 2, 3]);
+    }
+
     #[test]
     fn observed_registry_matches_optional_display_and_rechecks_owner_facts() {
         let s = DeviceScope {
