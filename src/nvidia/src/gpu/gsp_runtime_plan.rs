@@ -3,7 +3,7 @@
 //! obligations. This plan never admits a new chip or certifies physical evidence.
 use super::capability_contract::{ComponentId, ComponentKind as K, InterfaceVersion, Requirement};
 use super::chip_arch::{ArchFamily, BootId, MmuFormat};
-use super::component_manifest::resolve_dependencies;
+use super::component_manifest::ResolveFrame;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopySetup {
@@ -189,55 +189,66 @@ impl StartupPlan {
     #[inline(never)]
     fn resolve_with_display(&self, display: bool) -> Result<ResolvedStartup, StartupGraphError> {
         let c = self.components;
-        let memory = Stage::Memory {
-            v3: c.v3,
-            copy: c.copy,
-        };
-        let bar1 = Stage::Bar1(c.bar1);
-        let telemetry = Stage::Telemetry(c.telemetry);
-        let mut order = [Stage::Events; 10];
-        let mut scratch = [None; 10];
-        let length = resolve_dependencies(
-            &[Stage::Events],
-            &mut order,
-            &mut scratch,
-            |_| Ok(()),
-            |stage, index| {
-                Ok(if index != 0 {
-                    None
+        // These are local graph keys, not firmware engine IDs or interface
+        // versions. Each registration owns its declared dependencies.
+        const MEMORY: u16 = 1;
+        const BAR1: u16 = 2;
+        const SYSTEM: u16 = 3;
+        const GRAPHICS: u16 = 4;
+        const DEVICE: u16 = 5;
+        const DISPLAY: u16 = 6;
+        const TELEMETRY: u16 = 7;
+        const PCE: u16 = 8;
+        const COPY: u16 = 9;
+        const EVENTS: u16 = 10;
+        let providers = [
+            RegisteredProvider::new(
+                MEMORY,
+                Stage::Memory {
+                    v3: c.v3,
+                    copy: c.copy,
+                },
+                &[],
+            ),
+            RegisteredProvider::new(BAR1, Stage::Bar1(c.bar1), &[MEMORY]),
+            RegisteredProvider::new(SYSTEM, Stage::SystemMemory, &[BAR1]),
+            RegisteredProvider::new(GRAPHICS, Stage::Graphics, &[SYSTEM]),
+            RegisteredProvider::new(DEVICE, Stage::DeviceInfo, &[GRAPHICS]),
+            RegisteredProvider::new(DISPLAY, Stage::Display, &[DEVICE]),
+            RegisteredProvider::new(
+                TELEMETRY,
+                Stage::Telemetry(c.telemetry),
+                if display { &[DISPLAY] } else { &[DEVICE] },
+            ),
+            RegisteredProvider::new(PCE, Stage::CopyPceLce, &[TELEMETRY]),
+            RegisteredProvider::new(
+                COPY,
+                Stage::CopyClassDatabase,
+                if c.copy == CopySetup::Ga100ClassDatabase {
+                    &[PCE]
                 } else {
-                    match stage {
-                        Stage::Memory { .. } => None,
-                        Stage::Bar1(_) => Some(memory),
-                        Stage::SystemMemory => Some(bar1),
-                        Stage::Graphics => Some(Stage::SystemMemory),
-                        Stage::DeviceInfo => Some(Stage::Graphics),
-                        Stage::Display => Some(Stage::DeviceInfo),
-                        Stage::Telemetry(_) => Some(if display {
-                            Stage::Display
-                        } else {
-                            Stage::DeviceInfo
-                        }),
-                        Stage::CopyPceLce => Some(telemetry),
-                        Stage::CopyClassDatabase => {
-                            Some(if c.copy == CopySetup::Ga100ClassDatabase {
-                                Stage::CopyPceLce
-                            } else {
-                                telemetry
-                            })
-                        }
-                        Stage::Events => Some(if c.copy == CopySetup::Legacy {
-                            telemetry
-                        } else {
-                            Stage::CopyClassDatabase
-                        }),
-                    }
-                })
-            },
-            |_| StartupGraphError::Cycle,
-            || StartupGraphError::Capacity,
-        )?
-        .len();
+                    &[TELEMETRY]
+                },
+            ),
+            RegisteredProvider::new(
+                EVENTS,
+                Stage::Events,
+                if c.copy == CopySetup::Legacy {
+                    &[TELEMETRY]
+                } else {
+                    &[COPY]
+                },
+            ),
+        ];
+        let mut positions = [0usize; 10];
+        let mut scratch = [None; 10];
+        let selected =
+            RegisteredPlan::resolve(&providers, &[EVENTS], &mut positions, &mut scratch)?;
+        let mut order = [Stage::Events; 10];
+        let length = selected.len();
+        for (i, slot) in order[..length].iter_mut().enumerate() {
+            *slot = *selected.provider_at(i).ok_or(StartupGraphError::Capacity)?;
+        }
         Ok(ResolvedStartup {
             components: c,
             order,
@@ -250,6 +261,115 @@ impl StartupPlan {
 pub enum StartupGraphError {
     Cycle,
     Capacity,
+    Missing(u16),
+    Ambiguous(u16),
+}
+
+/// One owner-admitted provider and its local dependency keys.
+/// This is an execution graph, not a physical qualification manifest.
+/// The owner establishes compatibility before registering a provider.
+pub struct RegisteredProvider<'a, T> {
+    key: u16,
+    provider: T,
+    requires: &'a [u16],
+}
+
+impl<'a, T> RegisteredProvider<'a, T> {
+    pub const fn new(key: u16, provider: T, requires: &'a [u16]) -> Self {
+        Self {
+            key,
+            provider,
+            requires,
+        }
+    }
+}
+
+/// Immutable selection of a caller-owned provider registry. Dependencies
+/// are resolved once before any callbacks; execution uses direct indices.
+/// Unselected providers never run and cannot change selected bindings.
+pub struct RegisteredPlan<'a, T> {
+    providers: &'a [RegisteredProvider<'a, T>],
+    positions: &'a [usize],
+}
+
+impl<'a, T> RegisteredPlan<'a, T> {
+    fn locate(
+        providers: &[RegisteredProvider<'_, T>],
+        key: u16,
+    ) -> Result<usize, StartupGraphError> {
+        let mut selected = None;
+        for (index, candidate) in providers.iter().enumerate() {
+            if candidate.key == key && selected.replace(index).is_some() {
+                return Err(StartupGraphError::Ambiguous(key));
+            }
+        }
+        selected.ok_or(StartupGraphError::Missing(key))
+    }
+
+    /// Use caller-owned scratch, with no heap allocation or recursive DFS.
+    /// Roots and dependencies are local keys; selected positions are dense
+    /// registry indices. Resolve each root independently into one order.
+    #[inline(never)]
+    pub fn resolve(
+        providers: &'a [RegisteredProvider<'a, T>],
+        roots: &[u16],
+        positions: &'a mut [usize],
+        scratch: &mut [Option<ResolveFrame<usize>>],
+    ) -> Result<Self, StartupGraphError> {
+        // Resolve keys to registry indices before traversing each edge,
+        // preserving declaration order. The shared visited prefix avoids
+        // retraversing dependencies already selected by another root.
+        let mut count = 0;
+        for &root in roots {
+            let root = Self::locate(providers, root)?;
+            if positions[..count].contains(&root) {
+                continue;
+            }
+            // Extend the same selected prefix across all requested roots.
+            count = super::component_manifest::resolve_dependencies_append(
+                &[root],
+                positions,
+                count,
+                scratch,
+                |_| Ok(()),
+                |index, dep| {
+                    providers[index]
+                        .requires
+                        .get(dep)
+                        .map(|key| Self::locate(providers, *key))
+                        .transpose()
+                },
+                |_| StartupGraphError::Cycle,
+                || StartupGraphError::Capacity,
+            )?
+            .len();
+        }
+        Ok(Self {
+            providers,
+            positions: &positions[..count],
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    pub fn provider_at(&self, index: usize) -> Option<&'a T> {
+        self.positions
+            .get(index)
+            .map(|&position| &self.providers[position].provider)
+    }
+
+    pub fn execute<E>(&self, mut invoke: impl FnMut(&T) -> Result<(), E>) -> Result<(), E> {
+        for &position in self.positions {
+            invoke(&self.providers[position].provider)?;
+        }
+        Ok(())
+    }
 }
 
 /// The fully resolved startup sequence. Only successful preflight produces
@@ -327,6 +447,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn registered_extension_executes_without_central_stage_changes() {
+        let providers = [
+            RegisteredProvider::new(90, 3, &[20, 30]),
+            RegisteredProvider::new(20, 1, &[]),
+            RegisteredProvider::new(30, 2, &[20]),
+            RegisteredProvider::new(91, 4, &[30]),
+            RegisteredProvider::new(99, 99, &[]),
+        ];
+        let mut positions = [0; 4];
+        let mut stack = [None; 3];
+        let plan =
+            RegisteredPlan::resolve(&providers, &[90, 91], &mut positions, &mut stack).unwrap();
+        let mut calls = Vec::new();
+        plan.execute(|value| {
+            calls.push(*value);
+            Ok::<(), i32>(())
+        })
+        .unwrap();
+        assert_eq!(calls, [1, 2, 3, 4]);
+        assert_eq!(plan.provider_at(4), None);
+        let mut calls = Vec::new();
+        assert_eq!(
+            plan.execute(|value| {
+                calls.push(*value);
+                if *value == 2 {
+                    Err(-1)
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(-1)
+        );
+        assert_eq!(calls, [1, 2]);
+    }
+
+    #[test]
+    fn registered_graph_preflight_rejects_invalid_selected_dependencies() {
+        let missing = [RegisteredProvider::new(1, (), &[2])];
+        let ambiguous = [
+            RegisteredProvider::new(1, (), &[]),
+            RegisteredProvider::new(1, (), &[]),
+        ];
+        let cyclic = [
+            RegisteredProvider::new(1, (), &[2]),
+            RegisteredProvider::new(2, (), &[1]),
+        ];
+        let mut positions = [0; 2];
+        let mut stack = [None; 2];
+        for (providers, expected) in [
+            (&missing[..], StartupGraphError::Missing(2)),
+            (&ambiguous[..], StartupGraphError::Ambiguous(1)),
+            (&cyclic[..], StartupGraphError::Cycle),
+        ] {
+            assert_eq!(
+                RegisteredPlan::resolve(providers, &[1], &mut positions, &mut stack).err(),
+                Some(expected)
+            );
+        }
+        let valid = [
+            RegisteredProvider::new(1, (), &[2]),
+            RegisteredProvider::new(2, (), &[]),
+        ];
+        assert_eq!(
+            RegisteredPlan::resolve(&valid, &[1], &mut positions[..1], &mut stack).err(),
+            Some(StartupGraphError::Capacity)
+        );
+        assert_eq!(
+            RegisteredPlan::resolve(&valid, &[1], &mut positions, &mut stack)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     // Independent record of the previous kernel control flow, including the

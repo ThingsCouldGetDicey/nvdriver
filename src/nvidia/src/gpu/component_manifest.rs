@@ -73,12 +73,32 @@ pub(super) fn resolve_dependencies<'out, T: Copy + Eq, E>(
     roots: &[T],
     output: &'out mut [T],
     stack: &mut [Option<ResolveFrame<T>>],
+    validate: impl FnMut(T) -> Result<(), E>,
+    dependency: impl FnMut(T, usize) -> Result<Option<T>, E>,
+    cycle: impl Fn(T) -> E,
+    capacity: impl Fn() -> E,
+) -> Result<&'out [T], E> {
+    resolve_dependencies_append(
+        roots, output, 0, stack, validate, dependency, cycle, capacity,
+    )
+}
+
+/// Extend an already resolved prefix; only callers that established the
+/// prefix using this same graph may pass a nonzero count.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_dependencies_append<'out, T: Copy + Eq, E>(
+    roots: &[T],
+    output: &'out mut [T],
+    mut count: usize,
+    stack: &mut [Option<ResolveFrame<T>>],
     mut validate: impl FnMut(T) -> Result<(), E>,
     mut dependency: impl FnMut(T, usize) -> Result<Option<T>, E>,
     cycle: impl Fn(T) -> E,
     capacity: impl Fn() -> E,
 ) -> Result<&'out [T], E> {
-    let mut count = 0;
+    if count > output.len() {
+        return Err(capacity());
+    }
     for &root in roots {
         validate(root)?;
         if output[..count].contains(&root) {
