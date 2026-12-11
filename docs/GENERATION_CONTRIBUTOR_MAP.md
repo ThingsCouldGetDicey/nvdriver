@@ -45,7 +45,7 @@ Review exact versions, provider scope, dependency ordering and rejection paths.
 | Source | SHA-256 |
 | --- | --- |
 | [src/nvidia/src/gpu/capability_contract.rs](../src/nvidia/src/gpu/capability_contract.rs) | `4f6a7c13eab76d38f2dc8838c20edfdcd91806de6771645eab8b435d653dd58f` |
-| [src/nvidia/src/gpu/component_manifest.rs](../src/nvidia/src/gpu/component_manifest.rs) | `d3c7718861c00d7e170dd6b83b7ca41c63b43f47503fdf055278c91b6c5ed3fb` |
+| [src/nvidia/src/gpu/component_manifest.rs](../src/nvidia/src/gpu/component_manifest.rs) | `82bbc2600ee7b5f5630b1251e96ba76b4ac7ec2f609d53d0e7ba0f0fb571d96c` |
 | [tools/generation_integration.py](../tools/generation_integration.py) | `1b453557b31b180df2ab4b2f5ff27f939bf509618a37b24f0916a46e9ee0d19b` |
 
 ## Lifecycle and startup
@@ -60,7 +60,7 @@ Review actual callbacks, resource ownership, teardown and rollback.
 | --- | --- |
 | [src/nvidia/src/gpu/engine_set.rs](../src/nvidia/src/gpu/engine_set.rs) | `27b2dfd827232c49010c4b06b9c80ae31129db9872e6b1127785ae51575cfbf5` |
 | [src/nvidia/src/gpu/engine_set_tables.rs](../src/nvidia/src/gpu/engine_set_tables.rs) | `ccc82c1c17b28a18100f3ca2a516fa494ccb6696bc38bb75934c87b564c7ccd5` |
-| [src/nvidia/src/gpu/gsp_reviewed_startup.rs](../src/nvidia/src/gpu/gsp_reviewed_startup.rs) | `df18e80b0e0f4c55c9582762af65a59570796cfeeae986d5270bfed5bf807101` |
+| [src/nvidia/src/gpu/gsp_reviewed_startup.rs](../src/nvidia/src/gpu/gsp_reviewed_startup.rs) | `1e521c0e979a2fee423db270b8527edd596171322129230997a113e3fa2365d9` |
 
 ## Qualification
 

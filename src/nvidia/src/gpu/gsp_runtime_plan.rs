@@ -1,6 +1,7 @@
 //! Component selection and ordered split-RM initialization after successful GSP boot.
 //! The caller retains the adapter lease, hardware admission, and all rollback
 //! obligations. This plan never admits a new chip or certifies physical evidence.
+use super::capability_contract::{ComponentId, ComponentKind as K, InterfaceVersion, Requirement};
 use super::chip_arch::{ArchFamily, BootId, MmuFormat};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,39 +39,45 @@ pub enum Stage {
     Events,
 }
 
-/// Short-lived selection for an already booted device. It is not a cached
-/// DeviceScope or a substitute for firmware/topology/board evidence in Manifest.
-#[derive(Debug, Eq, PartialEq)]
-pub struct StartupPlan {
-    v3: bool,
-    copy: CopySetup,
-    bar1: Bar1Setup,
-    telemetry: TelemetrySetup,
-}
-
-impl StartupPlan {
-    /// Internal construction from preflight-validated provider choices.
-    pub(super) const fn from_reviewed_choices(
-        v3: bool,
-        copy: CopySetup,
-        bar1: Bar1Setup,
-        telemetry: TelemetrySetup,
-    ) -> Self {
-        Self {
-            v3,
-            copy,
-            bar1,
-            telemetry,
+impl Stage {
+    /// Exact interface identity for the existing startup execution seam.
+    /// Multiple memory instances distinguish the ordered providers, not GPU engines.
+    pub const fn requirement(self) -> Requirement {
+        let (kind, instance) = match self {
+            Self::Memory { .. } => (K::Memory, 0),
+            Self::Bar1(_) => (K::Memory, 1),
+            Self::SystemMemory => (K::Memory, 2),
+            Self::Graphics => (K::Graphics, 0),
+            Self::DeviceInfo => (K::Scheduler, 0),
+            Self::Display => (K::Display, 0),
+            Self::Telemetry(_) => (K::PowerThermal, 0),
+            Self::CopyClassDatabase => (K::Copy, 0),
+            Self::CopyPceLce => (K::Copy, 1),
+            Self::Events => (K::InterruptReset, 0),
+        };
+        Requirement {
+            component: ComponentId { kind, instance },
+            version: InterfaceVersion { major: 1, minor: 0 },
         }
     }
+}
 
-    /// Preserve the existing family selectors exactly, including the old
-    /// default for an unrecognized family. Actual admission is upstream.
+/// Independently selected startup providers. The existing route and reviewed
+/// manifest route use the same component representation and executor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartupComponents {
+    pub v3: bool,
+    pub copy: CopySetup,
+    pub bar1: Bar1Setup,
+    pub telemetry: TelemetrySetup,
+}
+
+impl StartupComponents {
+    /// Compatibility selection for the existing already-admitted boot path.
+    /// This is not permission to activate a different or unknown device.
     pub fn for_existing_boot(boot: BootId, gmc: bool) -> Self {
         let arch = boot.arch_family();
-        let ga100 = boot
-            .profile()
-            .is_some_and(|p| p.family == ArchFamily::Ampere && p.boot42_impl == 0);
+        let ga100 = matches!(arch, Some(ArchFamily::Ampere)) && boot.implementation == 0;
         Self {
             v3: matches!(arch, Some(f) if matches!(f.mmu_format(), MmuFormat::Ver3)),
             copy: match arch {
@@ -91,17 +98,54 @@ impl StartupPlan {
             },
         }
     }
+}
+
+/// Short-lived selection for an already booted device. It is not a cached
+/// DeviceScope or a substitute for firmware/topology/board evidence in Manifest.
+#[derive(Debug, Eq, PartialEq)]
+pub struct StartupPlan {
+    components: StartupComponents,
+}
+
+impl StartupPlan {
+    /// Internal construction from preflight-validated provider choices.
+    pub(super) const fn from_reviewed_choices(
+        v3: bool,
+        copy: CopySetup,
+        bar1: Bar1Setup,
+        telemetry: TelemetrySetup,
+    ) -> Self {
+        Self {
+            components: StartupComponents {
+                v3,
+                copy,
+                bar1,
+                telemetry,
+            },
+        }
+    }
+
+    /// Preserve the existing selectors, using the common provider representation.
+    pub fn for_existing_boot(boot: BootId, gmc: bool) -> Self {
+        Self {
+            components: StartupComponents::for_existing_boot(boot, gmc),
+        }
+    }
+
+    pub const fn components(&self) -> StartupComponents {
+        self.components
+    }
 
     /// Diagnostic encoding of the exact selected policy (version 2).
     /// No hardware operations: bit 0 MMU v3, bit 1 copy class DB,
     /// bit 2 Turing BAR1, bit 3 suppressed GMC telemetry,
     /// bit 4 GA100 PCE-LCE setup.
     pub const fn observation_bits(&self) -> u32 {
-        self.v3 as u32
-            | (((!matches!(self.copy, CopySetup::Legacy)) as u32) << 1)
-            | ((matches!(self.bar1, Bar1Setup::Turing) as u32) << 2)
-            | ((matches!(self.telemetry, TelemetrySetup::SuppressedForGmc) as u32) << 3)
-            | ((matches!(self.copy, CopySetup::Ga100ClassDatabase) as u32) << 4)
+        self.components.v3 as u32
+            | (((!matches!(self.components.copy, CopySetup::Legacy)) as u32) << 1)
+            | ((matches!(self.components.bar1, Bar1Setup::Turing) as u32) << 2)
+            | ((matches!(self.components.telemetry, TelemetrySetup::SuppressedForGmc) as u32) << 3)
+            | ((matches!(self.components.copy, CopySetup::Ga100ClassDatabase) as u32) << 4)
     }
 
     /// Invoke real owner-supplied providers in dependency order. A required
@@ -110,19 +154,19 @@ impl StartupPlan {
     /// rollback here, which would compete with that ownership.
     pub fn execute<E>(&self, mut provider: impl FnMut(Stage) -> Result<(), E>) -> Result<(), E> {
         provider(Stage::Memory {
-            v3: self.v3,
-            copy: self.copy,
+            v3: self.components.v3,
+            copy: self.components.copy,
         })?;
-        provider(Stage::Bar1(self.bar1))?;
+        provider(Stage::Bar1(self.components.bar1))?;
         provider(Stage::SystemMemory)?;
         provider(Stage::Graphics)?;
         provider(Stage::DeviceInfo)?;
         provider(Stage::Display)?;
-        provider(Stage::Telemetry(self.telemetry))?;
-        if self.copy == CopySetup::Ga100ClassDatabase {
+        provider(Stage::Telemetry(self.components.telemetry))?;
+        if self.components.copy == CopySetup::Ga100ClassDatabase {
             provider(Stage::CopyPceLce)?;
         }
-        if self.copy != CopySetup::Legacy {
+        if self.components.copy != CopySetup::Legacy {
             provider(Stage::CopyClassDatabase)?;
         }
         provider(Stage::Events)
