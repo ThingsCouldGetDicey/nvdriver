@@ -131,6 +131,65 @@ pub struct StartupImplementations<T> {
     pub events: T,
 }
 
+/// An executable implementation with the exact existing startup contract.
+/// The owner supplies the implementation; the tag does not authenticate
+/// executable code or establish physical qualification.
+pub struct StartupProvider<T> {
+    pub stage: Stage,
+    pub implementation: T,
+}
+
+impl<T> StartupProvider<T> {
+    pub const fn new(stage: Stage, implementation: T) -> Self {
+        Self {
+            stage,
+            implementation,
+        }
+    }
+}
+
+impl StartupComponents {
+    /// Use the same dependency declarations for executable and reviewed
+    /// selections. Stage metadata is attached to the owner-supplied callbacks
+    /// before graph resolution, not reconstructed from callback addresses.
+    pub fn executable_registrations<T>(
+        self,
+        display: bool,
+        implementations: StartupImplementations<T>,
+    ) -> [RegisteredProvider<'static, StartupProvider<T>>; 10] {
+        self.registrations(
+            display,
+            StartupImplementations {
+                memory: StartupProvider::new(
+                    Stage::Memory {
+                        v3: self.v3,
+                        copy: self.copy,
+                    },
+                    implementations.memory,
+                ),
+                bar1: StartupProvider::new(Stage::Bar1(self.bar1), implementations.bar1),
+                system_memory: StartupProvider::new(
+                    Stage::SystemMemory,
+                    implementations.system_memory,
+                ),
+                graphics: StartupProvider::new(Stage::Graphics, implementations.graphics),
+                device_info: StartupProvider::new(Stage::DeviceInfo, implementations.device_info),
+                display: StartupProvider::new(Stage::Display, implementations.display),
+                telemetry: StartupProvider::new(
+                    Stage::Telemetry(self.telemetry),
+                    implementations.telemetry,
+                ),
+                copy_pce_lce: StartupProvider::new(Stage::CopyPceLce, implementations.copy_pce_lce),
+                copy_class_db: StartupProvider::new(
+                    Stage::CopyClassDatabase,
+                    implementations.copy_class_db,
+                ),
+                events: StartupProvider::new(Stage::Events, implementations.events),
+            },
+        )
+    }
+}
+
 impl StartupComponents {
     pub fn registrations<T>(
         self,

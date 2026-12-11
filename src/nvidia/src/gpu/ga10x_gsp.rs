@@ -5335,7 +5335,7 @@ mod tests {
             &stages[stages.len() - 3..],
             &[Stage::CopyPceLce, Stage::CopyClassDatabase, Stage::Events]
         );
-        assert!(glue.contains("plan.execute(|provider| provider(self, info, pci, c))"));
+        assert!(glue.contains("plan.execute(|provider| (provider.implementation)(self, info, pci, c))"));
     }
 
     #[test]

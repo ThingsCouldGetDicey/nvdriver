@@ -1663,7 +1663,7 @@ impl Ga10xGpu {
         };
         type Provider = fn(&mut Ga10xGpu, &fw::StaticInfo, &PciInfo, StartupComponents) -> Result<(), i32>;
         let c = observed.components();
-        let providers = c.registrations(!observed.display_fused_off, StartupImplementations::<Provider> {
+        let providers = c.executable_registrations(!observed.display_fused_off, StartupImplementations::<Provider> {
             memory: Ga10xGpu::startup_memory,
             bar1: |g, _, _, c| g.mem.bar1_identity(c.bar1 == Bar1Setup::Turing),
             system_memory: |g, _, _, _| g.sys.open(g.pci),
@@ -1683,7 +1683,7 @@ impl Ga10xGpu {
             ga10x_gsp::note(self.pci, b"provenance v5 prestart (attempt, policy version, selection bits, reserved)\0",
                             attempt, 2, u64::from(c.observation_bits()), 0);
         }
-        plan.execute(|provider| provider(self, info, pci, c))
+        plan.execute(|provider| (provider.implementation)(self, info, pci, c))
     }
 
     #[inline(never)]

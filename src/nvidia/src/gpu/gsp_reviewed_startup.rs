@@ -3,7 +3,9 @@ use super::component_manifest::{
     BindError, BoundPlan, DeviceScope, Firmware, Implementation, Manifest, Policy, RegistryPlan,
     ResolveFrame,
 };
-use super::gsp_runtime_plan::{ObservedStartup, ResolvedStartup, Stage, StartupPlan};
+use super::gsp_runtime_plan::{
+    ObservedStartup, RegisteredPlan, ResolvedStartup, Stage, StartupPlan, StartupProvider,
+};
 
 /// Compatibility alias for existing generated provider fixtures.
 pub const fn requirement(stage: Stage) -> Requirement {
@@ -149,6 +151,35 @@ pub struct PreparedObservedStartup {
 }
 
 impl PreparedObservedStartup {
+    /// Consume a reviewed selection against the owner's actual executable
+    /// registration plan. Validate the entire selected sequence before
+    /// invoking any implementation. The caller is responsible for the
+    /// reviewed executable lineage, the fresh scope and the device lease.
+    /// This method does not authenticate function pointers or admit silicon.
+    pub fn execute_registered<T, E>(
+        self,
+        current: DeviceScope,
+        observed: ObservedStartup,
+        registered: &RegisteredPlan<'_, StartupProvider<T>>,
+        mut invoke: impl FnMut(&T) -> Result<(), E>,
+    ) -> Result<(), ReviewedError<E>> {
+        if self.observed != observed || self.prepared.scope != current {
+            return Err(ReviewedError::StaleScope);
+        }
+        let expected = self.prepared.plan.stages();
+        if registered.len() != expected.len() {
+            return Err(ReviewedError::InvalidStartup);
+        }
+        for (index, &stage) in expected.iter().enumerate() {
+            if registered.provider_at(index).map(|p| p.stage) != Some(stage) {
+                return Err(ReviewedError::InvalidStartup);
+            }
+        }
+        registered
+            .execute(|provider| invoke(&provider.implementation))
+            .map_err(ReviewedError::Provider)
+    }
+
     pub fn execute<E>(
         self,
         current: DeviceScope,
@@ -492,6 +523,68 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(calls, stages);
+            use super::super::gsp_runtime_plan::{StartupImplementations, STARTUP_ROOT};
+            let c = observed.components();
+            let implementations = || StartupImplementations {
+                memory: 1u16,
+                bar1: 2,
+                system_memory: 3,
+                graphics: 4,
+                device_info: 5,
+                display: 6,
+                telemetry: 7,
+                copy_pce_lce: 8,
+                copy_class_db: 9,
+                events: 10,
+            };
+            let registered = c.executable_registrations(!display_fused_off, implementations());
+            let mut positions = [0; 10];
+            let mut frames = [None; 10];
+            let plan =
+                RegisteredPlan::resolve(&registered, &[STARTUP_ROOT], &mut positions, &mut frames)
+                    .unwrap();
+            let mut callbacks = Vec::new();
+            prepare(s, observed)
+                .unwrap()
+                .execute_registered(s, observed, &plan, |v| {
+                    callbacks.push(*v);
+                    Ok::<(), i32>(())
+                })
+                .unwrap();
+            assert_eq!(
+                callbacks,
+                if display_fused_off {
+                    std::vec![1, 2, 3, 4, 5, 7, 9, 10]
+                } else {
+                    std::vec![1, 2, 3, 4, 5, 6, 7, 9, 10]
+                }
+            );
+            assert_eq!(
+                prepare(s, observed).unwrap().execute_registered::<_, i32>(
+                    s,
+                    ObservedStartup {
+                        dma_generation: 8,
+                        ..observed
+                    },
+                    &plan,
+                    |_| panic!("stale callback executed")
+                ),
+                Err(ReviewedError::StaleScope)
+            );
+            let wrong = c.executable_registrations(display_fused_off, implementations());
+            let wrong_plan =
+                RegisteredPlan::resolve(&wrong, &[STARTUP_ROOT], &mut positions, &mut frames)
+                    .unwrap();
+            assert_eq!(
+                prepare(s, observed).unwrap().execute_registered::<_, i32>(
+                    s,
+                    observed,
+                    &wrong_plan,
+                    |_| panic!("mismatched callback executed")
+                ),
+                Err(ReviewedError::InvalidStartup)
+            );
+
             for changed in [
                 ObservedStartup {
                     dma_generation: 8,
