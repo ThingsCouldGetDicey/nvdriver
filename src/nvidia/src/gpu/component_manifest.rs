@@ -378,6 +378,123 @@ impl<'a, T> BoundPlan<'a, T> {
     }
 }
 
+/// A selected subset of a shared implementation registry. Bind exact
+/// device scope and interface version once; unrelated devices, versions
+/// and unused components never enter the execution plan.
+pub struct RegistryPlan<'a, T> {
+    scope: DeviceScope,
+    order: &'a [Requirement],
+    registry: &'a [Implementation<'a, T>],
+    selected: &'a [usize],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExecutionError<E> {
+    ForeignScope,
+    Provider { component: ComponentId, error: E },
+}
+
+impl<'a, T> RegistryPlan<'a, T> {
+    /// Resolve roots and bind each selected provider before execution.
+    /// Caller-owned scratch storage is proportional to the selected graph,
+    /// not the total registry or number of installed GPUs.
+    /// No partial plan is returned on an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_roots(
+        manifest: &Manifest<'_>,
+        scope: DeviceScope,
+        roots: &[Requirement],
+        policy: Policy,
+        output: &'a mut [Requirement],
+        stack: &mut [Option<ResolveFrame>],
+        registry: &'a [Implementation<'a, T>],
+        selected: &'a mut [usize],
+    ) -> Result<Self, BindError> {
+        let order = manifest
+            .resolve_order(scope, roots, policy, output, stack)
+            .map_err(BindError::Plan)?;
+        Self::bind(scope, order, registry, selected)
+    }
+
+    fn bind(
+        scope: DeviceScope,
+        order: &'a [Requirement],
+        registry: &'a [Implementation<'a, T>],
+        selected: &'a mut [usize],
+    ) -> Result<Self, BindError> {
+        let selected = selected
+            .get_mut(..order.len())
+            .ok_or(BindError::Plan(Error::ResolutionCapacity))?;
+        for (slot, requirement) in selected.iter_mut().zip(order) {
+            let mut found = None;
+            let mut wrong_version = false;
+            for (index, binding) in registry.iter().enumerate() {
+                if binding.scope != scope || binding.requirement.component != requirement.component
+                {
+                    continue;
+                }
+                if binding.requirement != *requirement {
+                    wrong_version = true;
+                    continue;
+                }
+                if found.replace(index).is_some() {
+                    return Err(BindError::Duplicate(requirement.component));
+                }
+            }
+            *slot = found.ok_or(if wrong_version {
+                BindError::VersionMismatch(requirement.component)
+            } else {
+                BindError::Missing(requirement.component)
+            })?;
+        }
+        Ok(Self {
+            scope,
+            order,
+            registry,
+            selected,
+        })
+    }
+
+    pub fn order(&self, current: DeviceScope) -> Result<&'a [Requirement], BindError> {
+        if current != self.scope {
+            return Err(BindError::ForeignScope);
+        }
+        Ok(self.order)
+    }
+
+    /// Retrieve the provider at a resolved position without scanning the registry.
+    pub fn provider_at(
+        &self,
+        current: DeviceScope,
+        index: usize,
+    ) -> Result<Option<&'a T>, BindError> {
+        self.order(current)?;
+        Ok(self.selected.get(index).map(|&i| self.registry[i].provider))
+    }
+
+    /// Consume the selection and invoke only the bound providers, in dependency
+    /// order. The owner retains lifecycle, cleanup and hardware admission.
+    /// A caller must hold the device lease throughout execution.
+    pub fn execute<E>(
+        self,
+        current: DeviceScope,
+        mut invoke: impl FnMut(Requirement, &'a T) -> Result<(), E>,
+    ) -> Result<(), ExecutionError<E>> {
+        if current != self.scope {
+            return Err(ExecutionError::ForeignScope);
+        }
+        for (&requirement, &index) in self.order.iter().zip(self.selected) {
+            invoke(requirement, self.registry[index].provider).map_err(|error| {
+                ExecutionError::Provider {
+                    component: requirement.component,
+                    error,
+                }
+            })?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::capability_contract::{
@@ -543,6 +660,191 @@ mod tests {
             bound.provider(scope(2), req(compute)),
             Err(BindError::ForeignScope)
         ));
+    }
+
+    #[test]
+    fn registry_selects_exact_scope_and_version_and_executes_extension() {
+        let a = scope(1);
+        let b = scope(2);
+        let entries = [
+            entry(a, NEW, &DEP, Qualification::Physical),
+            entry(a, MEM, &[], Qualification::Physical),
+        ];
+        let manifest = Manifest::new(a, &entries).unwrap();
+        let newer = Requirement {
+            version: InterfaceVersion { major: 2, minor: 0 },
+            ..req(MEM)
+        };
+        let registry = [
+            Implementation {
+                scope: b,
+                requirement: req(MEM),
+                provider: &90u32,
+            },
+            Implementation {
+                scope: a,
+                requirement: newer,
+                provider: &80u32,
+            },
+            Implementation {
+                scope: a,
+                requirement: req(NEW),
+                provider: &2u32,
+            },
+            Implementation {
+                scope: a,
+                requirement: req(MEM),
+                provider: &1u32,
+            },
+            Implementation {
+                scope: b,
+                requirement: req(NEW),
+                provider: &91u32,
+            },
+        ];
+        let mut output = [req(NEW); 2];
+        let mut stack = [None; 2];
+        let mut selected = [0; 2];
+        let roots = [req(NEW)];
+        let plan = RegistryPlan::from_roots(
+            &manifest,
+            a,
+            &roots,
+            Policy::PhysicallyQualified,
+            &mut output,
+            &mut stack,
+            &registry,
+            &mut selected,
+        )
+        .unwrap();
+        assert_eq!(plan.order(a).unwrap(), [req(MEM), req(NEW)]);
+        assert_eq!(plan.provider_at(a, 0), Ok(Some(&1)));
+        assert_eq!(plan.provider_at(a, 2), Ok(None));
+        assert_eq!(plan.provider_at(b, 0), Err(BindError::ForeignScope));
+        let mut executed = [0; 2];
+        let mut count = 0;
+        plan.execute(a, |_, value| {
+            executed[count] = *value;
+            count += 1;
+            Ok::<(), u32>(())
+        })
+        .unwrap();
+        assert_eq!(executed, [1, 2]);
+        let plan = RegistryPlan::from_roots(
+            &manifest,
+            a,
+            &roots,
+            Policy::PhysicallyQualified,
+            &mut output,
+            &mut stack,
+            &registry,
+            &mut selected,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.execute(b, |_, _| -> Result<(), u32> { panic!("foreign execution") }),
+            Err(ExecutionError::ForeignScope)
+        );
+        let plan = RegistryPlan::from_roots(
+            &manifest,
+            a,
+            &roots,
+            Policy::PhysicallyQualified,
+            &mut output,
+            &mut stack,
+            &registry,
+            &mut selected,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.execute(a, |r, _| {
+                assert_eq!(r, req(MEM));
+                Err(7)
+            }),
+            Err(ExecutionError::Provider {
+                component: MEM,
+                error: 7
+            })
+        );
+    }
+
+    #[test]
+    fn registry_preflight_rejects_missing_ambiguous_and_unqualified_providers() {
+        let a = scope(1);
+        let b = scope(2);
+        let entries = [entry(a, MEM, &[], Qualification::Offline)];
+        let manifest = Manifest::new(a, &entries).unwrap();
+        let make = |scope, requirement| Implementation {
+            scope,
+            requirement,
+            provider: &1u32,
+        };
+        let wrong = Requirement {
+            version: InterfaceVersion { major: 2, minor: 0 },
+            ..req(MEM)
+        };
+        let roots = [req(MEM)];
+        let mut output = [req(MEM)];
+        let mut stack = [None];
+        let mut selected = [0];
+        for (registry, expected) in [
+            (
+                [make(b, req(MEM)), make(b, req(MEM))],
+                BindError::Missing(MEM),
+            ),
+            (
+                [make(a, wrong), make(b, req(MEM))],
+                BindError::VersionMismatch(MEM),
+            ),
+            (
+                [make(a, req(MEM)), make(a, req(MEM))],
+                BindError::Duplicate(MEM),
+            ),
+        ] {
+            assert_eq!(
+                RegistryPlan::from_roots(
+                    &manifest,
+                    a,
+                    &roots,
+                    Policy::CompatibilityOnly,
+                    &mut output,
+                    &mut stack,
+                    &registry,
+                    &mut selected
+                )
+                .err(),
+                Some(expected)
+            );
+        }
+        let registry = [make(a, req(MEM))];
+        assert_eq!(
+            RegistryPlan::from_roots(
+                &manifest,
+                a,
+                &roots,
+                Policy::PhysicallyQualified,
+                &mut output,
+                &mut stack,
+                &registry,
+                &mut selected
+            )
+            .err(),
+            Some(BindError::Plan(Error::Unqualified(MEM)))
+        );
+        assert_eq!(
+            RegistryPlan::from_roots(
+                &manifest,
+                a,
+                &roots,
+                Policy::CompatibilityOnly,
+                &mut output,
+                &mut stack,
+                &registry,
+                &mut []
+            )
+            .err(),
+            Some(BindError::Plan(Error::ResolutionCapacity))
+        );
     }
 
     #[test]
