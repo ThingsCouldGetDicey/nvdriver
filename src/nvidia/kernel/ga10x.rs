@@ -1649,7 +1649,8 @@ impl Ga10xGpu {
         unsafe { (*self.gsp).observe_startup(&pci, &info) };
         use nv_rs_core::gpu::gsp_runtime_plan::{Bar1Setup, CopySetup, Stage, StartupPlan, TelemetrySetup};
         let plan = StartupPlan::for_existing_boot(self.boot_id(), self.gmc());
-        let resolved = plan.resolve().map_err(|_| EINVAL)?;
+        let observed = unsafe { (*self.gsp).observed_startup(&pci, &info) };
+        let resolved = observed.resolve().map_err(|_| EINVAL)?;
         let attempt = unsafe { (*self.gsp).provenance_attempt() };
         if attempt != 0 {
             ga10x_gsp::note(self.pci, b"provenance v5 prestart (attempt, policy version, selection bits, reserved)\0",
