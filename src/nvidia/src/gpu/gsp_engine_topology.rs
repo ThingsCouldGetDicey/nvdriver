@@ -5,25 +5,74 @@ use super::chip_arch::{ArchFamily, BootId};
 use super::class_list_gmc::Engines;
 use super::ga10x_gsp::nv2080_to_rm_engine_type;
 
+/// A provider defines the exact translation for its engine namespace.
+/// No generation fallback is implied for unknown identifiers.
+pub trait EngineMapping {
+    fn rm_slot(&self, client_engine: u32) -> Option<usize>;
+}
+
 #[derive(Clone, Copy)]
-pub struct EngineTopology<'a> {
-    runlists: &'a [u8; 64],
-    valid: &'a [bool; 64],
-    caps: &'a [u32; 3],
+pub struct ExistingEngineMapping;
+
+impl EngineMapping for ExistingEngineMapping {
+    #[inline]
+    fn rm_slot(&self, client_engine: u32) -> Option<usize> {
+        nv2080_to_rm_engine_type(client_engine)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct EngineTopology<'a, M = ExistingEngineMapping> {
+    runlists: &'a [u8],
+    valid: &'a [bool],
+    caps: &'a [u32],
+    mapping: M,
 }
 
 impl<'a> EngineTopology<'a> {
+    /// Existing firmware layout and namespace. Preserve its exact projections.
     pub const fn new(runlists: &'a [u8; 64], valid: &'a [bool; 64], caps: &'a [u32; 3]) -> Self {
         Self {
             runlists,
             valid,
             caps,
+            mapping: ExistingEngineMapping,
         }
+    }
+
+    /// Historical UVM registration projection. It did not require the validity
+    /// bit and defaulted an unknown client engine to GR0. Preserve that ABI
+    /// only for the existing namespace.
+    pub fn uvm_runlist(&self, client_engine: u32) -> u32 {
+        let rm = nv2080_to_rm_engine_type(client_engine).unwrap_or(1);
+        u32::from(self.runlists.get(rm).copied().unwrap_or(0))
+    }
+}
+
+impl<'a, M: EngineMapping> EngineTopology<'a, M> {
+    /// A future provider can supply a different namespace and report dimensions
+    /// without changing the existing adapter. The provider owns format validation;
+    /// mismatched runlist and validity storage is never accepted.
+    pub fn with_mapping(
+        runlists: &'a [u8],
+        valid: &'a [bool],
+        caps: &'a [u32],
+        mapping: M,
+    ) -> Option<Self> {
+        if runlists.len() != valid.len() {
+            return None;
+        }
+        Some(Self {
+            runlists,
+            valid,
+            caps,
+            mapping,
+        })
     }
 
     /// Zero is a valid observed runlist, distinct from an unreported slot.
     pub fn observed_runlist(&self, client_engine: u32) -> Option<u8> {
-        let rm = nv2080_to_rm_engine_type(client_engine)?;
+        let rm = self.mapping.rm_slot(client_engine)?;
         if self.valid.get(rm).copied().unwrap_or(false) {
             self.runlists.get(rm).copied()
         } else {
@@ -31,11 +80,12 @@ impl<'a> EngineTopology<'a> {
         }
     }
 
-    /// Historical UVM registration projection. It did not require the validity
-    /// bit and defaulted an unknown client engine to GR0. Preserve that ABI.
-    pub fn uvm_runlist(&self, client_engine: u32) -> u32 {
-        let rm = nv2080_to_rm_engine_type(client_engine).unwrap_or(1);
-        u32::from(self.runlists.get(rm).copied().unwrap_or(0))
+    /// Raw capability-report index, not a client engine identifier.
+    /// Distinguish a clear bit from an index outside the supplied report.
+    pub fn reported_capability(&self, index: u32) -> Option<bool> {
+        self.caps
+            .get((index / 32) as usize)
+            .map(|w| w >> (index % 32) & 1 != 0)
     }
 
     pub fn work_submit_token(
@@ -60,9 +110,7 @@ impl Engines for EngineTopology<'_> {
     }
 
     fn in_caps(&self, engine_type: u32) -> bool {
-        self.caps
-            .get((engine_type / 32) as usize)
-            .is_some_and(|w| w >> (engine_type % 32) & 1 != 0)
+        self.reported_capability(engine_type).unwrap_or(false)
     }
 }
 
@@ -133,6 +181,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn independent_extension_namespace_and_larger_reports() {
+        struct Extension;
+        impl EngineMapping for Extension {
+            fn rm_slot(&self, client: u32) -> Option<usize> {
+                match client {
+                    0x1000 => Some(96),
+                    0x1001 => Some(127),
+                    _ => None,
+                }
+            }
+        }
+        let mut runlists = [0; 128];
+        runlists[96] = 73;
+        let mut valid = [false; 128];
+        valid[96] = true;
+        valid[127] = true;
+        let caps = [0, 0, 0, 1 << 31];
+        let ext = EngineTopology::with_mapping(&runlists, &valid, &caps, Extension).unwrap();
+        assert_eq!(ext.observed_runlist(0x1000), Some(73));
+        assert_eq!(ext.observed_runlist(0x1001), Some(0));
+        assert_eq!(ext.observed_runlist(1), None);
+        assert_eq!(ext.reported_capability(127), Some(true));
+        assert_eq!(ext.reported_capability(126), Some(false));
+        assert_eq!(ext.reported_capability(128), None);
+        assert_eq!(
+            ext.work_submit_token(DoorbellPolicy::Runlist, 0x1000, 7),
+            Some(0x4049_0007)
+        );
+        assert!(EngineTopology::with_mapping(&runlists, &valid[..127], &caps, Extension).is_none());
+        let old = EngineTopology::new(&[0; 64], &[false; 64], &[0; 3]);
+        assert_eq!(old.observed_runlist(0x1000), None);
+        assert_eq!(old.reported_capability(127), None);
     }
 
     #[test]
