@@ -30,12 +30,16 @@ nvidia_rs binding. The dedicated-no-nvml flag is only for a dedicated idle
 test host without usable NVML; it does not fabricate utilization evidence.
 CUDA_VISIBLE_DEVICES and Vulkan ICD selection must target the requested board.
 The runner refuses existing directories and a busy GPU by default. Point
-utilisation is not proof of isolation. Timeouts preserve partial evidence.
+utilisation is not proof of isolation. Completed rounds are flushed to CSV
+before the next round; timeouts retain those rows as partial evidence, not
+a validated run.
 
 ## Metrics and limits
-- Idle is an isolated signal after 20 ms quiet time; sparse is 1 ms between
-  rounds; dense removes that delay. Rounds remain serialized; no true
-  no-signal idle or asynchronous steady-state saturation case yet.
+- Idle waits 20 ms after the benchmark's device setup completes, immediately
+  before the measured producer; sparse waits 1 ms at the same point, and
+  dense removes that delay. This does not establish whole-GPU idle. Rounds
+  remain serialized; no true no-signal idle or asynchronous steady-state
+  saturation case yet.
 - Device timestamp interval is producer-end to consumer-end, including
   consumer work, queueing and timing instrumentation, not consume-start
   latency or isolated synchronization overhead.

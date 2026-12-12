@@ -275,10 +275,6 @@ int main(int argc, char **argv) try {
   uint32_t bits = queues[family].timestampValidBits;
   uint64_t mask = bits >= 64 ? UINT64_MAX : ((uint64_t(1) << bits) - 1);
   for (int r = -1; r < rounds; ++r) {
-    if (pattern == "idle")
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    if (pattern == "sparse")
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     uint32_t value = 0x9e3779b9u ^ uint32_t(r + 2);
     data[0] = value;
     std::fill(data + 1, data + n + 2, 0);
@@ -288,6 +284,11 @@ int main(int argc, char **argv) try {
     VK(vkQueueSubmit(queue, 1, &reset, fence));
     VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 10000000000ULL));
     VK(vkResetFences(dev, 1, &fence));
+    // Complete all benchmark setup work before the quiet interval.
+    if (pattern == "idle")
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (pattern == "sparse")
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     uint64_t v = uint64_t(r + 2);
     VkTimelineSemaphoreSubmitInfo ts{
         VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
@@ -336,6 +337,8 @@ int main(int argc, char **argv) try {
         printf("%d,%d,%.0f,%lld,%ld,%.3f,1\n", r, i, ns(end - start), used,
                b.ru_nvcsw - a.ru_nvcsw, dt);
     }
+    if (fflush(stdout) == EOF)
+      throw std::runtime_error("CSV flush failed");
     VK(vkResetFences(dev, 1, &fence));
   }
   VK(vkDeviceWaitIdle(dev));

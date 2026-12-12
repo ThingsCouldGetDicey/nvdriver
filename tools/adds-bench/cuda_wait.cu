@@ -83,14 +83,15 @@ int main(int argc, char **argv) try {
   printf("sample,waiter,host_batch_ns,process_cpu_ns,voluntary_context_"
          "switches,producer_end_to_consumer_end_ns,correct\n");
   for (int r = -1; r < rounds; ++r) {
-    if (pattern == "idle")
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    if (pattern == "sparse")
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const unsigned value = 0x9e3779b9u ^ unsigned(r + 2);
     // Poison output so a missing consumer cannot pass with stale data.
     CUDA(cudaMemset(output, 0, n * sizeof(unsigned)));
     CUDA(cudaDeviceSynchronize());
+    // Complete all benchmark setup work before the quiet interval.
+    if (pattern == "idle")
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (pattern == "sparse")
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     rusage a{}, b{};
     if (getrusage(RUSAGE_SELF, &a))
       throw std::runtime_error("rusage");
@@ -126,6 +127,8 @@ int main(int argc, char **argv) try {
         printf("%d,%d,%.0f,%lld,%ld,%.3f,1\n", r, i, ns(end - start), used,
                b.ru_nvcsw - a.ru_nvcsw, double(ms) * 1000000.);
     }
+    if (fflush(stdout) == EOF)
+      throw std::runtime_error("CSV flush failed");
   }
   for (int i = 0; i < n; ++i) {
     CUDA(cudaEventDestroy(done[i]));

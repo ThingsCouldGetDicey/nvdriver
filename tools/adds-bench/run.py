@@ -84,10 +84,17 @@ def main():
         parser.error("pair-id, arm and matched-config must be supplied together")
     if a.pair_id is not None and a.pair_id < 0:
         parser.error("invalid pair-id")
-    config = json.loads(a.matched_config.read_text()) if a.matched_config else None
-    if config is not None and (not isinstance(config, dict) or any(not isinstance(config.get(k), str) or not config[k].strip()
-       for k in ("clock_policy","toolkit","userspace","workload","instrumentation","stock_version"))):
-        parser.error("matched-config must declare clock_policy, toolkit, userspace, workload, instrumentation, stock_version")
+    config = None
+    if a.matched_config is not None:
+        try:
+            config = json.loads(a.matched_config.read_text())
+        except (OSError, ValueError) as exc:
+            parser.error(f"cannot read matched-config: {exc}")
+        if not isinstance(config, dict) or any(
+            not isinstance(config.get(k), str) or not config[k].strip()
+            for k in ("clock_policy", "toolkit", "userspace", "workload", "instrumentation", "stock_version")
+        ):
+            parser.error("matched-config must declare clock_policy, toolkit, userspace, workload, instrumentation, stock_version")
     bdf = normalize_bdf(a.pci_bdf)
     before = binding(bdf)
     if a.arm and a.expect_pci_driver != ("nvidia" if a.arm=="stock" else "nvidia_rs"):
