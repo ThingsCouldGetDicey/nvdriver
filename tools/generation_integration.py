@@ -159,7 +159,8 @@ def rank_references(root, commit, target, database):
     target_counts = row_counts(target_rows)
     known = {c["architecture"] << 4 | c["implementation"]
              for c in table(git(root, "show", commit + ":abi/hardware/chip-tuples.json"), "tuples")
-             if c["soc_combined"] == 0}
+             if c["soc_combined"] == 0 and 0 < c["architecture"] <= 0x3f
+             and 0 <= c["implementation"] <= 0xf}
     unknown = {}
     for name, kind in data.get("unknown_engine_kinds", []):
         unknown.setdefault(name, set()).add(kind)
