@@ -94,6 +94,11 @@ stock_nvidia_loaded() {
     [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]
 }
 
+# Stock nvidia-modeset.ko is loaded (not nvidia_rs_modeset's /sys/module/nvidia_modeset compat symlink).
+stock_nvidia_modeset_loaded() {
+    [ -d /sys/module/nvidia_modeset ] && [ ! /sys/module/nvidia_modeset -ef /sys/module/nvidia_rs_modeset ]
+}
+
 unbind_one() {
     local dst="$1"
     if mountpoint -q "$dst" 2>/dev/null; then
@@ -125,6 +130,17 @@ case "$MODE" in
         done
         exit 0 ;;
     --bind)
+        # A bind-mount made inside a container/unshare mount namespace is invisible to the host: nvidia-smi
+        # still enumerates, but cuInit then fails with NO_DEVICE (#367). Refuse unless explicitly overridden.
+        # PID 1 of a container with its own PID namespace shares the container's mount namespace, so the
+        # namespace comparison alone misses that case; the container markers cover it.
+        if [ "${NV_RS_BIND_ALLOW_NONHOST_NS:-0}" != 1 ] \
+            && { [ -e /.dockerenv ] || [ -e /run/.containerenv ] \
+                || { [ -e /proc/1/ns/mnt ] && [ -e /proc/self/ns/mnt ] \
+                    && [ ! /proc/1/ns/mnt -ef /proc/self/ns/mnt ]; }; }; then
+            echo "ABORT: not in the host mount namespace (container marker present or mount namespace differs from PID 1); bind mounts would not reach host processes. Run on the host, or set NV_RS_BIND_ALLOW_NONHOST_NS=1 to bind for this namespace only." >&2
+            exit 1
+        fi
         if stock_nvidia_loaded \
             || { [ -d /sys/module/nvidia_uvm ] && [ ! /sys/module/nvidia_uvm -ef /sys/module/nvidia_rs ]; } \
             || [ -d /sys/module/nvidia_drm ]; then
@@ -134,7 +150,7 @@ case "$MODE" in
         if [ "$SELECTIVE" -eq 1 ]; then
             for alias in "${!SELECTED[@]}"; do
                 src=$(alias_source "$alias")
-                if [ ! -c "$src" ] || { [ "$alias" = nvidia-modeset ] && [ -d /sys/module/nvidia_modeset ]; }; then
+                if [ ! -c "$src" ] || { [ "$alias" = nvidia-modeset ] && stock_nvidia_modeset_loaded; }; then
                     echo "cannot restore selected alias $alias from $src" >&2
                     ALIAS_FAILED=1
                     unset "SELECTED[$alias]"
@@ -201,7 +217,7 @@ case "$MODE" in
             bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm || record_alias_failure
         fi
         if selected nvidia-modeset; then
-            if [ -c /dev/nvidia-rs-modeset ] && [ ! -d /sys/module/nvidia_modeset ]; then
+            if [ -c /dev/nvidia-rs-modeset ] && ! stock_nvidia_modeset_loaded; then
                 bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset || record_alias_failure
             elif [ "$SELECTIVE" -eq 1 ]; then
                 record_alias_failure
@@ -212,6 +228,13 @@ case "$MODE" in
             mkdir -p -m 755 /dev/nvidia-caps
             for minor in 1 2 4323; do
                 cap_node="/dev/nvidia-caps/nvidia-cap${minor}"
+                # Match stock os.c (OS_RUGO for mig/monitor, OS_RUSR for mig/config and
+                # fabric-imex-mgmt) and kernel-open/nvidia/rmapi_node.c nv_rs_proc_cap_show.
+                if [ "$minor" -eq 2 ]; then
+                    cap_mode=444
+                else
+                    cap_mode=400
+                fi
                 if [ -L "$cap_node" ] || { [ -e "$cap_node" ] && [ ! -c "$cap_node" ]; }; then
                     rm -f "$cap_node"
                 fi
@@ -223,8 +246,9 @@ case "$MODE" in
                     fi
                 fi
                 if [ ! -c "$cap_node" ]; then
-                    mknod -m 444 "$cap_node" c "$caps_major" "$minor"
+                    mknod -m "$cap_mode" "$cap_node" c "$caps_major" "$minor"
                 fi
+                chmod "$cap_mode" "$cap_node"
             done
         fi
         ;;
