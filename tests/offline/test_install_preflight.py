@@ -308,22 +308,19 @@ class PreflightTest(unittest.TestCase):
             self.assertFalse(result["rustc_override_configured"])
             self.assertEqual(result["observed_build_blockers"], [])
 
-    def test_rust_command_arguments_and_complex_expressions(self):
+    def test_rust_literal_path_and_complex_expressions(self):
         self.prepared()
         compiler = self.put(self.root, "custom compiler")
         compiler.chmod(0o700)
-        for value in (f'"{compiler}" --flag', f'"{compiler}"'):
+        with mock.patch.dict(preflight.os.environ, {"RUSTC": str(compiler)}):
+            result = self.report()
+            self.assertEqual(result["rustc_override_state"], "present")
+            self.assertEqual(result["observed_build_blockers"], [])
+        for value in (f'"{compiler}"', f'"{compiler}" --flag', "rustup run nightly rustc"):
             with mock.patch.dict(preflight.os.environ, {"RUSTC": value}):
                 result = self.report()
-                self.assertEqual(result["rustc_override_state"], "present")
-                self.assertEqual(result["observed_build_blockers"], [])
-        for value in ("rustup run nightly rustc",):
-            with mock.patch.dict(preflight.os.environ, {"RUSTC": value}), \
-                    mock.patch.object(preflight.shutil, "which", return_value="/fake/rustup") as probe:
-                result = self.report()
-                self.assertEqual(result["rustc_override_state"], "present")
-                probe.assert_any_call("rustup")
-        for value in ("$(shell rustc)", "rustc; other", "A=1 rustc", "'unterminated"):
+                self.assertEqual(result["rustc_override_state"], "invalid")
+        for value in ("$(shell rustc)", "rustc; other"):
             with mock.patch.dict(preflight.os.environ, {"RUSTC": value}):
                 result = self.report()
                 self.assertEqual(result["rustc_override_state"], "unverified")
@@ -366,7 +363,29 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual({f["file"] for f in report["files"]},
                          {"nvidia/gsp_ga10x.bin", "nvidia/gsp-tu10x.bin.zst",
                           "nvidia-rs/bootloader-ga102.fw.xz"})
-        self.assertEqual(report["visibility"], {"nvidia": "visible", "nvidia-rs": "visible"})
+        self.assertEqual({k: v for k, v in report["visibility"].items() if v != "missing"},
+                         {"nvidia": "visible", "nvidia-rs": "visible"})
+
+    def test_alternate_roots_and_private_store(self):
+        expected = {
+            "updates/6.12-test/nvidia/ad102/sec2/scrubber-580.bin",
+            "updates/nvidia/gb202/gsp/fmc-620.bin.zst",
+            "6.12-test/nvidia/gsp_ga10x.bin",
+            "nvdriver/580.178.04/gsp_ga10x.bin",
+            "updates/nvdriver/620.73.04/gsp_tu10x.bin.xz",
+        }
+        for name in expected | {"nvdriver/580.178.04/README", "nvdriver/580.178.04/unrelated.bin",
+                                "other-release/nvidia/gsp_ga10x.bin"}:
+            self.put(self.fw, name)
+        result = self.report()["firmware"]
+        self.assertEqual({f["file"] for f in result["files"]}, expected)
+        self.assertEqual(result["visibility"]["updates/6.12-test/nvidia/ad102/sec2"], "visible")
+        self.assertEqual(result["visibility"]["nvdriver/580.178.04"], "visible")
+
+    def test_release_cannot_select_parent_firmware_root(self):
+        self.put(self.root, "nvidia/gsp_ga10x.bin")
+        result = preflight.firmware_inventory(self.fw, "..")
+        self.assertEqual(result["files"], [])
 
     def test_rustup_without_rustc_is_unverified(self):
         self.prepared()

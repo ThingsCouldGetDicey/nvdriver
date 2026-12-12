@@ -8,7 +8,6 @@ from pathlib import Path
 import platform
 import re
 import shutil
-import shlex
 
 EFI_GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 KERNEL_FLAGS = (
@@ -168,7 +167,7 @@ def pci_devices(sys_root):
             "identification_complete": visibility == "visible" and not unidentified}
 
 
-def firmware_inventory(firmware_root):
+def firmware_inventory(firmware_root, release):
     found = []
     visibility = {}
     suffix = re.compile(r"\.(?:bin|fw)(?:\.(?:xz|zst|gz))?$")
@@ -180,36 +179,43 @@ def firmware_inventory(firmware_root):
                 "state": file_state(entry),
             })
 
-    for family in ("nvidia", "nvidia-rs"):
-        versions, state = directory_entries(firmware_root / family)
-        visibility[family] = state
-        for version in versions:
-            # Regular metadata files are not firmware directories. If the
-            # type cannot be determined, retain the directory visibility probe.
-            try:
-                if version.is_file():
-                    if family == "nvidia-rs" or version.name.startswith(("gsp_", "gsp-")):
-                        record(version)
-                    continue
-            except OSError:
-                pass
-            entries, state = directory_entries(version)
-            visibility[version.relative_to(firmware_root).as_posix()] = state
-            for entry in entries:
-                if family == "nvidia" and entry.name in ("gsp", "sec2"):
-                    # linux-firmware chipset layout, e.g.
-                    # nvidia/ga102/gsp/gsp-535.113.01.bin. Also inventory
-                    # the boot microcode emitted by extract_gsp_boot_ucode.py.
-                    gsp_entries, state = directory_entries(entry)
-                    visibility[entry.relative_to(firmware_root).as_posix()] = state
-                    for firmware in gsp_entries:
-                        if firmware.name.startswith((
-                            "gsp-", "gsp_", "bootloader-", "booter_load-",
-                            "booter_unload-", "scrubber-", "fmc-",
-                        )):
-                            record(firmware)
-                elif family == "nvidia-rs" or entry.name.startswith(("gsp_", "gsp-")):
-                    record(entry)
+    # Kernel and desktop installer search these roots in this order. Reject
+    # path components that could escape the supplied firmware directory.
+    roots = [firmware_root / "updates", firmware_root]
+    if release and release not in (".", "..", "updates") and Path(release).name == release:
+        roots = [firmware_root / "updates" / release, roots[0],
+                 firmware_root / release, roots[1]]
+    for root in roots:
+        for family in ("nvidia", "nvidia-rs", "nvdriver"):
+            versions, state = directory_entries(root / family)
+            visibility[(root / family).relative_to(firmware_root).as_posix()] = state
+            for version in versions:
+                # Regular metadata files are not firmware directories. If the
+                # type cannot be determined, retain the directory visibility probe.
+                try:
+                    if version.is_file():
+                        if family == "nvidia-rs" or version.name.startswith(("gsp_", "gsp-")):
+                            record(version)
+                        continue
+                except OSError:
+                    pass
+                entries, state = directory_entries(version)
+                visibility[version.relative_to(firmware_root).as_posix()] = state
+                for entry in entries:
+                    if family == "nvidia" and entry.name in ("gsp", "sec2"):
+                        # linux-firmware chipset layout, e.g.
+                        # nvidia/ga102/gsp/gsp-535.113.01.bin. Also inventory
+                        # the boot microcode emitted by extract_gsp_boot_ucode.py.
+                        gsp_entries, state = directory_entries(entry)
+                        visibility[entry.relative_to(firmware_root).as_posix()] = state
+                        for firmware in gsp_entries:
+                            if firmware.name.startswith((
+                                "gsp-", "gsp_", "bootloader-", "booter_load-",
+                                "booter_unload-", "scrubber-", "fmc-",
+                            )):
+                                record(firmware)
+                    elif family == "nvidia-rs" or entry.name.startswith(("gsp_", "gsp-")):
+                        record(entry)
     return {"visibility": visibility, "files": found,
             "note": "Inventory only; firmware ABI and per-GPU compatibility are not verified."}
 
@@ -233,17 +239,12 @@ def rust_override_state():
         return "unset"
     if not override.strip():
         return "invalid"
-    # Conservatively defer shell syntax and Make expansions, including quoted
-    # metacharacters: this advisory probe cannot reproduce Make's evaluation.
+    # Current Makefile quotes RUSTC as a single executable pathname.
+    # Never execute it; defer Make expansions and shell-sensitive syntax.
     if re.search(r"[$`;&|<>*?~(){}\[\]\n\r]", override):
         return "unverified"
     try:
-        words = shlex.split(override)
-        if not words or not words[0]:
-            return "invalid"
-        if "=" in words[0] or words[0] in ("exec", "command", "eval", "export", "set"):
-            return "unverified"
-        return "present" if shutil.which(words[0]) else "invalid"
+        return "present" if shutil.which(override) else "invalid"
     except (OSError, ValueError):
         return "unverified"
 
@@ -338,7 +339,7 @@ def collect(release, output, sys_root=Path("/sys"),
         warnings.append("Stock NVIDIA owns PCI functions; assess active desktop/workloads before replacement")
     if not pci["identification_complete"]:
         warnings.append("PCI enumeration incomplete; GPU ownership unverified")
-    firmware = firmware_inventory(firmware_root)
+    firmware = firmware_inventory(firmware_root, release)
     if any(state in ("inaccessible", "unavailable")
            for state in firmware["visibility"].values()):
         warnings.append("Firmware inventory incomplete; some directories could not be read")

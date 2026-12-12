@@ -159,7 +159,9 @@ python3 tools/install_preflight.py
 The JSON report distinguishes unreadable or missing prepared kernel files,
 a mismatched kernel release, module-version/signature settings, compiler
 availability, Secure Boot state, PCI device ownership and visible firmware
-files. Malformed or duplicate reported boolean flags are unverified, with no raw assignment values disclosed. Disagreements between readable `.config` and `include/config/auto.conf` are also reported as unverified. The report distinguishes parsed, missing, inaccessible and undecodable configuration files. Source-only values are identified separately; an undecodable prepared configuration cannot confirm them. It performs no build, signing, GPU access or system modification.
+files across the base, updates and target-release firmware roots, including
+the private nvdriver store. Explicit RUSTC overrides are checked as a single
+executable pathname, matching the build, without running the compiler. Malformed or duplicate reported boolean flags are unverified, with no raw assignment values disclosed. Disagreements between readable `.config` and `include/config/auto.conf` are also reported as unverified. The report distinguishes parsed, missing, inaccessible and undecodable configuration files. Source-only values are identified separately; an undecodable prepared configuration cannot confirm them. It performs no build, signing, GPU access or system modification.
 For a different prepared kernel tree, use `--kernel-release` and
 `--kernel-output`; otherwise the tool follows the build's environment
 overrides. Missing information is explicitly reported; this is advisory
