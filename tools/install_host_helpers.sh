@@ -118,6 +118,12 @@ nvdriver_finish_udev() {
   local action="$1" current
   [ -n "${NVDRIVER_UDEV_BACKUP:-}" ] || return 0
   if [ "$action" = rollback ]; then
+    # The staged file still exists if publication did not occur. Preserve
+    # the snapshot and leave the original or externally edited policy alone.
+    if sudo test -e "$NVDRIVER_UDEV_BACKUP/next"; then
+      echo "ABORT: policy was not published; retained $NVDRIVER_UDEV_BACKUP" >&2
+      return 1
+    fi
     current=$(sudo sha256sum -- "$NVDRIVER_UDEV_RULES") || return 1
     if [ "$(printf %s "$current" | cut -d " " -f 1)" != "$NVDRIVER_UDEV_NEXT_SHA" ] || sudo test -L "$NVDRIVER_UDEV_RULES"; then
       echo "ABORT: policy changed outside this transition; retained $NVDRIVER_UDEV_BACKUP" >&2
@@ -163,14 +169,16 @@ nvdriver_configure_udev() {
     return 1
   fi
   digest=$(sudo sha256sum -- "$backup/next") || return 1
+  # Arm rollback before the atomic rename. A signal delivered after mv
+  # returns must see the complete metadata, with the guard assigned last.
+  NVDRIVER_UDEV_RULES="$rules"
+  NVDRIVER_UDEV_HAD_PRIOR="$had_prior"
+  NVDRIVER_UDEV_NEXT_SHA=$(printf %s "$digest" | cut -d " " -f 1)
+  NVDRIVER_UDEV_BACKUP="$backup"
   if sudo test -L "$rules" || ! sudo mv -T -- "$backup/next" "$rules"; then
     echo "ABORT: udev policy publication failed; retained $backup" >&2
     return 1
   fi
-  NVDRIVER_UDEV_BACKUP="$backup"
-  NVDRIVER_UDEV_RULES="$rules"
-  NVDRIVER_UDEV_HAD_PRIOR="$had_prior"
-  NVDRIVER_UDEV_NEXT_SHA=$(printf %s "$digest" | cut -d " " -f 1)
   if ! sudo udevadm control --reload-rules; then
     if [ "$aliases" = "0" ]; then
       nvdriver_finish_udev rollback || echo "ABORT: rollback failed; inspect retained $backup" >&2

@@ -120,6 +120,29 @@ stat() {
             self.assertEqual(self.run_policy(code,rules),['prior aliases'])
             self.assertEqual(list(Path(t).iterdir()),[rules])
 
+    def test_signal_immediately_after_publication_restores_prior(self):
+        for existed in (False, True):
+            with self.subTest(existed=existed), tempfile.TemporaryDirectory() as t:
+                rules = Path(t) / "rules"
+                if existed:
+                    rules.write_text("prior policy\n")
+                # Simulate the interrupt in the parent immediately after the
+                # atomic rename. All privileged operations are fixture-only.
+                code = """(
+trap 'nvdriver_finish_udev rollback; exit 0' TERM
+sudo() {
+    if [ "$1" = udevadm ]; then return 0; fi
+    command "$@" || return $?
+    if [ "$1" = mv ] && [[ "$*" == *"/next "* ]]; then kill -TERM "$BASHPID"; fi
+}
+nvdriver_configure_udev 0 "$1" retain
+exit 1
+)"""
+                self.run_policy(code, rules)
+                self.assertEqual(rules.exists(), existed)
+                if existed:
+                    self.assertEqual(rules.read_text(), "prior policy\n")
+
     def test_policy_rollback_preserves_external_replacement(self):
         with tempfile.TemporaryDirectory() as t:
             rules=Path(t)/'rules';rules.write_text('prior aliases\n')
