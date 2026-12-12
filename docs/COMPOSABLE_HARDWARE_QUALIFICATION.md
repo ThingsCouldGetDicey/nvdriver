@@ -170,8 +170,8 @@ python3 tools/qualify_composable_hardware.py matrix.json --artifact-dir /path/to
 ```
 
 The optional gate exits successfully only when the declared matrix checks
-pass, every architecture has a verified schema-2 build receipt, and every
-performance manifest has verified schema-2 structured capture contents.
+pass, every architecture in the schema-2 matrix has a verified build receipt,
+and every performance manifest has verified schema-2 structured capture contents.
 The verdict always includes `passes_content_checked_gate` and
 `content_checked_gate_blockers` so automation can distinguish legacy
 consistency from full content coverage. The default exit status remains
