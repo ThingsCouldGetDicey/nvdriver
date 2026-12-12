@@ -11,15 +11,26 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/swiotlb.h>
+#include <linux/sysfs.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "gpu_bridge.h"
 #include "gpu_owner.h"
+#include "dmabuf_p2p.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
+
+#define NV_RS_UVM_MAP_EXTERNAL_ALLOCATION 0x21
+struct nv_rs_external_map_diagnostic {
+    const char *stage;
+    s32 gpu_minor;
+    u64 mapped_bytes;
+};
 
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
 
@@ -28,14 +39,17 @@ extern size_t nv_rs_uvm_file_align(void);
 extern int nv_rs_uvm_file_init(void *file);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
+extern int nv_rs_uvm_file_route_size(const void *file, u32 command, size_t *size);
+extern int nv_rs_uvm_file_route_status_offset(const void *file, u32 command, size_t *offset);
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
-                                bool mm_same, void *mm_other);
+                                bool mm_same, void *mm_other, struct nv_rs_external_map_diagnostic *diagnostic);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
-extern void nv_rs_uvm_drain_deferred_frees(void);
+extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
+extern bool nv_rs_uvm_drain_deferred_frees(void);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
                                                u64 *cancelled_inst_ptr_out,
@@ -52,14 +66,26 @@ void nv_rs_rmapi_node_lock(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
 
+bool nv_rs_uvm_drain_deferred_work(void);
+extern void nv_rs_uvm_queue_backing_reclaim(bool retry);
+
+bool nv_rs_uvm_drain_deferred_work(void)
+{
+    bool pending;
+
+    nv_rs_rmapi_node_lock();
+    mutex_lock(&nv_rs_uvm_lock);
+    pending = nv_rs_uvm_drain_deferred_frees();
+    mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_unlock();
+    return pending;
+}
+
 static void nv_rs_uvm_drain_work_fn(struct work_struct *work)
 {
     (void)work;
-    nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_drain_deferred_frees();
-    mutex_unlock(&nv_rs_uvm_lock);
-    nv_rs_rmapi_node_unlock();
+    if (nv_rs_uvm_drain_deferred_work())
+        nv_rs_uvm_queue_backing_reclaim(true);
 }
 
 static DECLARE_WORK(nv_rs_uvm_drain_work, nv_rs_uvm_drain_work_fn);
@@ -73,12 +99,15 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_uvm_fault_work, nv_rs_uvm_fault_work_fn);
 static const struct file_operations nv_rs_uvm_fops;
 
-/* Coherent zeroed 4 KiB sysmem page helpers for the 5-level GV100 GPU page-table tree
- * and UVM semaphore pools, plus 16 KiB contiguous ring for GV100 replayable faults. */
+/* Zeroed 4 KiB sysmem page helpers for the 5-level GPU page-table tree
+ * (streaming-mapped under the widened DMA mask) and UVM semaphore pools,
+ * plus 16 KiB coherent contiguous ring for GV100 replayable faults. */
 void *nv_rs_uvm_dev_get(u32 gpu_id);
 void nv_rs_uvm_dev_put(void *dev_ptr);
-int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out);
-void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr);
+int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
+                                    bool *coherent_out);
+void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                    bool coherent);
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page(void *cpu_ptr);
 int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
@@ -88,7 +117,8 @@ u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
 void nv_rs_uvm_fault_poll_stop(void);
-void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val);
+void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                               bool coherent, u32 offset, u64 val);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
@@ -136,13 +166,13 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
         }
     }
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
-        schedule_delayed_work(&nv_rs_uvm_fault_work, 1);
+        queue_delayed_work(system_unbound_wq, &nv_rs_uvm_fault_work, 1);
 }
 
 void nv_rs_uvm_fault_poll_start(void)
 {
     atomic_set(&nv_rs_uvm_fault_poll_active, 1);
-    schedule_delayed_work(&nv_rs_uvm_fault_work, 1);
+    queue_delayed_work(system_unbound_wq, &nv_rs_uvm_fault_work, 1);
 }
 
 void nv_rs_uvm_fault_poll_stop(void)
@@ -166,7 +196,7 @@ extern int nv_rs_uvm_dma_insert(void *cpu_ptr, struct page *page, u32 gpu_id,
 extern bool nv_rs_uvm_dma_pop_cpu(void *cpu_ptr, struct nv_rs_uvm_cpu_dma_record *out);
 extern u32 nv_rs_uvm_dma_detach_dev(struct device *dev);
 extern bool nv_rs_uvm_dma_pop_detached(u32 *head, struct nv_rs_uvm_cpu_dma_record *out);
-extern bool nv_rs_uvm_dma_pop_any(struct nv_rs_uvm_cpu_dma_record *out);
+extern u32 nv_rs_uvm_dma_pop_batch(struct nv_rs_uvm_cpu_dma_record *out, u32 capacity);
 extern void nv_rs_uvm_dma_release_storage(void);
 
 /* Leaf mutex serializing Rust's `UvmCpuDmaLedger` (never acquires uvm or rmapi locks). */
@@ -176,7 +206,7 @@ void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
     struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
     if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
+        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
     return dev;
 }
 
@@ -186,35 +216,74 @@ void nv_rs_uvm_dev_put(void *dev_ptr)
         put_device(dev_ptr);
 }
 
-int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out)
+int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
+                                    bool *coherent_out)
 {
     struct device *dev = dev_ptr;
+    struct page *page;
     dma_addr_t dma = 0;
     void *cpu;
 
-    if (!dma_out || !cpu_out)
+    if (!dma_out || !cpu_out || !coherent_out)
         return -EINVAL;
+    *coherent_out = false;
     if (dev) {
+        u64 mask = dma_get_mask(dev);
+        u64 limit = dev->bus_dma_limit ? min(mask, dev->bus_dma_limit) : mask;
+
+        /* Prefer normal-memory streaming DMA under the widened DMA mask rather
+         * than dma_alloc_coherent(). Probe keeps coherent_dma_mask at 32 bits
+         * for 32-bit DMA leases, so coherent page-table pages pull from
+         * ZONE_DMA32 and exhaust it under large multi-GPU cudaHostRegister
+         * mappings. Skip streaming DMA whenever swiotlb could bounce the page
+         * (swiotlb=force, confidential computing, or a page above the device's
+         * direct DMA limit), because dma_sync_single_for_device() copies into
+         * a bounce buffer with memcpy (which is not guaranteed atomic for 8B
+         * GPU PTE/PDE updates) and fall back to dma_alloc_coherent() instead. */
+        if (!is_swiotlb_force_bounce(dev) && limit > DMA_BIT_MASK(32)) {
+            page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+            if (!page)
+                return -ENOMEM;
+            if ((u64)PFN_PHYS(page_to_pfn(page)) + PAGE_SIZE - 1 <= limit) {
+                dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_TO_DEVICE);
+                if (!dma_mapping_error(dev, dma)) {
+                    *dma_out = (u64)dma;
+                    *cpu_out = page_address(page);
+                    *coherent_out = false;
+                    return 0;
+                }
+            }
+            __free_page(page);
+        }
+
         cpu = dma_alloc_coherent(dev, PAGE_SIZE, &dma, GFP_KERNEL);
         if (!cpu)
             return -ENOMEM;
         memset(cpu, 0, PAGE_SIZE);
         *dma_out = (u64)dma;
         *cpu_out = cpu;
+        *coherent_out = true;
         return 0;
     }
     return nv_rs_uvm_alloc_pt_page(dma_out, cpu_out);
 }
 
-void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
+void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                    bool coherent)
 {
     struct device *dev = dev_ptr;
     if (!cpu_ptr)
         return;
-    if (dev)
-        dma_free_coherent(dev, PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
-    else
+    if (dev) {
+        if (coherent) {
+            dma_free_coherent(dev, PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
+        } else {
+            dma_unmap_page(dev, (dma_addr_t)dma_addr, PAGE_SIZE, DMA_TO_DEVICE);
+            __free_page(virt_to_page(cpu_ptr));
+        }
+    } else {
         free_page((unsigned long)cpu_ptr);
+    }
 }
 
 int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
@@ -363,6 +432,14 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
     }
 }
 
+void nv_rs_uvm_retire_pci_dma(struct device *dev)
+{
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_retire_gpu_page_trees(dev);
+    nv_rs_uvm_unmap_gpu_dev(dev);
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)
 {
     if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u32)) {
@@ -402,12 +479,21 @@ void nv_rs_uvm_free_pt_page(void *cpu_ptr)
     free_page((unsigned long)cpu_ptr);
 }
 
-void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val)
+void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                               bool coherent, u32 offset, u64 val)
 {
-    if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64)) {
-        smp_wmb();
-        WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
-    }
+    struct device *dev = dev_ptr;
+
+    if (!cpu_ptr || offset > PAGE_SIZE - sizeof(u64))
+        return;
+    if (dev && !coherent)
+        dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + offset),
+                                sizeof(u64), DMA_TO_DEVICE);
+    smp_wmb();
+    WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
+    if (dev && !coherent)
+        dma_sync_single_for_device(dev, (dma_addr_t)(dma_addr + offset),
+                                   sizeof(u64), DMA_TO_DEVICE);
 }
 
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
@@ -432,15 +518,17 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
         return -EINVAL;
-    handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+    handle = kzalloc(sizeof(*handle), GFP_KERNEL_ACCOUNT);
     if (!handle)
         return -ENOMEM;
-    handle->state = kvzalloc(nv_rs_uvm_file_size(), GFP_KERNEL);
+    handle->state = kvzalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);
     if (!handle->state) {
         kfree(handle);
         return -ENOMEM;
     }
+    nv_rs_rmapi_node_lock();
     err = nv_rs_uvm_file_init(handle->state);
+    nv_rs_rmapi_node_unlock();
     if (err) {
         kvfree(handle->state);
         kfree(handle);
@@ -466,6 +554,75 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     return 0;
 }
 
+/* nvidia_rs extension (not in NVIDIA's UVM ABI): export the video memory behind a CUDA device pointer as a
+ * dma-buf fd. libcuda's own cuMemGetHandleForAddressRange(DMA_BUF_FD) refuses this GPU in user space
+ * (CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED=0) before asking the kernel; this asks the kernel directly. Issued on
+ * the process's own /dev/nvidia-uvm VA-space fd (the one libcuda opened): [va, va + size) must lie inside one
+ * cuMemAlloc / cuMemMap external mapping of it, page aligned, and the memory's RM client must belong to rm_fd
+ * (an RM file the caller holds, as for NV_ESC_EXPORT_TO_DMABUF_FD). status is the NV_STATUS (0 = fd is valid). */
+#define NV_RS_UVM_EXPORT_DMABUF 0x4e520001u
+struct nv_rs_uvm_export_dmabuf_params {
+    u64 va;     /* IN: CUDA device pointer */
+    u64 size;   /* IN: bytes */
+    u32 flags;  /* IN: bit 0 = the dma-buf may be mmap()ed by the CPU (write-combined BAR1); others 0 */
+    s32 fd;     /* OUT */
+    u32 status; /* OUT */
+    s32 rm_fd;  /* IN: the RM control (or device) fd whose client owns the memory, as UVM's rmCtrlFd */
+};
+extern int nv_rs_uvm_file_external_object(void *file, u64 va, u64 len, u32 *client, u32 *object,
+                                          u64 *offset);
+extern int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 offset,
+                                            u64 size, bool allow_mmap, u32 *status_out,
+                                            struct nv_rs_dmabuf_pending *pending);
+
+static long nv_rs_uvm_export_dmabuf(struct nv_rs_uvm_handle *handle, unsigned long arg)
+{
+    struct nv_rs_uvm_export_dmabuf_params p;
+    struct nv_rs_dmabuf_pending pending = { 0 };
+    u32 client = 0, object = 0;
+    u64 offset = 0;
+    int rc;
+
+    if (!handle)
+        return -EBADFD;
+    if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
+        return -EFAULT;
+    p.fd = -1;
+    p.status = 0;
+    if (p.flags & ~1u) {
+        p.status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
+        goto out;
+    }
+    /* the lookup only reads this file's VA space; the export resolves the memory again under
+     * the RM API lock, so a mapping that changes in between exports memory the caller still
+     * owns or fails */
+    if (mutex_lock_interruptible(&nv_rs_uvm_lock))
+        return -ERESTARTSYS;
+    rc = nv_rs_uvm_file_external_object(handle->state, p.va, p.size, &client, &object, &offset);
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (rc != 0) {
+        p.status = 0x0000001eu; /* NV_ERR_INVALID_ADDRESS: no external mapping covers [va, va + size) */
+    } else {
+        rc = nv_rs_rmapi_export_dmabuf_object(p.rm_fd, client, object, offset, p.size,
+                                              p.flags & 1u, &p.status, &pending);
+        if (rc == -ERESTARTSYS)
+            return rc; /* a signal, not a bad argument: restart the call */
+        if (rc >= 0)
+            p.fd = rc;
+    }
+    if (p.status != 0)
+        pr_info_ratelimited("nvidia_rs: UVM export dmabuf va=0x%llx size=0x%llx (client 0x%x memory 0x%x offset 0x%llx): status 0x%x\n",
+                            p.va, p.size, client, object, offset, p.status);
+out:
+    /* the fd is installed only once the reply carrying it has arrived */
+    if (copy_to_user((void __user *)arg, &p, sizeof(p))) {
+        nv_rs_dmabuf_publish_fd(&pending, false);
+        return -EFAULT;
+    }
+    nv_rs_dmabuf_publish_fd(&pending, true);
+    return 0;
+}
+
 static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
@@ -475,10 +632,13 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     size_t size = 0;
     u8 *buf = NULL;
     int route, rc;
+    struct nv_rs_external_map_diagnostic diagnostic = { 0 };
 
     if (!handle)
         return -EBADFD;
-    route = nv_rs_uvm_route_size(cmd, &size);
+    if (cmd == NV_RS_UVM_EXPORT_DMABUF)
+        return nv_rs_uvm_export_dmabuf(handle, arg);
+    route = nv_rs_uvm_file_route_size(handle->state, cmd, &size);
     if (route < 0)
         return route;
     if (route == 1)
@@ -510,11 +670,11 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         kvfree(buf);
         return -ERESTARTSYS;
     }
-    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other);
+    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other, &diagnostic);
     if (nv_rs_runtime_engines()) {
         size_t status_off = 0;
         u32 rm_st = 0;
-        if (nv_rs_uvm_route_status_offset(cmd, &status_off) == 0 && status_off + 4 <= size)
+        if (nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 && status_off + 4 <= size)
             memcpy(&rm_st, buf + status_off, sizeof(rm_st));
         if (rc != 0 || rm_st != 0) {
             u64 a0 = 0, a1 = 0;
@@ -522,7 +682,16 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                 memcpy(&a0, buf, sizeof(a0));
             if (size >= 16)
                 memcpy(&a1, buf + 8, sizeof(a1));
-            pr_info("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x a0=0x%llx a1=0x%llx\n",
+            if (cmd == NV_RS_UVM_MAP_EXTERNAL_ALLOCATION) {
+                if (diagnostic.stage)
+                    pr_info_ratelimited("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x stage=%s gpu_minor=%d mapped_bytes=%llu requested_bytes=%llu\n",
+                                        cmd, rc, rm_st, diagnostic.stage, diagnostic.gpu_minor,
+                                        diagnostic.mapped_bytes, a1);
+                else
+                    pr_info_ratelimited("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x requested_bytes=%llu\n",
+                                        cmd, rc, rm_st, a1);
+            } else
+                pr_info("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x a0=0x%llx a1=0x%llx\n",
                     cmd, rc, rm_st, (unsigned long long)a0, (unsigned long long)a1);
         }
     }
@@ -611,26 +780,45 @@ static struct miscdevice nv_rs_uvm_device = {
     .mode = 0666,
 };
 
+static bool uvm_sysfs_compat;
+module_param(uvm_sysfs_compat, bool, 0444);
+MODULE_PARM_DESC(uvm_sysfs_compat,
+                 "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)");
+static bool nv_rs_sysfs_nvidia_uvm_linked;
+
 int nv_rs_uvm_node_init(void)
 {
-    return misc_register(&nv_rs_uvm_device);
+    struct kobject *module = &THIS_MODULE->mkobj.kobj;
+    int status = misc_register(&nv_rs_uvm_device);
+
+    if (status)
+        return status;
+
+    /* CUDA probes initstate before asking nvidia-modprobe to load stock UVM. */
+    if (uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes() && module->parent)
+        nv_rs_sysfs_nvidia_uvm_linked =
+            sysfs_create_link_nowarn(module->parent, module, "nvidia_uvm") == 0;
+    return 0;
 }
 
 static void nv_rs_uvm_drain_cpu_dma_ht(void)
 {
-    struct nv_rs_uvm_cpu_dma_record rec;
+    struct nv_rs_uvm_cpu_dma_record records[16] = {};
 
     for (;;) {
-        bool found;
+        u32 count, i;
 
         mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-        found = nv_rs_uvm_dma_pop_any(&rec);
+        count = nv_rs_uvm_dma_pop_batch(records, ARRAY_SIZE(records));
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-        if (!found)
+        if (!count)
             break;
-        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        put_page(rec.page);
-        put_device(rec.dev);
+        for (i = 0; i < count; i++) {
+            dma_unmap_page(records[i].dev, (dma_addr_t)records[i].dma,
+                           PAGE_SIZE, DMA_BIDIRECTIONAL);
+            put_page(records[i].page);
+            put_device(records[i].dev);
+        }
     }
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
     nv_rs_uvm_dma_release_storage();
@@ -639,14 +827,20 @@ static void nv_rs_uvm_drain_cpu_dma_ht(void)
 
 void nv_rs_uvm_node_exit(void)
 {
+    if (nv_rs_sysfs_nvidia_uvm_linked) {
+        sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_uvm");
+        nv_rs_sysfs_nvidia_uvm_linked = false;
+    }
     nv_rs_uvm_fault_poll_stop();
     misc_deregister(&nv_rs_uvm_device);
     cancel_work_sync(&nv_rs_uvm_drain_work);
+    nv_rs_rm_api_lock();
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
+    nv_rs_rm_api_unlock();
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_uvm_drain_cpu_dma_ht();
 }

@@ -37,13 +37,24 @@ sudo dnf install -y \
   kernel-devel-"$(uname -r)" kernel-headers
 ```
 
+`tools/validate_all.sh --offline` also runs the host sanitizer fixtures, so the
+sanitizer runtimes must be present even when the kernel build succeeds without
+them. Install the package that matches the compiler's libasan soname: on
+Fedora/Nobara and Arch that is `libasan`/`libubsan` (gcc 14+, providing
+`libasan.so.8`), on Ubuntu/Debian `libasan8`/`libubsan1` (Ubuntu 22.04's GCC 11
+uses `libasan6`/`libubsan6` and reports `libasan.so.6`). A version mismatch
+leaves the same failure: without a matching runtime the `test_file_cleanup` step
+stops with `libasan.so.8: cannot open shared object file`.
+
 ### NixOS
 
 NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modules` / `/etc/modprobe.d` paths like conventional FHS distributions. Enter a build shell that includes the matching kernel development tree (replace `linuxPackages` with your configured `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
 
 ```sh
-nix-shell -p gnumake gcc binutils kmod zstd python3 git curl rustup linuxPackages.kernel.dev
+nix-shell -p gnumake gcc binutils kmod zstd pahole python3 git curl rustup linuxPackages.kernel.dev
 ```
+
+(`pahole` is required by `gen-btf.sh` on kernels built with `CONFIG_DEBUG_INFO_BTF=y`, which is enabled by default in NixOS `linuxPackages`.)
 
 Continue through Step 2 to clone the repository and install the Rust toolchain, then follow the **NixOS build & install** instructions in Step 4 instead of `./install.sh`.
 
@@ -61,7 +72,7 @@ source "$HOME/.cargo/env"
 Clone the repository and verify Rust resolves the pinned toolchain:
 
 ```sh
-git clone https://github.com/QuixiAI/nvdriver.git
+git clone https://github.com/nvdriver/nvdriver.git
 cd nvdriver
 rustc --version
 rustup target list --installed
@@ -134,7 +145,7 @@ What `./install.sh` does automatically:
 |---|---|---|
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
-| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Customize the immediate `modprobe nvidia_rs` load only (does **not** persist across reboot). To persist options such as `v100_hbm_ndiv=0`, edit the `options nvidia_rs ...` line in `/etc/modprobe.d/nvdriver.conf` and rebuild your initramfs (Step 5). |
+| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `modprobe nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
@@ -275,7 +286,9 @@ done
 
 ### `Failed to initialize NVML: GPU access blocked by the operating system`
 
-Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == "live"` before opening `/dev/nvidia0`. When `nvidia_rs.ko` is loaded without stock `nvidia.ko`, `/sys/module/nvidia` does not exist unless presented via a mount namespace:
+Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == "live"` before opening `/dev/nvidia0`. When `nvidia_rs.ko` owns the major-195 nodes (`/dev/nvidiactl`, `/dev/nvidia0`), through the standard registration or `compat_chardev_major=1` (the Stage 1 desktop scripts), it presents `/sys/module/nvidia` itself as a link to `/sys/module/nvidia_rs`. Check with `cat /sys/module/nvidia/initstate` (prints `live`).
+
+When it does not own those nodes, `/sys/module/nvidia` does not exist unless presented via a mount namespace:
 
 1. Make sure `/etc/modprobe.d/nvdriver.conf` contains:
    ```text
@@ -290,6 +303,18 @@ Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == 
      --bdf 0=0000:01:00.0 -- nvidia-smi
    ```
 
+### NVIDIA CDI refresh requires PyYAML
+
+For NVIDIA Container Toolkit installations, nvdriver's CDI refresh hook adds a
+read-only `/dev/char` mount so NVML can resolve nvdriver device nodes inside
+containers. Install the PyYAML package for your system Python
+(`python3-yaml` on Debian/Ubuntu, `python3-pyyaml` on Fedora/RHEL,
+or `python-yaml` on Arch), then regenerate the spec:
+
+```sh
+sudo systemctl restart nvidia-cdi-refresh.service
+```
+
 ### Bridge build fails with `modprobe: FATAL: could not get modversions ... No data available`
 
 Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_MODVERSIONS`. Update to the latest `master` (or pass `BUILD_BRIDGES=0 ./install.sh` to use `nvidia_rs.ko`'s built-in UVM).
@@ -302,6 +327,12 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
+
+### GP104 recovery after a Devinit DMA timeout
+
+If a Tesla P4 or GTX 1070 logs `Devinit DMA retained`, close its clients and unbind it from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. Cleanup checks for disabled bus mastering and drained PCIe transactions while the function is unbound.
+
+Binding the function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle. The driver can also release the buffers when PCI reports a physical disconnect.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 

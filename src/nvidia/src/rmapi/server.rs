@@ -12,10 +12,11 @@
 //! table is full the request fails with INSUFFICIENT_RESOURCES, where the original would
 //! only fail on memory exhaustion.
 use crate::resources::{self, ResourceDescriptor};
+use crate::rmapi::abi;
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
-use crate::rmapi::control_table::{ControlMethod, ANCESTORS, METHODS};
-use crate::rmapi::slab::{DefaultAlloc, DynVec, RmAlloc, Slab};
-use crate::rmapi::{escape, status};
+use crate::rmapi::control_table::ControlMethod;
+use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
+use crate::rmapi::{escape, r620_translate, status};
 use nv_rs_abi::NvStatus;
 
 /// `_nv054244rm` passes this base to `_nv056365rm` (serverSetClientHandleBase).
@@ -39,7 +40,10 @@ const CLASS_KERNEL_PRIVILEGED: u32 = 0x400;
 const CLASS_INTERNAL_ONLY: u32 = 0x80;
 const ALLOC_FLAG_SERIALIZED: u32 = 1;
 const CONTROL_FLAGS_REJECTED: u32 = 3;
-const CONTROL_FLAG_SERIALIZED: u32 = 4;
+pub(crate) const CONTROL_FLAG_SERIALIZED: u32 = 4;
+
+/// Owner tag for in-kernel RM API callers (`rm_kernel_rmapi_op` / `nvidia-modeset`).
+pub const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;
 
 /// Who issued the request: the file it came through (the original compares the client's
 /// `nv_file_private_t` with the caller's) and whether the caller is an administrator.
@@ -56,6 +60,13 @@ pub struct Caller {
     /// The request is the kernel-built allocation of `NV_ESC_RM_ALLOC_MEMORY` (class 0x71
     /// with a pinned page array), which user callers cannot issue themselves.
     pub pinned: bool,
+}
+
+impl Caller {
+    /// True when the request originates from an in-kernel RM client (`RS_PRIV_LEVEL_KERNEL`).
+    pub const fn is_kernel(&self) -> bool {
+        self.owner == KERNEL_MODESET_OWNER
+    }
 }
 
 /// One object as class code sees it.
@@ -108,9 +119,16 @@ pub trait Objects {
     ) -> NvStatus;
     /// Whether `candidate` has registered itself as a dependant of `object`
     /// (`refAddDependant`). Queried during `clientUpdatePendingFreeList` to enumerate
-    /// live dependants in `(internal_class, handle)` order.
+    /// live dependants in `(internal_class, handle)` order. This is a read-only
+    /// predicate; callers may skip candidates that cannot be selected.
     fn depends_on(&self, _candidate: &ObjectRef, _object: &ObjectRef) -> bool {
         false
+    }
+    /// Fast pre-check before scanning every client resource in `next_dependant`.
+    /// Returning `false` promises `depends_on(candidate, object)` is `false` for all
+    /// live candidates.
+    fn may_have_dependants(&self, _object: &ObjectRef) -> bool {
+        true
     }
     /// An internal resource handle that `object`'s destructor frees via a nested
     /// `pRmApi->Free` (e.g., a channel's RM-allocated 0xa06c group, or a group's
@@ -173,6 +191,25 @@ pub enum ControlPlan {
     Copy(usize),
 }
 
+/// Classes whose NVOC `resCanCopy` method is `NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h`),
+/// so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
+/// (`rmobjexportimport.c:499-506`) reject duplication/export with `NV_ERR_INVALID_ARGUMENT`.
+pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
+    matches!(class, 0xc639 | 0xc640)
+}
+
+/// Validated destination/source authorization and `resCanCopy` state produced by
+/// [`Server::validate_dup`] for [`Server::commit_dup`].
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedDup {
+    dst_client_slot: usize,
+    dst_client: u32,
+    dst_parent: u32,
+    class: u32,
+    internal_class: u32,
+    high_priority: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Freed {
     pub status: NvStatus,
@@ -180,6 +217,8 @@ pub struct Freed {
     /// (`_nv054153rm`).
     pub client: bool,
 }
+
+const MAX_CLIENT_GPUS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Client {
@@ -189,10 +228,22 @@ struct Client {
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
+    /// Sticky set of GPUs (`gpu_id != 0`) this client has touched via devices, allocations,
+    /// DMA mappings, or GSP sessions (survives remote FREE and GPU teardown).
+    gpus: [u32; MAX_CLIENT_GPUS],
+    gpus_overflow: bool,
+}
+
+impl Client {
+    /// Whether the client was allocated through file `owner`.
+    fn owned_by(&self, owner: u64) -> bool {
+        self.owner == owner
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Resource {
+    instance_id: u64,
     client: u32,
     handle: u32,
     parent: u32,
@@ -204,13 +255,19 @@ struct Resource {
     /// Explicit cross-client share policy (`NV_ESC_RM_SHARE` / `_nv000663rm`).
     shared_all: bool,
     shared_pid: u32,
+    /// Number of live direct child resources (`parent == self.handle`), used to skip
+    /// scanning the resource slab in `update_pending` for leaf objects.
+    child_count: u32,
 }
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     clients: Slab<Client, C, A>,
     resources: Slab<Resource, R, A>,
+    /// O(1) chained hash index over `resources` keyed by `(client, handle)`.
+    res_index: HandleIndex<A>,
     /// RsServer `clientCurrentHandleIndex`.
     client_index: u32,
+    next_instance_id: u64,
     /// Pending-free list of the request being served (slot numbers).
     order: DynVec<usize, A>,
 }
@@ -228,16 +285,22 @@ pub const fn is_null_command(cmd: u32) -> bool {
 }
 
 /// R620 (620.73.04) resized RM controls whose parameter struct size changed relative to
-/// the 580.178.04 export table (`captures/golden/controls.tsv`).
+/// the 580.178.04 export table (`captures/golden/controls.tsv`, `ctrl2080{gpu,fb,nvlink}.h`).
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
         0x0073_010c => Some(20),
+        0x0073_1369 => Some(64),
         0x2080_0102 => Some(588),
         0x2080_0110 => Some(68),
+        0x2080_012f => Some(1_824),
         0x2080_019f => Some(688),
+        0x2080_01a3 => Some(320),
         0x2080_121b => Some(10_264),
+        0x2080_1361 => Some(8_208),
         0x2080_3002 => Some(27_704),
+        0x2080_3083 => Some(40),
         0x2080_852e => Some(1_432),
+        0x2080_852f => Some(844),
         0x2080_a612 => Some(54_352),
         0x2080_a618 => Some(20_512),
         0x2081_0108 => Some(1_376),
@@ -245,18 +308,47 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
-/// Returns `true` when `size` matches either the 580.178.04 table size, the 620.73.04
-/// resized control size, or the deprecated `0x101` (40-byte) build-version converter.
+/// R595 (595.112.07) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
+/// sizes from the 595 `nv-kernel.o_binary` export table, equal to `libcuda.so.595.112.07`'s
+/// paramsSize immediates. Other 595 resizes stay refused (no verified translation).
+pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x2080_012f => Some(1_664),
+        0x2080_019f => Some(400),
+        0x2080_3002 => Some(13_864),
+        _ => None,
+    }
+}
+
+/// Whether `size` is the R620 or R595 size of `cmd` (accepted next to the 580 table size).
+pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
+    matches!(r620_resized_control(cmd), Some(s) if s == size)
+        || matches!(r595_resized_control(cmd), Some(s) if s == size)
+}
+
+/// Whether `size` is a 620.73.04 or 595.112.07 extra size of `cmd`, accepted next to the
+/// 580.178.04 table size. The 615.71.09 interface has its own exact table, so nothing extra is
+/// accepted there.
+pub fn extra_control_size_matches(cmd: u32, size: u32) -> bool {
+    match abi::current() {
+        abi::Abi::R580 => resized_control_matches(cmd, size),
+        abi::Abi::Gmc => false,
+    }
+}
+
+/// Returns `true` when `size` matches either the active table's size, the 620.73.04 or
+/// 595.112.07 resized control size (580 interface only), or the deprecated `0x101` (40-byte)
+/// build-version converter.
 pub fn control_size_matches(cmd: u32, size: u32) -> bool {
     if cmd == client::CMD_BUILD_VERSION {
         return size == 40;
     }
-    control_info(cmd)
-        .is_some_and(|m| m.param_size == size || r620_resized_control(cmd) == Some(size))
+    control_info(cmd).is_some_and(|m| m.param_size == size || extra_control_size_matches(cmd, size))
 }
 
 /// Static synthetic descriptors for controls handled outside the 580 class export table
-/// (`0x3d0f` OS-Unix 620 control, `0x20800802` BIOS info v1, `0x20801802` bus info v1).
+/// (`0x3d0f` OS-Unix 620 control, `0x20800802` BIOS info v1, `0x20801802` bus info v1,
+/// `0x2080183c` PCI info v2).
 const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
     class: CLIENT_CLASS_ID,
     id: 0x0000_3d0f,
@@ -281,6 +373,14 @@ const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
     param_size: 16,
     handler: 0,
 };
+const SYNTH_CMD_2080_183C: ControlMethod = ControlMethod {
+    class: 0x4b01b3,
+    id: 0x2080_183c,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 28,
+    handler: 0,
+};
 const SYNTH_CMD_2080_1301: ControlMethod = ControlMethod {
     class: 0x4b01b3,
     id: 0x2080_1301,
@@ -298,32 +398,249 @@ const SYNTH_CMD_2080_0101: ControlMethod = ControlMethod {
     handler: 0,
 };
 
+/// 580.178.04 open-RM `DispObject` (`0x36aa0b`) and `DispCommon` (`0x41f4f2`) controls
+/// extracted from `__nvoc_exported_method_def_DispObject` / `DispCommon` in stock
+/// `nv-kernel.o_binary` (used by `nvidia-modeset.ko` on GSP-RM desktop GPUs).
+pub(crate) const OPEN_RM_DISP_METHODS: &[ControlMethod] = &[
+    ControlMethod {
+        class: 0x41f4f2,
+        id: 0x0073_02a0,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 48,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x41f4f2,
+        id: 0x0073_136a,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 64,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0115,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 8,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0116,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0117,
+        flags: 0x40,
+        access_right: 0,
+        param_size: 8,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0118,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 24,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0119,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 8,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0202,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 20,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0203,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 24,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0204,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 24,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0205,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0206,
+        flags: 0x40,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_020a,
+        flags: 0x00,
+        access_right: 0,
+        param_size: 28,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_020b,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_020c,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_020d,
+        flags: 0x40,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0422,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 76,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0423,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 76,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0457,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 20,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0709,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 8,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0xc370_0401,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 20,
+        handler: 0,
+    },
+];
+
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
-    if let Some(desc) = resources::lookup(cmd >> 16) {
-        if let Some(method) = object_method(desc.internal_class, cmd) {
+    control_info_in(abi::current(), cmd)
+}
+
+/// [`control_info`] in the tables of `abi`. The synthetic entries are commands the original
+/// answers outside its export tables (the deprecated-command converters); `0x3d0f` is in
+/// the 615.71.09 table itself.
+pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod> {
+    let t = abi::tables(abi);
+    if let Some(desc) = abi::resource_in(abi, cmd >> 16) {
+        if let Some(method) = object_method(&t, desc.internal_class, cmd) {
             return Some(method);
         }
     }
-    if let Some(method) = METHODS.iter().find(|method| method.id == cmd) {
+    // The compile-time index is bound to the exact R580 method table. GMC
+    // uses the active versioned profile; keep its own table and precedence.
+    let global = match abi {
+        abi::Abi::R580 => crate::rmapi::control_lookup::first_by_id(cmd),
+        abi::Abi::Gmc => t.methods.iter().find(|method| method.id == cmd),
+    };
+    if let Some(method) = global {
+        return Some(method);
+    }
+    if let Some(method) = t.extra.iter().find(|method| method.id == cmd) {
         return Some(method);
     }
     match cmd {
         0x0000_3d0f => Some(&SYNTH_CMD_3D0F),
         0x2080_0802 => Some(&SYNTH_CMD_2080_0802),
         0x2080_1802 => Some(&SYNTH_CMD_2080_1802),
+        0x2080_183c => Some(&SYNTH_CMD_2080_183C),
         0x2080_1301 => Some(&SYNTH_CMD_2080_1301),
         0x2080_0101 => Some(&SYNTH_CMD_2080_0101),
         _ => None,
     }
 }
 
-fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
-    METHODS
+/// Controls on a GSP-RM-mirrored object that nvdriver's own server answers (the kernel's
+/// gsp_route.rs does not forward them): v1 pointer control 0x00801401, `_nv057857rm` 0x20808165,
+/// 0x2080183c (BUS_GET_PCI_INFO_V2, newer than the 580.178.04 export table), 0x20800195
+/// GET_COMPUTE_POLICY_CONFIG, a CPU-RM control in 580.178.04 (no ROUTE_TO_PHYSICAL) that GSP-RM
+/// refuses with 0x57, 0x208001a3 GET_GPU_FABRIC_PROBE_INFO (flags 0x118, no ROUTE_TO_PHYSICAL in
+/// 580 or 615/620/621; `subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL` answers NV_OK with
+/// `state = UNSUPPORTED (0)` locally on direct-attached GPUs), and 0x00801402 HOST_GET_CAPS_V2
+/// (flags 0x518, no ROUTE_TO_PHYSICAL), the CPU-RM's own `deviceCtrlCmdHostGetCapsV2_IMPL` ->
+/// `kbusGetDeviceCaps` in 580 and 615 alike: the host bridge and the chipset's IO coherence,
+/// which GSP-RM does not see (615 GSP-RM set EXPLICIT_CACHE_FLUSH_REQD, trial 615-9);
+/// `providers::kernel_bus` answers it, as the v1 form.
+pub fn gsp_host_side_control(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        0x0080_1401 | 0x0080_1402 | 0x2080_8165 | 0x2080_183c | 0x2080_0195 | 0x2080_01a3
+    )
+}
+
+fn find_method(t: &abi::Tables, class: u32, cmd: u32) -> Option<&'static ControlMethod> {
+    let methods = t.methods;
+    if let Some(method) = methods
         .binary_search_by(|method| (method.class, method.id).cmp(&(class, cmd)))
         .ok()
-        .map(|index| &METHODS[index])
+        .map(|index| &methods[index])
+    {
+        return Some(method);
+    }
+    t.extra
+        .iter()
+        .find(|method| method.class == class && method.id == cmd)
 }
 
 /// The client's root object (`handle == client`), which has parent 0.
@@ -338,17 +655,18 @@ const fn root_object(client: u32) -> ObjectRef {
 }
 
 /// The object's class first, then its ancestors, as `resControlLookup` walks them.
-fn object_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
-    if let Some(method) = find_method(class, cmd) {
+fn object_method(t: &abi::Tables, class: u32, cmd: u32) -> Option<&'static ControlMethod> {
+    if let Some(method) = find_method(t, class, cmd) {
         return Some(method);
     }
-    let ancestors = ANCESTORS
+    let ancestors = t.ancestors;
+    let ancestors = ancestors
         .binary_search_by(|entry| entry.0.cmp(&class))
         .ok()
-        .map(|index| ANCESTORS[index].1)?;
+        .map(|index| ancestors[index].1)?;
     ancestors
         .iter()
-        .find_map(|ancestor| find_method(*ancestor, cmd))
+        .find_map(|ancestor| find_method(t, *ancestor, cmd))
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
@@ -356,7 +674,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         Self {
             clients: Slab::new(),
             resources: Slab::new(),
+            res_index: HandleIndex::new(),
             client_index: 0,
+            next_instance_id: 1,
             order: DynVec::new(),
         }
     }
@@ -374,6 +694,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
     }
+    /// Collects the handles of all clients allocated through `owner` into `out`,
+    /// returning the number written (capped at `out.len()`).
+    pub fn clients_of_owner(&self, owner: u64, out: &mut [u32]) -> usize {
+        let mut count = 0usize;
+        for client in self.clients.iter().flatten() {
+            if client.owned_by(owner) && count < out.len() {
+                out[count] = client.handle;
+                count += 1;
+            }
+        }
+        count
+    }
+    /// Visits every client handle allocated through `owner`, without any fixed buffer cap.
+    pub fn for_each_client_of_owner(&self, owner: u64, mut f: impl FnMut(u32)) {
+        for client in self.clients.iter().flatten() {
+            if client.owned_by(owner) {
+                f(client.handle);
+            }
+        }
+    }
     /// The process a client was allocated by (`RmClient::ProcID`); 0 for a client the kernel made.
     pub fn client_pid(&self, handle: u32) -> Option<u32> {
         let slot = self.client_slot(handle)?;
@@ -381,15 +721,42 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
     /// Whether `caller` came through the file that allocated `handle`.
     pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
-        self.client_owner(handle) == Some(caller.owner)
+        self.client_slot(handle)
+            .is_some_and(|slot| self.slot_owned_by(slot, caller.owner))
     }
-    /// Invokes `f` for every client handle allocated through `owner`.
-    pub fn for_each_client_of_owner(&self, owner: u64, mut f: impl FnMut(u32)) {
-        for client in self.clients.iter().flatten() {
-            if client.owner == owner {
-                f(client.handle);
-            }
+    /// Records that `handle` (a live client) has bound resources, backings, DMA mappings, or
+    /// GSP state reachable by `gpu_id`.
+    pub fn record_client_gpu(&mut self, handle: u32, gpu_id: u32) {
+        if handle == 0 || gpu_id == 0 {
+            return;
         }
+        let Some(slot) = self.client_slot(handle) else {
+            return;
+        };
+        let Some(client) = self.clients[slot].as_mut() else {
+            return;
+        };
+        if client.gpus_overflow || client.gpus.contains(&gpu_id) {
+            return;
+        }
+        if let Some(empty) = client.gpus.iter_mut().find(|g| **g == 0) {
+            *empty = gpu_id;
+        } else {
+            client.gpus_overflow = true;
+        }
+    }
+    /// Returns `true` if `handle` has recorded a dependency on `gpu_id` (or exceeded
+    /// `MAX_CLIENT_GPUS`, falling back conservatively to all GPUs).
+    pub fn client_has_gpu_dep(&self, handle: u32, gpu_id: u32) -> bool {
+        if handle == 0 || gpu_id == 0 {
+            return false;
+        }
+        let Some(slot) = self.client_slot(handle) else {
+            return false;
+        };
+        self.clients[slot]
+            .as_ref()
+            .is_some_and(|client| client.gpus_overflow || client.gpus.contains(&gpu_id))
     }
     /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
     /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
@@ -404,12 +771,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
             })
     }
+    /// Returns `true` when `(client, handle)` resolves to a live resource whose class has
+    /// `resCanCopy == NV_FALSE` (`0xc639`/`0xc640`).
+    pub(crate) fn is_non_copyable_resource(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|r| is_non_copyable_class(r.class))
+    }
     /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
-    /// this table holds it.
+    /// this table holds it. Declines non-copyable host-side classes (`0xc639`/`0xc640`) so
+    /// GSP forwarding falls through to `ControlNode::dup_object` / `validate_dup`.
     pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
         let src = self
             .resource_slot(src_client, src_handle)
             .and_then(|slot| self.resources[slot]);
+        if src.is_some_and(|r| is_non_copyable_class(r.class)) {
+            return false;
+        }
         self.may_share_from(caller, src_client, src.as_ref())
     }
     /// Parent and class of a live object; the client's root object has parent 0.
@@ -422,16 +800,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .and_then(|slot| self.resources[slot])
             .map(|resource| resource.object())
     }
+    pub fn resource_instance_id(&self, client: u32, handle: u32) -> Option<u64> {
+        let resource = self.resources[self.resource_slot(client, handle)?]?;
+        (!resource.invalidated).then_some(resource.instance_id)
+    }
+
     /// The share policies recorded for a client by 0xd04.
     pub fn share_list(&self, client: u32) -> Option<&ShareList> {
         let slot = self.client_slot(client)?;
         self.clients[slot].as_ref().map(|entry| &entry.share)
     }
 
-    /// Cross-process share policy (`_nv000655rm` -> `serverDupResource` ->
-    /// `clientCanShareResource`): `caller` may take a reference to `(client, handle)` when it
-    /// owns the client, has the same non-zero PID, is admin, or the resource was shared with
-    /// it through `NV_ESC_RM_SHARE` (`_nv000663rm`). Returns the resource slot.
+    /// Whether `caller` may take a reference to `(client, handle)` under the share policy in
+    /// [`Self::may_share_from`], after checking the object exists. Returns the resource slot.
     fn share_check(&self, caller: &Caller, client: u32, handle: u32) -> Result<usize, NvStatus> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return Err(status::OBJECT_NOT_FOUND);
@@ -439,17 +820,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        let src_owner = self.client_owner(client);
-        let src_pid = self
-            .client_slot(client)
-            .and_then(|s| self.clients[s])
-            .map_or(0, |c| c.pid);
-        let allowed = src_owner == Some(caller.owner)
-            || caller.admin
-            || (caller.pid != 0 && src_pid == caller.pid)
-            || res.shared_all
-            || (res.shared_pid != 0 && caller.pid != 0 && res.shared_pid == caller.pid);
-        if !allowed {
+        if !self.may_share_from(caller, client, Some(&res)) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
         Ok(slot)
@@ -460,6 +831,101 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// `uvm_rm_user_object_t` arguments, which the original dups through RM).
     pub fn may_share(&self, caller: &Caller, client: u32, handle: u32) -> Result<(), NvStatus> {
         self.share_check(caller, client, handle).map(|_| ())
+    }
+
+    /// Validates destination ownership, source lookup, destination parent, `resCanCopy`, and
+    /// source share policy without mutating server state, matching stock `serverCopyResource`
+    /// (`rs_server.c:1701-1729`) and `clientCopyResource` (`rs_client.c:542-552`) status order.
+    /// `dst_parent_in_classes` lets the host preflight recognize a live GSP-forwarded parent
+    /// recorded only in `GpuClasses` so non-copyable SMC sources return `INVALID_ARGUMENT`
+    /// rather than `INVALID_OBJECT_PARENT`.
+    pub(crate) fn validate_dup(
+        &self,
+        caller: &Caller,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_parent_in_classes: bool,
+        src_client: u32,
+        src_handle: u32,
+    ) -> Result<ValidatedDup, NvStatus> {
+        let Some(dst_client_slot) = self.client_slot(dst_client) else {
+            return Err(status::INVALID_CLIENT);
+        };
+        if !self.slot_owned_by(dst_client_slot, caller.owner) {
+            return Err(status::INVALID_CLIENT);
+        }
+        let Some(src_slot) = self.resource_slot(src_client, src_handle) else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let Some(src) = self.resources[src_slot] else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let parent_in_server = self.object_exists(dst_client, dst_parent);
+        if !parent_in_server && !dst_parent_in_classes {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        // `MIGConfigSession` (`0xc639`) and `MIGMonitorSession` (`0xc640`) inherit
+        // `resCanCopy_IMPL == NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h:116-117`);
+        // stock `serverCopyResource` returns `NV_ERR_INVALID_ARGUMENT` (`rs_server.c:1725-1729`)
+        // before `clientCopyResource` runs `rsAccessCheckRights` (`rs_client.c:551`).
+        if is_non_copyable_class(src.class) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if !parent_in_server {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        if !self.may_share_from(caller, src_client, Some(&src)) {
+            return Err(status::INSUFFICIENT_PERMISSIONS);
+        }
+        Ok(ValidatedDup {
+            dst_client_slot,
+            dst_client,
+            dst_parent,
+            class: src.class,
+            internal_class: src.internal_class,
+            high_priority: src.high_priority,
+        })
+    }
+
+    /// Commits a [`ValidatedDup`] by validating/generating `*dst_handle` and inserting the
+    /// duplicated resource record.
+    pub(crate) fn commit_dup(
+        &mut self,
+        validated: ValidatedDup,
+        dst_handle: &mut u32,
+    ) -> Result<ObjectRef, NvStatus> {
+        let handle = if *dst_handle == 0 {
+            self.generate_resource_handle(validated.dst_client_slot)?
+        } else {
+            if *dst_handle == validated.dst_client
+                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
+            {
+                return Err(status::INVALID_OBJECT_HANDLE);
+            }
+            if self.object_exists(validated.dst_client, *dst_handle) {
+                return Err(status::INSERT_DUPLICATE_NAME);
+            }
+            *dst_handle
+        };
+        *dst_handle = handle;
+        let Some(slot) = self.resources.alloc_slot() else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        let dup = Resource {
+            instance_id: 0,
+            client: validated.dst_client,
+            handle,
+            parent: validated.dst_parent,
+            class: validated.class,
+            internal_class: validated.internal_class,
+            high_priority: validated.high_priority,
+            invalidated: false,
+            shared_all: false,
+            shared_pid: 0,
+            child_count: 0,
+        };
+        self.insert_resource_at(slot, dup);
+        Ok(dup.object())
     }
 
     /// `serverDupResource` (`NV_ESC_RM_DUP_OBJECT`): duplicates `(src_client, src_handle)`
@@ -473,19 +939,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_client: u32,
         src_handle: u32,
     ) -> Result<ObjectRef, NvStatus> {
+        let validated = self.validate_dup(
+            caller, dst_client, dst_parent, false, src_client, src_handle,
+        )?;
+        self.commit_dup(validated, dst_handle)
+    }
+
+    /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`
+    /// `0x00da_0001`) under `(dst_client, dst_parent)` without requiring an active source
+    /// handle in another client.
+    pub fn alloc_internal_resource(
+        &mut self,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        class: u32,
+    ) -> Result<ObjectRef, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
-        if self.clients[dst_client_slot].is_none_or(|c| c.owner != caller.owner) {
-            return Err(status::INVALID_CLIENT);
-        }
         if !self.object_exists(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
-        let src_slot = self.share_check(caller, src_client, src_handle)?;
-        let Some(src) = self.resources[src_slot] else {
-            return Err(status::OBJECT_NOT_FOUND);
-        };
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {
@@ -503,26 +978,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resources.alloc_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        let dup = Resource {
+        let res = Resource {
+            instance_id: 0,
             client: dst_client,
             handle,
             parent: dst_parent,
-            class: src.class,
-            internal_class: src.internal_class,
-            high_priority: src.high_priority,
+            class,
+            internal_class: class,
+            high_priority: false,
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
+            child_count: 0,
         };
-        self.resources[slot] = Some(dup);
-        Ok(dup.object())
+        self.insert_resource_at(slot, res);
+        Ok(res.object())
     }
 
     /// Removes a freshly inserted resource handle on caller-side rollback (e.g. when a secondary
     /// table insertion fails after [`Self::dup_resource`]).
     pub fn remove_resource(&mut self, client: u32, handle: u32) {
         if let Some(slot) = self.resource_slot(client, handle) {
-            self.resources[slot] = None;
+            let _ = self.remove_resource_at(slot);
         }
     }
 
@@ -536,7 +1013,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         share_type: u16,
         action: u16,
     ) -> NvStatus {
-        if self.client_owner(client) != Some(caller.owner) {
+        if !self.client_owned_by(client, caller) {
             return status::INVALID_CLIENT;
         }
         let Some(slot) = self.resource_slot(client, handle) else {
@@ -545,26 +1022,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot].as_mut() else {
             return status::OBJECT_NOT_FOUND;
         };
-        // RS_SHARE_ACTION_FLAG_SHARE = 1, RS_SHARE_ACTION_FLAG_REVOKE = 2.
-        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 5 (target = non-zero PID).
-        match action {
-            2 => {
-                res.shared_all = false;
-                res.shared_pid = 0;
+        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1),
+        // _COMPOSE = NVBIT(2); action 0 = plain share (what CUDA IPC sends).
+        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 4 (target = non-zero PID).
+        // The policy here is one ALL flag plus one PID, so REQUIRE (a restriction, never a
+        // grant) and COMPOSE (adds to or removes from a policy list) are refused without
+        // touching the existing grants. Everything is validated before anything changes.
+        if action & !0x7 != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        if action & 0x6 != 0 {
+            return status::NOT_SUPPORTED;
+        }
+        match share_type {
+            1 => {}
+            4 => {
+                if action == 0 && target == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
             }
-            1 => match share_type {
-                5 => {
-                    if target == 0 {
-                        return status::INVALID_ARGUMENT;
-                    }
-                    res.shared_pid = target;
-                }
-                1 => {
-                    res.shared_all = true;
-                }
-                _ => return status::NOT_SUPPORTED,
-            },
-            _ => return status::INVALID_ARGUMENT,
+            _ => return status::NOT_SUPPORTED,
+        }
+        if action & 0x1 != 0 {
+            res.shared_all = false;
+            res.shared_pid = 0;
+        } else if share_type == 4 {
+            res.shared_pid = target;
+        } else {
+            res.shared_all = true;
         }
         status::OK
     }
@@ -592,7 +1077,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
-        if self.clients[dst_client_slot].is_none_or(|c| c.owner != caller.owner) {
+        if !self.slot_owned_by(dst_client_slot, caller.owner) {
             return Err(status::INVALID_CLIENT);
         }
         if !self.object_exists(dst_client, dst_parent) {
@@ -616,6 +1101,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let dup = Resource {
+            instance_id: 0,
             client: dst_client,
             handle,
             parent: dst_parent,
@@ -625,9 +1111,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
+            child_count: 0,
         };
-        self.resources[slot] = Some(dup);
+        self.insert_resource_at(slot, dup);
         Ok(dup.object())
+    }
+
+    fn insert_resource_at(&mut self, slot: usize, mut res: Resource) {
+        res.instance_id = self.next_instance_id;
+        self.next_instance_id += 1;
+        self.resources[slot] = Some(res);
+        self.res_index.insert(res.client, res.handle, slot);
+        self.inc_parent_children(res.client, res.parent);
+    }
+
+    fn remove_resource_at(&mut self, slot: usize) -> Option<Resource> {
+        let res = self.resources.clear_slot(slot)?;
+        self.res_index.remove(res.client, res.handle, slot);
+        self.dec_parent_children(res.client, res.parent);
+        Some(res)
+    }
+
+    fn inc_parent_children(&mut self, client: u32, parent: u32) {
+        if parent == 0 || parent == client {
+            return;
+        }
+        if let Some(slot) = self.resource_slot(client, parent) {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.child_count = res.child_count.saturating_add(1);
+            }
+        }
+    }
+
+    fn dec_parent_children(&mut self, client: u32, parent: u32) {
+        if parent == 0 || parent == client {
+            return;
+        }
+        if let Some(slot) = self.resource_slot(client, parent) {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.child_count = res.child_count.saturating_sub(1);
+            }
+        }
     }
 
     fn client_slot(&self, handle: u32) -> Option<usize> {
@@ -636,6 +1160,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .position(|entry| entry.is_some_and(|client| client.handle == handle))
     }
     fn resource_slot(&self, client: u32, handle: u32) -> Option<usize> {
+        if self.res_index.is_active() {
+            return self.res_index.find(client, handle, |slot| {
+                self.resources[slot]
+                    .is_some_and(|resource| resource.client == client && resource.handle == handle)
+            });
+        }
         self.resources.iter().position(|entry| {
             entry.is_some_and(|resource| resource.client == client && resource.handle == handle)
         })
@@ -729,6 +1259,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             pid: caller.pid,
             generator: 0,
             share: ShareList::new(),
+            gpus: [0; MAX_CLIENT_GPUS],
+            gpus_overflow: false,
         });
         if params.len() >= 4 {
             params[..4].copy_from_slice(&handle.to_le_bytes());
@@ -761,7 +1293,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// `NV_ESC_RM_ALLOC` after the dispatcher. `pointer_nonnull` says whether the caller
     /// passed a parameter pointer; `params` is the copied-in block, whose length is
-    /// `resources::parameter_size(class, pointer_nonnull)` (empty when that fails: the
+    /// `abi::parameter_size(class, pointer_nonnull)` (empty when that fails: the
     /// failure is reported from here). The size field of NVOS64 is not consulted, as in the
     /// original.
     pub fn alloc<O: Objects>(
@@ -773,12 +1305,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &mut O,
     ) -> NvStatus {
         // serverAllocApiCopyIn (_nv056291rm): class and parameter rules come first.
-        let expected = match resources::parameter_size(request.class, pointer_nonnull) {
+        let expected = match abi::parameter_size(request.class, pointer_nonnull) {
             Ok(size) => size as usize,
             Err(status) => return status,
         };
         if params.len() != expected {
-            return status::INVALID_ARGUMENT;
+            // An R620+ userspace sends the 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it added
+            // `hHandleVASpace`), which the GSP route translates into this table's 368-byte struct
+            // after the handle is placed here; the extra 8 bytes are never read as R580 fields.
+            let r620_channel = expected == r620_translate::SIZE_580_CHANNEL_ALLOC
+                && params.len() == r620_translate::SIZE_620_CHANNEL_ALLOC;
+            if !r620_channel {
+                return status::INVALID_ARGUMENT;
+            }
         }
         if request.flags & ALLOC_FLAG_SERIALIZED != 0 {
             return status::LIB_RM_VERSION_MISMATCH;
@@ -792,10 +1331,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(client_slot) = self.client_slot(request.root) else {
             return status::INVALID_OBJECT_HANDLE;
         };
-        let client = self.clients[client_slot].expect("client slot is live");
-        if client.owner != caller.owner {
+        if !self.slot_owned_by(client_slot, caller.owner) {
             return status::INVALID_CLIENT;
         }
+        let client = self.clients[client_slot].expect("client slot is live");
         // _nv056299rm from here on.
         if descriptor.flags & CLASS_KERNEL_PRIVILEGED != 0
             || (descriptor.flags & CLASS_PRIVILEGED != 0 && !caller.admin)
@@ -817,14 +1356,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INVALID_CLASS;
         }
         if let Some(parent) = parent {
-            if !descriptor.multi_instance
-                && self.resources.iter().flatten().any(|resource| {
-                    resource.client == request.root
-                        && resource.parent == parent.handle
-                        && resource.internal_class == descriptor.internal_class
-                })
-            {
-                return status::STATE_IN_USE;
+            if !descriptor.multi_instance {
+                let parent_has_children = parent.handle == request.root
+                    || self
+                        .resource_slot(request.root, parent.handle)
+                        .and_then(|s| self.resources[s])
+                        .is_none_or(|r| r.child_count > 0);
+                if parent_has_children
+                    && self.resources.iter().flatten().any(|resource| {
+                        resource.client == request.root
+                            && resource.parent == parent.handle
+                            && resource.internal_class == descriptor.internal_class
+                    })
+                {
+                    return status::STATE_IN_USE;
+                }
             }
             if !descriptor.any_parent && !descriptor.parents.contains(&parent.internal_class) {
                 return status::INVALID_OBJECT_PARENT;
@@ -852,6 +1398,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INSUFFICIENT_RESOURCES;
         };
         let resource = Resource {
+            instance_id: 0,
             client: request.root,
             handle,
             parent: parent.map_or(request.root, |parent| parent.handle),
@@ -861,6 +1408,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
+            child_count: 0,
         };
         let clients = &self.clients;
         let owner_of = |handle: u32| {
@@ -891,6 +1439,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let pending = core::cell::Cell::new([(0u32, 0u32, 0u32); INTERNAL_PER_REQUEST]);
         let count = core::cell::Cell::new(0usize);
         let resources = &self.resources;
+        let res_index = &self.res_index;
         let free_slots = resources.free_slots_capped(INTERNAL_PER_REQUEST + 1);
         let max_tries = resources.len() + INTERNAL_PER_REQUEST + 1;
         let internal = |parent: u32, class: u32| {
@@ -902,9 +1451,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 let candidate = RESOURCE_HANDLE_BASE + generator.get() % RESOURCE_HANDLE_COUNT;
                 generator.set(generator.get().wrapping_add(1));
                 let used = candidate == handle
-                    || resources.iter().flatten().any(|resource| {
-                        resource.client == request.root && resource.handle == candidate
-                    });
+                    || if res_index.is_active() {
+                        res_index
+                            .find(request.root, candidate, |s| {
+                                resources[s].is_some_and(|resource| {
+                                    resource.client == request.root && resource.handle == candidate
+                                })
+                            })
+                            .is_some()
+                    } else {
+                        resources.iter().flatten().any(|resource| {
+                            resource.client == request.root && resource.handle == candidate
+                        })
+                    };
                 if !used {
                     break candidate;
                 }
@@ -933,23 +1492,89 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if constructed != status::OK {
             return constructed;
         }
-        self.resources[slot] = Some(resource);
+        self.insert_resource_at(slot, resource);
         for (handle, parent, class) in pending.iter().take(count) {
             let Some(descriptor) = resources::lookup(*class) else {
                 continue;
             };
-            let _ = self.resources.insert(Resource {
-                client: request.root,
-                handle: *handle,
-                parent: *parent,
-                class: *class,
+            if let Some(child_slot) = self.resources.alloc_slot() {
+                self.insert_resource_at(
+                    child_slot,
+                    Resource {
+                        instance_id: 0,
+                        client: request.root,
+                        handle: *handle,
+                        parent: *parent,
+                        class: *class,
+                        internal_class: descriptor.internal_class,
+                        high_priority: descriptor.free_priority != 0,
+                        invalidated: false,
+                        shared_all: false,
+                        shared_pid: 0,
+                        child_count: 0,
+                    },
+                );
+            }
+        }
+        status::OK
+    }
+
+    /// Inserts a lightweight mirror `Resource` for an object that GSP-RM already allocated
+    /// (e.g. R620 channel groups `0xa06c`, context shares `0x9067`, and GPFIFO channels
+    /// `0xc36f..=0xcb6f` whose R620 alloc-param sizes differ from R580's table) without
+    /// re-running R580 parameter-size validation or modifying user params.
+    pub fn insert_gsp_mirror(
+        &mut self,
+        caller: &Caller,
+        root: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+    ) -> NvStatus {
+        let Some(descriptor) = resources::lookup(class).or_else(|| {
+            matches!(class, 0xc76f | 0xcb6f)
+                .then(|| resources::lookup(0xc56f))
+                .flatten()
+        }) else {
+            return status::INVALID_CLASS;
+        };
+        let Some(client_slot) = self.client_slot(root) else {
+            return status::INVALID_OBJECT_HANDLE;
+        };
+        if !self.slot_owned_by(client_slot, caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let Some(parent_obj) = self.object(root, parent) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if !descriptor.any_parent && !descriptor.parents.contains(&parent_obj.internal_class) {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        if handle == 0 || handle == root || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&handle) {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        if self.object_exists(root, handle) {
+            return status::INSERT_DUPLICATE_NAME;
+        }
+        let Some(slot) = self.resources.alloc_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        self.insert_resource_at(
+            slot,
+            Resource {
+                instance_id: 0,
+                client: root,
+                handle,
+                parent: parent_obj.handle,
+                class,
                 internal_class: descriptor.internal_class,
                 high_priority: descriptor.free_priority != 0,
                 invalidated: false,
                 shared_all: false,
                 shared_pid: 0,
-            });
-        }
+                child_count: 0,
+            },
+        );
         status::OK
     }
 
@@ -1008,24 +1633,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         after: Option<(u32, u32)>,
         objects: &O,
     ) -> Option<usize> {
-        let mut best: Option<(usize, (u32, u32))> = None;
-        for (slot, entry) in self.resources.iter().enumerate() {
+        let mut entries = self.resources.iter().enumerate();
+        // Avoid ordering work until the first matching dependant is found.
+        let (first_slot, first) = if let Some(after) = after {
+            entries.find_map(|(slot, entry)| {
+                let resource = entry.as_ref()?;
+                (resource.client == object.client
+                    && !resource.invalidated
+                    && (resource.internal_class, resource.handle) > after
+                    && objects.depends_on(&resource.object(), object))
+                .then_some((slot, resource))
+            })?
+        } else {
+            entries.find_map(|(slot, entry)| {
+                let resource = entry.as_ref()?;
+                (resource.client == object.client
+                    && !resource.invalidated
+                    && objects.depends_on(&resource.object(), object))
+                .then_some((slot, resource))
+            })?
+        };
+        let mut best = (first_slot, (first.internal_class, first.handle));
+        for (slot, entry) in entries {
             let Some(resource) = entry else { continue };
             if resource.client != object.client || resource.invalidated {
                 continue;
             }
-            if !objects.depends_on(&resource.object(), object) {
-                continue;
-            }
             let key = (resource.internal_class, resource.handle);
-            if after.is_some_and(|after| key <= after) {
-                continue;
-            }
-            if best.is_none_or(|(_, best_key)| key < best_key) {
-                best = Some((slot, key));
+            if key < best.1
+                && after.is_none_or(|after| key > after)
+                && objects.depends_on(&resource.object(), object)
+            {
+                best = (slot, key);
             }
         }
-        best.map(|(slot, _)| slot)
+        Some(best.0)
     }
     /// `clientUpdatePendingFreeList(target, move)`: prepends `slot` (or moves it to the
     /// front when `move_to_front`), then recurses on its children in `(internal_class,
@@ -1048,17 +1690,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             self.move_to_front(slot);
         }
         let object = current.object();
-        let mut after = None;
-        while let Some(child) = self.next_child(current.client, current.handle, after) {
-            let child_res = self.resources[child].expect("slot is live");
-            after = Some((child_res.internal_class, child_res.handle));
-            self.update_pending(child, true, objects, depth + 1);
+        if current.child_count > 0 {
+            let mut after = None;
+            while let Some(child) = self.next_child(current.client, current.handle, after) {
+                let child_res = self.resources[child].expect("slot is live");
+                after = Some((child_res.internal_class, child_res.handle));
+                self.update_pending(child, true, objects, depth + 1);
+            }
         }
-        let mut after = None;
-        while let Some(dep) = self.next_dependant(&object, after, objects) {
-            let dep_res = self.resources[dep].expect("slot is live");
-            after = Some((dep_res.internal_class, dep_res.handle));
-            self.update_pending(dep, true, objects, depth + 1);
+        if objects.may_have_dependants(&object) {
+            let mut after = None;
+            while let Some(dep) = self.next_dependant(&object, after, objects) {
+                let dep_res = self.resources[dep].expect("slot is live");
+                after = Some((dep_res.internal_class, dep_res.handle));
+                self.update_pending(dep, true, objects, depth + 1);
+            }
         }
     }
     /// Builds the pending-free list for `target` (a resource slot) or, with `None`, for
@@ -1148,22 +1794,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             status,
             client: false,
         };
-        let Some(client_slot) = self.client_slot(root) else {
-            return fail(status::INVALID_OBJECT_HANDLE);
+        let (client_slot, target) = match self.free_target(Some(caller.owner), root, object) {
+            Ok(target) => target,
+            Err(status) => return fail(status),
         };
-        if self.clients[client_slot].is_some_and(|client| client.owner != caller.owner) {
-            return fail(status::INVALID_CLIENT);
-        }
-        if object == root {
+        let Some(slot) = target else {
             self.free_client(client_slot, objects);
             return Freed {
                 status: status::OK,
                 client: true,
             };
-        }
-        let Some(slot) = self.resource_slot(root, object) else {
-            // Compatibility mode of serverFreeResourceTreeLockAndFindResource.
-            return fail(status::OK);
         };
         self.build_free_order(root, Some(slot), objects);
         self.destroy_listed(Some(slot), objects);
@@ -1179,13 +1819,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 continue;
             };
             let object = resource.object();
-            let real_free = match target {
-                None => true,
-                Some(ancestor) => self.is_in_subtree(slot, ancestor),
-            };
+            let real_free = self.is_freed(slot, target);
             let nested = objects.nested_free(&object);
             if real_free {
-                self.resources[slot] = None;
+                let _ = self.remove_resource_at(slot);
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
@@ -1197,7 +1834,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     // destroy and remove it right here so it is gone on later frees.
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
-                        if let Some(nested_res) = self.resources[nested_slot].take() {
+                        if let Some(nested_res) = self.remove_resource_at(nested_slot) {
                             objects.destruct(&nested_res.object());
                         }
                     } else if target.is_some() {
@@ -1239,17 +1876,119 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         true
     }
 
+    /// In pending-free-list order, the high-priority resources (class record `freePriority` 1)
+    /// whose parent is not high-priority, below `handle` (`handle == client`: in the whole client),
+    /// that a free of `handle` through file `owner` (`None`: any) would free. Invalidated dependants
+    /// outside the subtree are not listed. Changes nothing but the scratch list, which a free
+    /// rebuilds: the caller frees them from the returned copy. Out of memory: the ones found so far.
+    pub fn high_priority_free_roots<O: Objects>(
+        &mut self,
+        owner: Option<u64>,
+        client: u32,
+        handle: u32,
+        objects: &O,
+    ) -> DynVec<u32, A> {
+        let mut roots = DynVec::new();
+        let Ok((_, target)) = self.free_target(owner, client, handle) else {
+            return roots;
+        };
+        self.build_free_order(client, target, objects);
+        for position in 0..self.order.len() {
+            let slot = self.order[position];
+            if target == Some(slot) {
+                break;
+            }
+            let Some(resource) = self.resources[slot] else {
+                continue;
+            };
+            if !resource.high_priority || !self.is_freed(slot, target) {
+                continue;
+            }
+            let parent_high = self
+                .resource_meta(resource.client, resource.parent)
+                .is_some_and(|(_, _, high)| high);
+            if !parent_high && !roots.try_push(resource.handle) {
+                break;
+            }
+        }
+        roots
+    }
+
+    /// Whether `slot` holds a client allocated through file `owner`.
+    fn slot_owned_by(&self, slot: usize, owner: u64) -> bool {
+        self.clients[slot].is_some_and(|client| client.owned_by(owner))
+    }
+
+    /// What a free of `handle` (`handle == client`: the whole client) through file `owner` (`None`: any) frees: the
+    /// client's slot and the resource's (`None`: the whole client). `Err` is the status [`Self::free`] returns
+    /// instead; a handle that is not a resource is `OK` (compatibility mode of
+    /// serverFreeResourceTreeLockAndFindResource).
+    fn free_target(
+        &self,
+        owner: Option<u64>,
+        client: u32,
+        handle: u32,
+    ) -> Result<(usize, Option<usize>), NvStatus> {
+        let Some(client_slot) = self.client_slot(client) else {
+            return Err(status::INVALID_OBJECT_HANDLE);
+        };
+        if owner.is_some_and(|owner| !self.slot_owned_by(client_slot, owner)) {
+            return Err(status::INVALID_CLIENT);
+        }
+        if handle == client {
+            return Ok((client_slot, None));
+        }
+        match self.resource_slot(client, handle) {
+            Some(slot) => Ok((client_slot, Some(slot))),
+            None => Err(status::OK),
+        }
+    }
+
+    /// Whether a free of `target` (`None`: the whole client) frees the listed `slot`, rather than
+    /// only invalidating it as a dependant outside the subtree.
+    fn is_freed(&self, slot: usize, target: Option<usize>) -> bool {
+        target.is_none_or(|ancestor| self.is_in_subtree(slot, ancestor))
+    }
+
     /// Frees every client that was allocated through `owner` (`rm_cleanup_file_private`).
     /// Returns how many clients were freed.
     pub fn close_owner<O: Objects>(&mut self, owner: u64, objects: &mut O) -> usize {
         let mut freed = 0;
         for slot in 0..self.clients.len() {
-            if self.clients[slot].is_some_and(|client| client.owner == owner) {
+            if self.slot_owned_by(slot, owner) {
                 self.free_client(slot, objects);
                 freed += 1;
             }
         }
         freed
+    }
+
+    /// Reassigns `client_handle`'s owning file token (used when remote GSP teardown fails on
+    /// close so local memory objects and DMA mappings stay pinned under a retired owner).
+    pub fn set_client_owner(&mut self, client_handle: u32, new_owner: u64) -> bool {
+        let Some(slot) = self.client_slot(client_handle) else {
+            return false;
+        };
+        if let Some(client) = self.clients[slot].as_mut() {
+            client.owner = new_owner;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Frees a single client by handle regardless of owner (used to retire retained GSP
+    /// clients once firmware confirms free or hardware teardown quiesces the GPU).
+    pub fn free_client_by_handle<O: Objects>(
+        &mut self,
+        client_handle: u32,
+        objects: &mut O,
+    ) -> bool {
+        let Some(slot) = self.client_slot(client_handle) else {
+            return false;
+        };
+        self.free_client(slot, objects);
+        true
     }
 
     /// The checks of `_rmapiRmControl` that precede the parameter copy.
@@ -1274,13 +2013,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.client_slot(request.client) else {
             return ControlPlan::Done(status::INVALID_CLIENT);
         };
-        if self.clients[slot].is_some_and(|client| client.owner != caller.owner) {
+        if !self.slot_owned_by(slot, caller.owner) {
             return ControlPlan::Done(status::INVALID_CLIENT);
         }
-        if control_info(request.cmd).is_some_and(|method| {
-            method.param_size != request.params_size
-                && r620_resized_control(request.cmd) != Some(request.params_size)
-        }) || (request.params_size != 0) != request.pointer_nonnull
+        // a GSS-legacy command of the 615 interface goes to GSP-RM before any table lookup
+        // (`RmDeprecatedGetControlHandler` -> `RmGssLegacyRpcCmd`): an exported row of it sizes nothing
+        let table_sized = !abi::gss_legacy(abi::current(), request.cmd);
+        if (table_sized
+            && control_info(request.cmd).is_some_and(|method| {
+                method.param_size != request.params_size
+                    && !extra_control_size_matches(request.cmd, request.params_size)
+            }))
+            || (request.params_size != 0) != request.pointer_nonnull
         {
             return ControlPlan::Done(status::INVALID_ARGUMENT);
         }
@@ -1351,7 +2095,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         let synth;
-        let method = if let Some(method) = object_method(object.internal_class, request.cmd) {
+        // the object's NVOC class in the active interface's tables (named by its external class: a few NVOC ids,
+        // e.g. the event classes', differ between 580 and 615)
+        let active = abi::current();
+        let tables = abi::tables(active);
+        let internal = match active {
+            abi::Abi::R580 => object.internal_class,
+            abi::Abi::Gmc => abi::resource_in(active, object.class)
+                .map_or(object.internal_class, |d| d.internal_class),
+        };
+        let method = if let Some(method) = object_method(&tables, internal, request.cmd) {
             method
         } else if request.cmd == 0x0000_3d0f
             && object.internal_class == CLIENT_CLASS_ID
@@ -1359,9 +2112,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             &SYNTH_CMD_3D0F
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
-            || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO)
+            || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO
+            || request.cmd == crate::rmapi::gpu::CMD_FB_INFO_V1)
             && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
             && request.params_size == 16)
+            || (request.cmd == crate::rmapi::gpu::CMD_PCI_INFO_V2
+                && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
+                && request.params_size == 28)
             || (request.cmd == 0x80_1b01
                 && object.class == crate::rmapi::gpu::CLASS_DEVICE
                 && request.params_size == 16)
@@ -1373,6 +2130,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 && request.params_size == 24)
         {
             // Deprecated v1 converter commands (not in NVOC_EXPORTED_METHOD_DEF):
+            // 0x2080183c BUS_GET_PCI_INFO_V2 (28 B),
             // 0x20801802 BUS_GET_INFO, 0x20800802 BIOS_GET_INFO, 0x00801b01 MSENC_GET_CAPS,
             // 0x00801c01 NVDEC_GET_CAPS (`_nv012973rm`, 24 B),
             // 0x20802002 PERF_GET_LEVEL_INFO (`_nv012984rm`, 24 B).
@@ -1390,6 +2148,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         if request.flags & CONTROL_FLAG_SERIALIZED != 0 {
             return status::LIB_RM_VERSION_MISMATCH;
+        }
+        if !abi::native_body_applies(active, request.cmd, request.params_size) {
+            return status::NOT_SUPPORTED;
         }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);
@@ -1459,5 +2220,101 @@ impl Resource {
             class: self.class,
             internal_class: self.internal_class,
         }
+    }
+}
+
+#[cfg(test)]
+mod dependant_order_tests {
+    extern crate std;
+    use super::*;
+    use core::cell::Cell;
+    use std::vec::Vec;
+
+    struct Probe<'a> {
+        handles: &'a [u32],
+        calls: Cell<usize>,
+    }
+    impl Objects for Probe<'_> {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, _: &ObjectRef) {}
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn depends_on(&self, candidate: &ObjectRef, _: &ObjectRef) -> bool {
+            self.calls.set(self.calls.get() + 1);
+            self.handles.contains(&candidate.handle)
+        }
+    }
+
+    #[test]
+    fn dependant_selection_preserves_order_and_skips_ineligible_queries() {
+        let mut server = Server::<4, 0>::new();
+        let mut expected = Vec::new();
+        let mut handles = Vec::new();
+        for i in 0..128u32 {
+            let slot = server.resources.alloc_slot().unwrap();
+            let resource = Resource {
+                instance_id: u64::from(i),
+                client: if i % 11 == 0 { 2 } else { 1 },
+                handle: i + 1,
+                parent: 1,
+                class: 0x80,
+                internal_class: i % 7,
+                high_priority: false,
+                invalidated: i % 13 == 0,
+                shared_all: false,
+                shared_pid: 0,
+                child_count: 0,
+            };
+            if i % 17 == 0 {
+                continue;
+            }
+            server.resources[slot] = Some(resource);
+            if i % 3 == 0 {
+                handles.push(resource.handle);
+                if resource.client == 1 && !resource.invalidated {
+                    expected.push(((resource.internal_class, resource.handle), slot));
+                }
+            }
+        }
+        expected.sort_unstable_by_key(|e| e.0);
+        let object = ObjectRef {
+            client: 1,
+            handle: 999,
+            parent: 1,
+            class: 0x80,
+            internal_class: 0,
+        };
+        let probe = Probe {
+            handles: &handles,
+            calls: Cell::new(0),
+        };
+        let live = server
+            .resources
+            .iter()
+            .flatten()
+            .filter(|r| r.client == 1 && !r.invalidated)
+            .count();
+        let mut after = None;
+        for &(key, slot) in &expected {
+            assert_eq!(server.next_dependant(&object, after, &probe), Some(slot));
+            after = Some(key);
+        }
+        assert_eq!(server.next_dependant(&object, after, &probe), None);
+        assert!(probe.calls.get() < live * (expected.len() + 1));
+        probe.calls.set(0);
+        assert_eq!(
+            server.next_dependant(&object, Some((u32::MAX, u32::MAX)), &probe),
+            None
+        );
+        assert_eq!(probe.calls.get(), 0);
     }
 }

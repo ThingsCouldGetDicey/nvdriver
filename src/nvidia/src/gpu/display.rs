@@ -9,10 +9,15 @@ use crate::gpu::chip_arch::ArchFamily;
 
 #[path = "display_channels.rs"]
 pub mod display_channels;
+#[path = "nvdisp_pushbuf.rs"]
+pub mod nvdisp_pushbuf;
 
 /// BAR0 register offsets used by attach-time display fuse probing (`class_db::DisplayFuse`).
 pub const REG_PDISP_FUSE_1373A0: u32 = 0x0013_73a0;
+/// `NV_FUSE_STATUS_OPT_DISPLAY` on Maxwell–Turing (`_nv030374rm`, `0x21c04`).
 pub const REG_FUSE_STATUS_OPT_DISPLAY: u32 = 0x0002_1c04;
+/// `NV_FUSE_STATUS_OPT_DISPLAY` on Ampere/Ada/Hopper/Blackwell (`_nv030373rm`, `0x820c04`).
+pub const REG_FUSE_STATUS_OPT_DISPLAY_GA100: u32 = 0x0082_0c04;
 
 /// Per-architecture display engine class IDs and topology limits in 580.178.04.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,12 +49,64 @@ pub struct DisplayProfile {
     pub is_nvdisplay: bool,
 }
 
-impl DisplayProfile {
-    /// Returns the 580.178.04 display profile for `family`, verified against
-    /// `nv-kernel.o_binary` `.rodata` per-chip `class_db` tables (`ENGINE_KERNEL_DISPLAY`).
+/// Existing display class layouts, selected independently of the rest of
+/// the GPU architecture. A matching layout is not proof of MMIO, fuse or
+/// display-engine compatibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayLayout {
+    Evo9470,
+    Evo9570,
+    Evo9870,
+    NvC370,
+    NvC570,
+    NvC670,
+    NvC770,
+    NvC970,
+    NvCa70,
+    Evo9770,
+    NvCb70,
+}
+
+impl DisplayLayout {
     pub const fn for_family(family: ArchFamily) -> Self {
         match family {
-            ArchFamily::Maxwell1 => Self {
+            ArchFamily::Maxwell1 => Self::Evo9470,
+            ArchFamily::Maxwell2 => Self::Evo9570,
+            ArchFamily::Pascal => Self::Evo9870,
+            ArchFamily::Volta => Self::NvC370,
+            ArchFamily::Turing => Self::NvC570,
+            ArchFamily::Ampere => Self::NvC670,
+            ArchFamily::Ada | ArchFamily::Hopper => Self::NvC770,
+            ArchFamily::Blackwell1 => Self::NvC970,
+            ArchFamily::Blackwell2 | ArchFamily::Rubin => Self::NvCa70,
+        }
+    }
+
+    pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
+        match (family, boot42_impl) {
+            (ArchFamily::Pascal, 0) => Self::Evo9770,
+            (ArchFamily::Blackwell2, 0xb) => Self::NvCb70,
+            _ => Self::for_family(family),
+        }
+    }
+}
+
+impl DisplayProfile {
+    /// Returns the existing baseline class layout for this family.
+    pub const fn for_family(family: ArchFamily) -> Self {
+        Self::for_layout(family, DisplayLayout::for_family(family))
+    }
+
+    /// Preserve the exact per-chip GP100 and GB20B exceptions.
+    pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
+        Self::for_layout(family, DisplayLayout::for_chip(family, boot42_impl))
+    }
+
+    /// Reuse an independently reviewed layout without relabeling the GPU
+    /// family or enabling a previously absent display engine.
+    pub const fn for_layout(family: ArchFamily, layout: DisplayLayout) -> Self {
+        match layout {
+            DisplayLayout::Evo9470 => Self {
                 family,
                 disp_class: 0x9470,
                 sf_user_class: 0x9471,
@@ -64,7 +121,7 @@ impl DisplayProfile {
                 max_windows: 0,
                 is_nvdisplay: false,
             },
-            ArchFamily::Maxwell2 => Self {
+            DisplayLayout::Evo9570 => Self {
                 family,
                 disp_class: 0x9570,
                 sf_user_class: 0x9571,
@@ -79,7 +136,7 @@ impl DisplayProfile {
                 max_windows: 0,
                 is_nvdisplay: false,
             },
-            ArchFamily::Pascal => Self {
+            DisplayLayout::Evo9870 => Self {
                 family,
                 disp_class: 0x9870,
                 sf_user_class: 0x9571,
@@ -94,7 +151,7 @@ impl DisplayProfile {
                 max_windows: 0,
                 is_nvdisplay: false,
             },
-            ArchFamily::Volta => Self {
+            DisplayLayout::NvC370 => Self {
                 family,
                 disp_class: 0xc370,
                 sf_user_class: 0xc371,
@@ -109,7 +166,7 @@ impl DisplayProfile {
                 max_windows: 8,
                 is_nvdisplay: true,
             },
-            ArchFamily::Turing => Self {
+            DisplayLayout::NvC570 => Self {
                 family,
                 disp_class: 0xc570,
                 sf_user_class: 0xc371,
@@ -124,7 +181,7 @@ impl DisplayProfile {
                 max_windows: 8,
                 is_nvdisplay: true,
             },
-            ArchFamily::Ampere => Self {
+            DisplayLayout::NvC670 => Self {
                 family,
                 disp_class: 0xc670,
                 sf_user_class: 0xc671,
@@ -139,9 +196,7 @@ impl DisplayProfile {
                 max_windows: 8,
                 is_nvdisplay: true,
             },
-            // Verified against `.rodata` (`0x1fb40`, `0x1fd78`): Ada and Hopper
-            // use `0xc770`/`0xc771`/`0xc773`/`0xc77d` with Ampere `0xc67e`/`0xc67b`/`0xc67a` (no `0xc870`).
-            ArchFamily::Ada | ArchFamily::Hopper => Self {
+            DisplayLayout::NvC770 => Self {
                 family,
                 disp_class: 0xc770,
                 sf_user_class: 0xc771,
@@ -156,7 +211,7 @@ impl DisplayProfile {
                 max_windows: 8,
                 is_nvdisplay: true,
             },
-            ArchFamily::Blackwell1 => Self {
+            DisplayLayout::NvC970 => Self {
                 family,
                 disp_class: 0xc970,
                 sf_user_class: 0xc971,
@@ -171,7 +226,7 @@ impl DisplayProfile {
                 max_windows: 8,
                 is_nvdisplay: true,
             },
-            ArchFamily::Blackwell2 | ArchFamily::Rubin => Self {
+            DisplayLayout::NvCa70 => Self {
                 family,
                 disp_class: 0xca70,
                 sf_user_class: 0xca71,
@@ -186,14 +241,7 @@ impl DisplayProfile {
                 max_windows: 8,
                 is_nvdisplay: true,
             },
-        }
-    }
-
-    /// Returns the exact 580.178.04 display profile for `(family, boot42_impl)`, handling
-    /// GP100 (`0x9770`/`0x977d`) and GB20B (`0xcb70`/`0xcb71`/`0xcb73`/`0xcb7d`/`0xcb7e`/`0xcb7b`/`0xcb7a`).
-    pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
-        match (family, boot42_impl) {
-            (ArchFamily::Pascal, 0) => Self {
+            DisplayLayout::Evo9770 => Self {
                 family,
                 disp_class: 0x9770,
                 sf_user_class: 0x9571,
@@ -208,7 +256,7 @@ impl DisplayProfile {
                 max_windows: 0,
                 is_nvdisplay: false,
             },
-            (ArchFamily::Blackwell2, 0xb) => Self {
+            DisplayLayout::NvCb70 => Self {
                 family,
                 disp_class: 0xcb70,
                 sf_user_class: 0xcb71,
@@ -223,12 +271,29 @@ impl DisplayProfile {
                 max_windows: 8,
                 is_nvdisplay: true,
             },
-            _ => Self::for_family(family),
+        }
+    }
+
+    /// Returns the BAR0 offset of `NV_FUSE_STATUS_OPT_DISPLAY` for `family`:
+    /// `0x21c04` on Maxwell–Turing (`_nv030374rm`) and `0x820c04` on Ampere+ (`_nv030373rm`).
+    pub const fn opt_display_fuse_reg(family: ArchFamily) -> u32 {
+        match family {
+            ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2
+            | ArchFamily::Pascal
+            | ArchFamily::Volta
+            | ArchFamily::Turing => REG_FUSE_STATUS_OPT_DISPLAY,
+            ArchFamily::Ampere
+            | ArchFamily::Ada
+            | ArchFamily::Hopper
+            | ArchFamily::Blackwell1
+            | ArchFamily::Blackwell2
+            | ArchFamily::Rubin => REG_FUSE_STATUS_OPT_DISPLAY_GA100,
         }
     }
 
     /// Evaluates whether the display engine is fused-enabled from `NV_FUSE_STATUS_OPT_DISPLAY`
-    /// (`0x21c04`, `_nv030372rm`: `~val & 1`).
+    /// (`0x21c04` pre-Ampere `_nv030374rm` / `0x820c04` Ampere+ `_nv030373rm`: `~val & 1`).
     pub const fn is_fused_enabled(opt_display: u32) -> bool {
         (opt_display & 1) == 0
     }
@@ -304,6 +369,43 @@ impl DisplayProfile {
         }
         display_channels::DispChannelClass::from_rm_class(rm_class).is_ok()
     }
+
+    /// Returns true if `rm_class` is supported by this GPU's display profile
+    /// (`NV04_DISPLAY_COMMON`, `NVC372_DISPLAY_SW` on NvDisplay, or one of this profile's
+    /// display/channel classes).
+    pub const fn supports_rm_class(&self, rm_class: u32) -> bool {
+        if rm_class == 0 {
+            return false;
+        }
+        rm_class == 0x0073
+            || (self.is_nvdisplay && rm_class == 0xc372)
+            || rm_class == self.disp_class
+            || rm_class == self.sf_user_class
+            || rm_class == self.capabilities_class
+            || rm_class == self.core_channel_class
+            || rm_class == self.window_channel_class
+            || rm_class == self.window_imm_channel_class
+            || rm_class == self.cursor_channel_class
+            || rm_class == self.overlay_channel_class
+    }
+
+    const fn low_bits_mask(count: u8) -> u32 {
+        if count >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << count) - 1
+        }
+    }
+
+    /// Bitmask of valid display head indices (`0..max_heads`).
+    pub const fn head_mask(&self) -> u32 {
+        Self::low_bits_mask(self.max_heads)
+    }
+
+    /// Bitmask of valid NvDisplay window indices (`0..max_windows`).
+    pub const fn window_mask(&self) -> u32 {
+        Self::low_bits_mask(self.max_windows)
+    }
 }
 
 /// Multi-architecture Media Engine (`NVDEC` / `NVENC` / `NVJPG` / `OFA`) class IDs in 580.178.04,
@@ -321,87 +423,140 @@ pub struct MediaEngineProfile {
     pub ofa_class: Option<u32>,
 }
 
-impl MediaEngineProfile {
+/// Independent media class metadata, not a report of physically present engines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaLayout {
+    Gm10x,
+    Gm20x,
+    Gp100,
+    Gp10x,
+    Gv100,
+    Tu10x,
+    Ga100,
+    Ga10x,
+    Ad10x,
+    Gh100,
+    Gb10x,
+    Gb20x,
+    Gb20b,
+}
+
+impl MediaLayout {
     pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
         match (family, boot42_impl) {
-            (ArchFamily::Maxwell1, _) => Self {
+            (ArchFamily::Maxwell1, _) => Self::Gm10x,
+            (ArchFamily::Maxwell2, _) => Self::Gm20x,
+            (ArchFamily::Pascal, 0) => Self::Gp100,
+            (ArchFamily::Pascal, _) => Self::Gp10x,
+            (ArchFamily::Volta, _) => Self::Gv100,
+            (ArchFamily::Turing, _) => Self::Tu10x,
+            (ArchFamily::Ampere, 0) => Self::Ga100,
+            (ArchFamily::Ampere, _) => Self::Ga10x,
+            (ArchFamily::Ada, _) => Self::Ad10x,
+            (ArchFamily::Hopper, _) => Self::Gh100,
+            (ArchFamily::Blackwell1, _) => Self::Gb10x,
+            (ArchFamily::Blackwell2, boot42_impl) if boot42_impl < 0xb => Self::Gb20x,
+            (ArchFamily::Blackwell2 | ArchFamily::Rubin, _) => Self::Gb20b,
+        }
+    }
+}
+
+impl MediaEngineProfile {
+    pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
+        Self::for_layout(family, MediaLayout::for_chip(family, boot42_impl))
+    }
+
+    /// Select class metadata only; presence and firmware qualification
+    /// remain with the existing engine-admission path.
+    pub const fn for_layout(family: ArchFamily, layout: MediaLayout) -> Self {
+        match layout {
+            MediaLayout::Gm10x => Self {
                 family,
                 nvdec_class: 0xb0b0,
                 nvenc_class: Some(0xc0b7),
                 nvjpg_class: None,
                 ofa_class: None,
             },
-            (ArchFamily::Maxwell2, _) => Self {
+            MediaLayout::Gm20x => Self {
                 family,
                 nvdec_class: 0xb6b0,
                 nvenc_class: Some(0xd0b7),
                 nvjpg_class: None,
                 ofa_class: None,
             },
-            (ArchFamily::Pascal, 0) => Self {
+            MediaLayout::Gp100 => Self {
                 family,
                 nvdec_class: 0xc1b0,
                 nvenc_class: Some(0xc1b7),
                 nvjpg_class: None,
                 ofa_class: None,
             },
-            (ArchFamily::Pascal, _) => Self {
+            MediaLayout::Gp10x => Self {
                 family,
                 nvdec_class: 0xc2b0,
                 nvenc_class: Some(0xc2b7),
                 nvjpg_class: None,
                 ofa_class: None,
             },
-            (ArchFamily::Volta, _) => Self {
+            MediaLayout::Gv100 => Self {
                 family,
                 nvdec_class: 0xc3b0,
                 nvenc_class: Some(0xc3b7),
                 nvjpg_class: None,
                 ofa_class: None,
             },
-            (ArchFamily::Turing, _) => Self {
+            MediaLayout::Tu10x => Self {
                 family,
                 nvdec_class: 0xc4b0,
                 nvenc_class: Some(0xc4b7),
                 nvjpg_class: Some(0xc4d1),
                 ofa_class: Some(0xc6fa),
             },
-            (ArchFamily::Ampere, 0) => Self {
+            MediaLayout::Ga100 => Self {
                 family,
                 nvdec_class: 0xc6b0,
                 nvenc_class: None,
                 nvjpg_class: Some(0xc4d1),
                 ofa_class: Some(0xc6fa),
             },
-            (ArchFamily::Ampere, _) => Self {
+            MediaLayout::Ga10x => Self {
                 family,
                 nvdec_class: 0xc7b0,
                 nvenc_class: Some(0xc7b7),
                 nvjpg_class: None,
                 ofa_class: Some(0xc7fa),
             },
-            (ArchFamily::Ada, _) => Self {
+            MediaLayout::Ad10x => Self {
                 family,
                 nvdec_class: 0xc9b0,
                 nvenc_class: Some(0xc9b7),
                 nvjpg_class: Some(0xc9d1),
                 ofa_class: Some(0xc9fa),
             },
-            (ArchFamily::Hopper, _) => Self {
+            MediaLayout::Gh100 => Self {
                 family,
                 nvdec_class: 0xcdb0,
                 nvenc_class: None,
                 nvjpg_class: Some(0xcdd1),
                 ofa_class: Some(0xcdfa),
             },
-            (ArchFamily::Blackwell1, _) => Self {
+            MediaLayout::Gb10x => Self {
                 family,
                 nvdec_class: 0xceb0,
                 nvenc_class: Some(0xceb7),
                 nvjpg_class: Some(0xced0),
                 ofa_class: Some(0xcefa),
             },
-            (ArchFamily::Blackwell2 | ArchFamily::Rubin, _) => Self {
+            MediaLayout::Gb20x => Self {
+                // Discrete Blackwell GB202..GB207 (RTX 50 series, `_nv030498rm`).
+                family,
+                nvdec_class: 0xcfb0,
+                nvenc_class: Some(0xcfb7),
+                nvjpg_class: Some(0xcfd1),
+                ofa_class: Some(0xcffa),
+            },
+            MediaLayout::Gb20b => Self {
+                // GB20B / GB20C (`_nv030499rm`) and Rubin.
                 family,
                 nvdec_class: 0xd1b0,
                 nvenc_class: Some(0xd1b7),
@@ -568,6 +723,22 @@ impl ModesetRegistry {
         n as u32
     }
 
+    /// Copies the GPU ids that currently have at least one open reference.
+    /// The display tick polls native event rings for every open GPU, not only
+    /// the last opened one.
+    pub fn open_gpus(&self, out: &mut [u32]) -> usize {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < self.count && n < out.len() {
+            if self.open_refs[i] != 0 {
+                out[n] = self.gpus[i].gpu_id;
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
     pub fn open_gpu(&mut self, gpu_id: u32) -> Result<u32, i32> {
         let mut i = 0;
         while i < self.count {
@@ -630,6 +801,31 @@ impl Default for ModesetRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_layout_reuse_keeps_the_target_family() {
+        // Hypothetical selection for an offline fixture only: this does
+        // not establish compatibility between Rubin and Ampere displays.
+        let family = ArchFamily::Rubin;
+        let display = DisplayProfile::for_layout(family, DisplayLayout::NvC670);
+        let media = MediaEngineProfile::for_layout(family, MediaLayout::Tu10x);
+        assert_eq!(display.family, family);
+        assert_eq!(display.disp_class, 0xc670);
+        assert_eq!(display.max_windows, 8);
+        assert_eq!(media.family, family);
+        assert_eq!(media.nvdec_class, 0xc4b0);
+        assert_eq!(media.nvenc_class, Some(0xc4b7));
+        assert_eq!(DisplayProfile::for_chip(family, 0).disp_class, 0xca70);
+        assert_eq!(MediaEngineProfile::for_chip(family, 0).nvdec_class, 0xd1b0);
+        assert_eq!(
+            DisplayLayout::for_chip(ArchFamily::Pascal, 0),
+            DisplayLayout::Evo9770
+        );
+        assert_eq!(
+            DisplayLayout::for_chip(ArchFamily::Blackwell2, 0xb),
+            DisplayLayout::NvCb70
+        );
+    }
 
     #[test]
     fn display_profiles_cover_maxwell_through_blackwell() {
@@ -699,9 +895,14 @@ mod tests {
         assert_eq!(h_media.nvjpg_class, Some(0xcdd1));
         assert_eq!(h_media.ofa_class, Some(0xcdfa));
         let b2_media = MediaEngineProfile::for_chip(ArchFamily::Blackwell2, 2);
-        assert_eq!(b2_media.nvdec_class, 0xd1b0);
-        assert_eq!(b2_media.nvenc_class, Some(0xd1b7));
-        assert_eq!(b2_media.ofa_class, Some(0xd1fa));
+        assert_eq!(b2_media.nvdec_class, 0xcfb0);
+        assert_eq!(b2_media.nvenc_class, Some(0xcfb7));
+        assert_eq!(b2_media.nvjpg_class, Some(0xcfd1));
+        assert_eq!(b2_media.ofa_class, Some(0xcffa));
+        let gb20b_media = MediaEngineProfile::for_chip(ArchFamily::Blackwell2, 0xb);
+        assert_eq!(gb20b_media.nvdec_class, 0xd1b0);
+        assert_eq!(gb20b_media.nvenc_class, Some(0xd1b7));
+        assert_eq!(gb20b_media.ofa_class, Some(0xd1fa));
     }
 
     #[test]
@@ -726,6 +927,9 @@ mod tests {
         assert_eq!(out[0], gpu);
         assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
         assert_eq!(reg.open_gpu(0x0000_b300), Ok(2));
+        let mut opens = [0u32; 4];
+        assert_eq!(reg.open_gpus(&mut opens), 1);
+        assert_eq!(opens[0], 0x0000_b300);
         assert_eq!(reg.close_gpu(0x0000_b300), Ok(1));
         assert_eq!(reg.open_gpu(0xdead_beef), Err(-19));
         assert_eq!(reg.set_callbacks(None), -22);
@@ -736,5 +940,36 @@ mod tests {
         assert_eq!(reg.enumerate_gpus(&mut out), 1);
         assert!(reg.unregister_gpu(0x0000_b300));
         assert_eq!(reg.enumerate_gpus(&mut out), 0);
+    }
+
+    #[test]
+    fn ada_display_profile_and_opt_display_fuse_register_match_stock_580() {
+        let ada = DisplayProfile::for_family(ArchFamily::Ada);
+        assert_eq!(ada.disp_class, 0xc770);
+        assert_eq!(ada.sf_user_class, 0xc771);
+        assert_eq!(ada.capabilities_class, 0xc773);
+        assert_eq!(ada.core_channel_class, 0xc77d);
+        assert_eq!(ada.window_channel_class, 0xc67e);
+        assert_eq!(ada.window_imm_channel_class, 0xc67b);
+        assert_eq!(ada.cursor_channel_class, 0xc67a);
+        assert_eq!(ada.max_heads, 4);
+        assert_eq!(ada.max_sors, 4);
+        assert_eq!(ada.max_windows, 8);
+        assert_eq!(
+            DisplayProfile::opt_display_fuse_reg(ArchFamily::Turing),
+            REG_FUSE_STATUS_OPT_DISPLAY
+        );
+        assert_eq!(
+            DisplayProfile::opt_display_fuse_reg(ArchFamily::Ampere),
+            REG_FUSE_STATUS_OPT_DISPLAY_GA100
+        );
+        assert_eq!(
+            DisplayProfile::opt_display_fuse_reg(ArchFamily::Ada),
+            REG_FUSE_STATUS_OPT_DISPLAY_GA100
+        );
+        assert_eq!(
+            DisplayProfile::opt_display_fuse_reg(ArchFamily::Blackwell1),
+            REG_FUSE_STATUS_OPT_DISPLAY_GA100
+        );
     }
 }

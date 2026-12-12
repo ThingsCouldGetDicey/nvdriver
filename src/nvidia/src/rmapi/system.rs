@@ -14,6 +14,7 @@ pub const EINVAL: i32 = -22;
 pub const EBUSY: i32 = -16;
 pub const ENOSPC: i32 = -28;
 pub const ENOENT: i32 = -2;
+pub const ENOMEM: i32 = -12;
 
 const NO_SLOT: u8 = u8::MAX;
 
@@ -23,6 +24,10 @@ pub const ESC_ATTACH_GPUS_TO_FD: u32 = 0xd4;
 pub const ESC_SYS_PARAMS: u32 = 0xd6;
 pub const ESC_NUMA_INFO: u32 = 0xd7;
 pub const ESC_WAIT_OPEN_COMPLETE: u32 = 0xda;
+/// `NV0000_CTRL_SLI_STATUS_GPU_NOT_SUPPORTED` (`ctrl0000gpu.h`).
+pub const SLI_STATUS_GPU_NOT_SUPPORTED: u32 = 0x40;
+/// `NV0000_CTRL_SLI_STATUS_INVALID_GPU_COUNT` (`ctrl0000gpu.h`).
+pub const SLI_STATUS_INVALID_GPU_COUNT: u32 = 0x1;
 
 /// One GPU bound to this driver. `card` is what `NV_ESC_CARD_INFO` reports for it and
 /// carries the GPU id of the probed table; `attached` is present while its device node is
@@ -48,6 +53,11 @@ pub struct GpuTable {
     /// themselves never move: copying them is lowered to memcpy calls, which the kernel
     /// build of this crate cannot link.
     order: [u8; MAX_GPUS],
+    /// Short GPU name populated from GSP-RM static config (stored outside `Gpu` to keep `GpuFacts` compact).
+    short_names: [[u8; 64]; MAX_GPUS],
+    /// Per-GPU dirty bit set when a RUSD poll-mask update fails so a later request retries
+    /// the surviving handles' union mask without needing heap/slab allocation.
+    rusd_poll_dirty: [bool; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -55,11 +65,20 @@ pub struct GpuTable {
     pub props: SystemProps,
 }
 
+impl Gpu {
+    /// Releasing a file of this GPU now is the last release.
+    fn is_last_open(&self) -> bool {
+        self.opens == 1
+    }
+}
+
 impl GpuTable {
     pub const fn new() -> Self {
         Self {
             gpus: [None; MAX_GPUS],
             order: [NO_SLOT; MAX_GPUS],
+            short_names: [[0; 64]; MAX_GPUS],
+            rusd_poll_dirty: [false; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -76,6 +95,12 @@ impl GpuTable {
         let position = self.len();
         self.gpus[slot] = Some(gpu);
         self.order[position] = slot as u8;
+        let mut i = 0usize;
+        while i < 64 {
+            self.short_names[slot][i] = core::hint::black_box(0);
+            i += 1;
+        }
+        self.rusd_poll_dirty[slot] = false;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -91,6 +116,12 @@ impl GpuTable {
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .ok_or(ENOENT)?;
         self.gpus[slot] = None;
+        let mut i = 0usize;
+        while i < 64 {
+            self.short_names[slot][i] = core::hint::black_box(0);
+            i += 1;
+        }
+        self.rusd_poll_dirty[slot] = false;
         let position = self
             .order
             .iter()
@@ -121,11 +152,18 @@ impl GpuTable {
 }
 
 impl GpuTable {
+    fn slot_of_minor(&self, minor: u32) -> Option<usize> {
+        self.gpus.iter().position(|gpu| {
+            gpu.as_ref()
+                .is_some_and(|gpu| gpu.card.minor_number == minor)
+        })
+    }
     fn by_minor(&mut self, minor: u32) -> Option<&mut Gpu> {
-        self.gpus
-            .iter_mut()
-            .flatten()
-            .find(|gpu| gpu.card.minor_number == minor)
+        let slot = self.slot_of_minor(minor)?;
+        self.gpus[slot].as_mut()
+    }
+    fn gpu_of_minor(&self, minor: u32) -> Option<&Gpu> {
+        self.gpus[self.slot_of_minor(minor)?].as_ref()
     }
     /// The lowest number below 32 for which `used` is false.
     fn lowest_free(&self, used: impl Fn(&AttachedGpu) -> u32) -> Option<u32> {
@@ -146,12 +184,50 @@ impl GpuTable {
     /// This is where this driver departs from the original, whose device-node open runs
     /// the whole adapter initialization and fails without it: here the GPU becomes visible
     /// to the attached-GPU controls and to the device classes with its engines absent.
+    ///
+    /// GP100 (Tesla P100, `0x130:0`): `sliStatus` is `NV0000_CTRL_SLI_STATUS_GPU_NOT_SUPPORTED`
+    /// (0x40), as stock 580.178.04 answers 0x202 and 0x205 on a Tesla P100 from the first
+    /// call on [O]. Other pre-GSP chips keep 0 (`NV0000_CTRL_SLI_STATUS_OK`).
+    ///
+    /// A GPU run by GSP-RM (Turing and later) also gets what the attach of the 615 / 580 RM records for it:
+    /// `sliStatus` from `RmRunSLISupportCheck` (sli.c) — a GSP client is GPU_NOT_SUPPORTED (0x40), and with no
+    /// other GPU attached INVALID_GPU_COUNT (0x1) is added and cached (0x41) — and the BOOT_MASTER bit from
+    /// `PDB_PROP_GPU_PRIMARY_DEVICE` (osinit.c: boot VGA or firmware console; [`GpuFacts::primary_device`]).
+    /// With more than one GPU attached the SLI search runs on; its result is not derived here and 0x40 stays.
     pub fn open(&mut self, minor: u32) -> Result<(), i32> {
         let free_instance = self.lowest_free(|attached| attached.gpu_instance);
         let free_device = self.lowest_free(|attached| attached.device_instance);
+        let others = self
+            .gpus
+            .iter()
+            .flatten()
+            .filter(|gpu| gpu.attached.is_some() && gpu.card.minor_number != minor)
+            .count();
         let gpu = self.by_minor(minor).ok_or(ENOENT)?;
         let next_opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
         if gpu.attached.is_none() {
+            let gp100 = gpu
+                .facts
+                .as_ref()
+                .is_some_and(|facts| matches!(facts.arch(), [0x130, 0, _]));
+            let gsp = gpu.facts.as_ref().is_some_and(|f| f.is_gsp_rm());
+            let sli_status = if gsp {
+                SLI_STATUS_GPU_NOT_SUPPORTED
+                    | if others == 0 {
+                        SLI_STATUS_INVALID_GPU_COUNT
+                    } else {
+                        0
+                    }
+            } else if gp100 {
+                SLI_STATUS_GPU_NOT_SUPPORTED
+            } else {
+                0
+            };
+            let flags = IdFlags {
+                primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
+                mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
+                ..IdFlags::default()
+            };
             gpu.attached = Some(AttachedGpu {
                 gpu_id: gpu.card.gpu_id,
                 gpu_instance: free_instance.ok_or(ENOSPC)?,
@@ -159,12 +235,41 @@ impl GpuTable {
                 subdevice_instance: 0,
                 board_id: gpu.card.gpu_id,
                 numa_id: INVALID_ID,
-                sli_status: 0,
-                flags: IdFlags::default(),
+                sli_status,
+                flags,
             });
         }
         gpu.opens = next_opens;
         Ok(())
+    }
+    /// `gpuIsInUse` (gpu_rmapi.c) for the IN_USE bit of the GPU id info of `gpu_id`: whether a user client holds
+    /// a device of the GPU or an external kernel client holds it (a file it is attached to), which only the
+    /// caller knows; set before the id info of that GPU is read. No effect on a GPU that is not attached.
+    pub fn set_in_use(&mut self, gpu_id: u32, in_use: bool) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if let Some(attached) = gpu.attached.as_mut() {
+                if attached.gpu_id == gpu_id {
+                    attached.flags.in_use = in_use;
+                }
+            }
+        }
+    }
+    /// `PDB_PROP_GPU_IS_MOBILE` arrived with the GSP-RM static config: the MOBILE bit of an already attached GPU.
+    pub fn set_mobile(&mut self, gpu_id: u32, mobile: bool) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if let Some(attached) = gpu.attached.as_mut() {
+                if attached.gpu_id == gpu_id {
+                    attached.flags.mobile = mobile;
+                }
+            }
+        }
+    }
+    /// The GPU of the device node `minor` when releasing one of its files now is the last release
+    /// ([`Self::release`] detaches the GPU).
+    pub fn last_open_gpu(&self, minor: u32) -> Option<u32> {
+        self.gpu_of_minor(minor)
+            .filter(|gpu| gpu.is_last_open())
+            .map(|gpu| gpu.card.gpu_id)
     }
     /// A file of the device node was released. Returns the GPU id when it was the last
     /// one: the GPU is detached and the caller frees the devices bound to it.
@@ -173,8 +278,9 @@ impl GpuTable {
         if gpu.opens == 0 {
             return None;
         }
+        let last = gpu.is_last_open();
         gpu.opens -= 1;
-        if gpu.opens != 0 {
+        if !last {
             return None;
         }
         gpu.attached = None;
@@ -232,6 +338,50 @@ impl GpuTable {
         gpu.facts = Some(facts);
         Ok(())
     }
+    /// Attempts to refresh every GPU currently in `CeState::Invalidated` via `read_words`,
+    /// returning `true` if any registered GPU (active or parked) still remains invalidated.
+    pub fn refresh_invalidated_ce(
+        &mut self,
+        mut read_words: impl FnMut(u32) -> Option<[u32; 11]>,
+    ) -> bool {
+        let mut any_remaining = false;
+        for gpu in self.gpus.iter_mut().flatten() {
+            let gpu_id = gpu.card.gpu_id;
+            let Some(facts) = gpu.facts.as_mut() else {
+                continue;
+            };
+            if facts.ce != super::gpu::CeState::Invalidated {
+                continue;
+            }
+            if let Some(mapping) = read_words(gpu_id).and_then(|words| {
+                super::providers::kernel_ce::CeMapping::from_registers_for_arch(
+                    facts.arch(),
+                    &words,
+                )
+            }) {
+                facts.ce = super::gpu::CeState::Loaded(mapping);
+            } else {
+                any_remaining = true;
+            }
+        }
+        any_remaining
+    }
+    /// Marks a single registered GPU's CE mapping as `Invalidated` so the next refresh
+    /// reconciles its published mapping from live BAR0 CE registers.
+    pub fn invalidate_ce_for_gpu(&mut self, gpu_id: u32) {
+        if let Some(facts) = self.facts_mut(gpu_id) {
+            facts.ce = super::gpu::CeState::Invalidated;
+        }
+    }
+    /// Returns `true` if any registered GPU (active or parked) currently has
+    /// `CeState::Invalidated`.
+    pub fn any_ce_invalidated(&self) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .filter_map(|gpu| gpu.facts.as_ref())
+            .any(|f| f.ce == super::gpu::CeState::Invalidated)
+    }
     /// GPU ID of an attached GPU instance (`device_id` in class `0x80` alloc params).
     pub fn gpu_id_of_instance(&self, instance: u32) -> Option<u32> {
         self.gpus
@@ -250,11 +400,7 @@ impl GpuTable {
             .map(|attached| attached.gpu_instance)
     }
     pub fn gpu_id_of_minor(&self, minor: u32) -> Option<u32> {
-        self.gpus
-            .iter()
-            .flatten()
-            .find(|gpu| gpu.card.minor_number == minor)
-            .map(|gpu| gpu.card.gpu_id)
+        self.gpu_of_minor(minor).map(|gpu| gpu.card.gpu_id)
     }
     pub fn minor_of(&self, gpu_id: u32) -> Option<u32> {
         self.gpus
@@ -298,6 +444,53 @@ impl GpuTable {
             .map(|gpu| gpu.card.fb_address)
             .filter(|&addr| addr != 0)
     }
+
+    pub fn set_gpu_short_name(&mut self, gpu_id: u32, short_name: &[u8; 64]) {
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            let mut i = 0usize;
+            while i < 64 {
+                self.short_names[slot][i] = core::hint::black_box(short_name[i]);
+                i += 1;
+            }
+        }
+    }
+
+    pub fn gpu_short_name(&self, gpu_id: u32) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            let mut i = 0usize;
+            while i < 64 {
+                out[i] = core::hint::black_box(self.short_names[slot][i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    pub fn rusd_poll_dirty(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .is_some_and(|slot| self.rusd_poll_dirty[slot])
+    }
+
+    pub fn set_rusd_poll_dirty(&mut self, gpu_id: u32, dirty: bool) {
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            self.rusd_poll_dirty[slot] = dirty;
+        }
+    }
 }
 
 impl Default for GpuTable {
@@ -331,7 +524,17 @@ impl SystemView for GpuTable {
         found
     }
     fn imex_channel_count(&self) -> u32 {
-        self.imex_channels
+        // The serving path never assigns `imex_channels` (it stays at the
+        // hardwired 0 from `GpuTable::new`), which made the 580-path
+        // GET_FEATURES reply report IMEX unavailable. Source the count from
+        // the active profile's `NVreg_ImexChannelCount` default instead --
+        // the same source `imex_channel_count_gmc()` reads on the Gmc path.
+        // A nonzero stored value (test fixtures) still wins.
+        if self.imex_channels != 0 {
+            self.imex_channels
+        } else {
+            crate::profile::current().defaults.imex_channel_count
+        }
     }
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         self.props.cpu_info_valid.then_some(self.props.cpu_info)
@@ -523,5 +726,112 @@ mod tests {
         assert_eq!(table.open(0), Ok(()));
         assert_eq!(table.release(0), Some(0xb300));
         assert_eq!(table.release(0), None);
+    }
+
+    #[test]
+    fn last_open_is_the_release_that_detaches() {
+        let mut table = GpuTable::new();
+        let gpu = Gpu {
+            card: card(0xb3, 0),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        assert_eq!(table.add(gpu), Ok(0));
+        assert_eq!(
+            (table.last_open_gpu(0), table.last_open_gpu(1)),
+            (None, None)
+        );
+        assert_eq!((table.open(0), table.open(0)), (Ok(()), Ok(())));
+        assert_eq!(table.last_open_gpu(0), None);
+        assert_eq!(table.release(0), None);
+        assert_eq!(table.last_open_gpu(0), Some(0xb300));
+        assert_eq!(table.release(0), Some(0xb300));
+        assert_eq!(table.last_open_gpu(0), None);
+    }
+
+    /// Stock 580.178.04 on a Tesla P100 PCIe (10de:15f8): `sliStatus` 0x40 (GPU not
+    /// supported) in 0x205 (+0x10) and 0x202 (+0x18). GV100 and GP102 keep 0.
+    #[test]
+    fn gp100_sli_status_is_gpu_not_supported() {
+        use crate::rmapi::client::{id_info, id_info_v2};
+        use crate::rmapi::status;
+        let sli = |boot0: u32, pci: u32| {
+            let mut table = GpuTable::new();
+            let gpu = Gpu {
+                card: card(0xb3, 0),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(GpuFacts::new(boot0, pci, 0x118f_10de, 0xa1)),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(0));
+            assert_eq!(table.open(0), Ok(()));
+            let mut v2 = [0u8; 32];
+            v2[0..4].copy_from_slice(&0xb300u32.to_le_bytes());
+            assert_eq!(id_info_v2(&table, &mut v2), status::OK);
+            let mut v1 = [0u8; 40];
+            v1[0..4].copy_from_slice(&0xb300u32.to_le_bytes());
+            assert_eq!(id_info(&table, &mut v1), status::OK);
+            let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+            (word(&v2, 0x10), word(&v1, 0x18))
+        };
+        assert_eq!(sli(0x1300_00a1, 0x15f8_10de), (0x40, 0x40));
+        assert_eq!(sli(0x1400_00a1, 0x1db5_10de), (0, 0));
+        assert_eq!(sli(0x1320_00a1, 0x1b06_10de), (0, 0));
+    }
+
+    #[test]
+    fn parked_invalidated_ce_gpu_stays_tracked_and_recovers_on_reactivation() {
+        use super::super::gpu::CeState;
+        let mut table = GpuTable::new();
+        for (minor, bus) in [(0u32, 0x04u8), (1u32, 0x06u8)] {
+            let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.ce = CeState::Invalidated;
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        assert!(table.any_ce_invalidated());
+
+        // Minimal valid GV100 CE register snapshot: PCE_MAP = 0x1, GRCE_CONFIG = 0,
+        // PCE2LCE_CONFIG0 = 0x0 (PCE0 -> LCE0).
+        let valid_words = [0x1u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        // GPU 0 (0x0400) is active and refreshes; GPU 1 (0x0600) is parked (returns None).
+        let still_invalidated =
+            table.refresh_invalidated_ce(|gid| (gid == 0x0400).then_some(valid_words));
+        assert!(still_invalidated);
+        assert!(table.any_ce_invalidated());
+        assert!(matches!(
+            table.facts(0x0400).unwrap().ce,
+            CeState::Loaded(_)
+        ));
+        assert_eq!(table.facts(0x0600).unwrap().ce, CeState::Invalidated);
+
+        // Once GPU 1 reactivates, only GPU 1 is queried and recovers; flag clears cleanly.
+        let mut queried = [0u32; 2];
+        let mut qn = 0usize;
+        let still_invalidated = table.refresh_invalidated_ce(|gid| {
+            queried[qn] = gid;
+            qn += 1;
+            Some(valid_words)
+        });
+        assert!(!still_invalidated);
+        assert!(!table.any_ce_invalidated());
+        assert_eq!(&queried[..qn], &[0x0600]);
+        assert!(matches!(
+            table.facts(0x0600).unwrap().ce,
+            CeState::Loaded(_)
+        ));
     }
 }

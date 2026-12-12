@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head GPU performance benchmark suite (proprietary nvidia.ko vs QuixiAI/nvdriver).
+"""Head-to-head GPU performance benchmark suite (proprietary nvidia.ko vs nvdriver/nvdriver).
 
 Measures:
   1. HBM2 Device-to-Device bandwidth (cuMemcpyDtoD 512 MiB) & PyTorch STREAM Triad (GB/s)
@@ -10,20 +10,21 @@ Measures:
   6. llama.cpp (sm_70) LLM prompt eval (pp512) & token generation (tg128) (tok/s)
 
 Emits one JSON object on stdout with `"passed": true` on success.
-Copy bandwidth is reported only after checking the final destination bytes
-against known patterns. Validation and destination initialization occur outside
-the timed loops. This is not per-iteration data validation; use the same script
-revision on both drivers for comparable measurements.
+Transfer bandwidth is reported only after final destination validation outside
+the timed loops; use the same script revision for comparisons.
 """
 from __future__ import annotations
 
-import ctypes
+import argparse
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import time
 
+from cuda_transfer_bench import bench_pcie_and_d2d
+from llama_cpp_parity import has_cuda_model_offload
 try:
     import torch
 except ImportError:  # pragma: no cover - allows offline helper imports without torch
@@ -31,8 +32,6 @@ except ImportError:  # pragma: no cover - allows offline helper imports without 
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-D2D_BYTES = 512 * 1024 * 1024
-PCIE_BYTES = 256 * 1024 * 1024
 
 
 def _pick_path(env_var: str, rel_path: str) -> Path:
@@ -62,6 +61,8 @@ def resolve_llama_paths() -> tuple[Path, Path, str]:
 
 def cuda_event_bench(fn, warmup: int = 5, iters: int = 20) -> float:
     """Returns average GPU time per iteration in seconds using CUDA events."""
+    import torch
+
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
@@ -72,137 +73,15 @@ def cuda_event_bench(fn, warmup: int = 5, iters: int = 20) -> float:
         fn()
     end.record()
     torch.cuda.synchronize()
-    return max((start.elapsed_time(end) / 1000.0) / iters, 1e-12)
-
-
-def _configure_libcuda(cuda: ctypes.CDLL) -> None:
-    c_devptr = ctypes.c_uint64
-    cuda.cuMemAlloc_v2.argtypes = [ctypes.POINTER(c_devptr), ctypes.c_size_t]
-    cuda.cuMemAlloc_v2.restype = ctypes.c_int
-    cuda.cuMemAllocHost_v2.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
-    cuda.cuMemAllocHost_v2.restype = ctypes.c_int
-    cuda.cuMemsetD32_v2.argtypes = [c_devptr, ctypes.c_uint32, ctypes.c_size_t]
-    cuda.cuMemsetD32_v2.restype = ctypes.c_int
-    cuda.cuMemcpyDtoD_v2.argtypes = [c_devptr, c_devptr, ctypes.c_size_t]
-    cuda.cuMemcpyDtoD_v2.restype = ctypes.c_int
-    cuda.cuMemcpyHtoD_v2.argtypes = [c_devptr, ctypes.c_void_p, ctypes.c_size_t]
-    cuda.cuMemcpyHtoD_v2.restype = ctypes.c_int
-    cuda.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, c_devptr, ctypes.c_size_t]
-    cuda.cuMemcpyDtoH_v2.restype = ctypes.c_int
-    cuda.cuCtxSynchronize.argtypes = []
-    cuda.cuCtxSynchronize.restype = ctypes.c_int
-    cuda.cuMemFreeHost.argtypes = [ctypes.c_void_p]
-    cuda.cuMemFreeHost.restype = ctypes.c_int
-    cuda.cuMemFree_v2.argtypes = [c_devptr]
-    cuda.cuMemFree_v2.restype = ctypes.c_int
-
-
-def bench_pcie_and_d2d() -> dict:
-    cuda = ctypes.CDLL("libcuda.so.1")
-    _configure_libcuda(cuda)
-
-    def chk(rc, msg):
-        if rc != 0:
-            raise RuntimeError(f"{msg} failed: {rc}")
-
-    # PyTorch already initialized primary context on device 0.
-    d2d_bytes = D2D_BYTES
-    pcie_bytes = PCIE_BYTES
-
-    d_a = ctypes.c_uint64(0)
-    d_b = ctypes.c_uint64(0)
-    h_pinned = ctypes.c_void_p(0)
-
-    def fill_device(ptr, size, byte):
-        chk(cuda.cuMemsetD32_v2(ptr, ctypes.c_uint32(byte * 0x01010101),
-                              ctypes.c_size_t(size // 4)), "validation memset")
-        chk(cuda.cuCtxSynchronize(), "validation sync")
-
-    def check_host(size, byte, label):
-        # Bound temporary host allocations while checking every copied byte.
-        block = min(size, 1024 * 1024)
-        expected = bytes([byte]) * block
-        for offset in range(0, size, block):
-            length = min(block, size - offset)
-            if ctypes.string_at(h_pinned.value + offset, length) != expected[:length]:
-                raise RuntimeError(f"{label} data mismatch in block at byte {offset}")
-
-    def readback(ptr, size, byte, label):
-        # A stale or skipped readback cannot pass on a previously correct buffer.
-        ctypes.memset(h_pinned, byte ^ 0xff, size)
-        chk(cuda.cuMemcpyDtoH_v2(h_pinned, ptr, ctypes.c_size_t(size)), "validation readback")
-        chk(cuda.cuCtxSynchronize(), "validation sync")
-        check_host(size, byte, label)
-
-    try:
-        chk(cuda.cuMemAlloc_v2(ctypes.byref(d_a), ctypes.c_size_t(d2d_bytes)), "alloc d_a")
-        chk(cuda.cuMemAlloc_v2(ctypes.byref(d_b), ctypes.c_size_t(d2d_bytes)), "alloc d_b")
-        chk(cuda.cuMemAllocHost_v2(ctypes.byref(h_pinned), ctypes.c_size_t(pcie_bytes)), "alloc host")
-        # Distinct source patterns in each half catch wrong-region copies.
-        fill_device(d_a, pcie_bytes, 0xa5)
-        fill_device(ctypes.c_uint64(d_a.value + pcie_bytes),
-                    d2d_bytes - pcie_bytes, 0x5a)
-
-        # D2D (read + write = 2 * d2d_bytes of HBM traffic)
-        for _ in range(3):
-            chk(cuda.cuMemcpyDtoD_v2(d_b, d_a, ctypes.c_size_t(d2d_bytes)), "d2d warmup")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        # Poison after warmup so a timed no-op cannot pass using warmup data.
-        fill_device(d_b, d2d_bytes, 0xcc)
-        iters_d2d = 20
-        t0 = time.perf_counter()
-        for _ in range(iters_d2d):
-            chk(cuda.cuMemcpyDtoD_v2(d_b, d_a, ctypes.c_size_t(d2d_bytes)), "d2d")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        dt_d2d = max((time.perf_counter() - t0) / iters_d2d, 1e-12)
-        d2d_gbps = (2.0 * d2d_bytes) / dt_d2d / 1e9
-        readback(d_b, pcie_bytes, 0xa5, "D2D")
-        readback(ctypes.c_uint64(d_b.value + pcie_bytes),
-                 d2d_bytes - pcie_bytes, 0x5a, "D2D")
-
-        # H2D
-        ctypes.memset(h_pinned, 0x39, pcie_bytes)
-        for _ in range(2):
-            chk(cuda.cuMemcpyHtoD_v2(d_a, h_pinned, ctypes.c_size_t(pcie_bytes)), "h2d warmup")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        fill_device(d_a, pcie_bytes, 0xcc)
-        iters_pcie = 10
-        t0 = time.perf_counter()
-        for _ in range(iters_pcie):
-            chk(cuda.cuMemcpyHtoD_v2(d_a, h_pinned, ctypes.c_size_t(pcie_bytes)), "h2d")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        dt_h2d = max((time.perf_counter() - t0) / iters_pcie, 1e-12)
-        h2d_gbps = pcie_bytes / dt_h2d / 1e9
-        readback(d_a, pcie_bytes, 0x39, "H2D")
-
-        # D2H
-        fill_device(d_a, pcie_bytes, 0x6d)
-        for _ in range(2):
-            chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, ctypes.c_size_t(pcie_bytes)), "d2h warmup")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        ctypes.memset(h_pinned, 0x92, pcie_bytes)
-        t0 = time.perf_counter()
-        for _ in range(iters_pcie):
-            chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, ctypes.c_size_t(pcie_bytes)), "d2h")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        dt_d2h = max((time.perf_counter() - t0) / iters_pcie, 1e-12)
-        d2h_gbps = pcie_bytes / dt_d2h / 1e9
-        check_host(pcie_bytes, 0x6d, "D2H")
-    finally:
-        if h_pinned.value:
-            cuda.cuMemFreeHost(h_pinned)
-        if d_b.value:
-            cuda.cuMemFree_v2(d_b)
-        if d_a.value:
-            cuda.cuMemFree_v2(d_a)
-    return {
-        "hbm_d2d_gbps": round(d2d_gbps, 2),
-        "pcie_h2d_gbps": round(h2d_gbps, 2),
-        "pcie_d2h_gbps": round(d2h_gbps, 2),
-    }
+    elapsed_ms = start.elapsed_time(end)
+    if not math.isfinite(elapsed_ms) or elapsed_ms <= 0:
+        raise ValueError(f"invalid CUDA event interval: {elapsed_ms} ms for {iters} iterations")
+    return elapsed_ms / 1000.0 / iters
 
 
 def bench_pytorch() -> dict:
+    import torch
+
     dev = torch.device("cuda:0")
     torch.manual_seed(42)
 
@@ -290,6 +169,30 @@ def bench_pytorch() -> dict:
     }
 
 
+def parse_llama_bench(rows) -> dict:
+    expected = {(512, 0): "llama_pp512_tps", (0, 128): "llama_tg128_tps"}
+    results = {}
+    if not isinstance(rows, list):
+        raise ValueError("llama-bench results must be a JSON array")
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid llama-bench result")
+        prompt, generation = row.get("n_prompt"), row.get("n_gen")
+        if type(prompt) is not int or type(generation) is not int:
+            raise ValueError("llama-bench token counts must be integers")
+        key = expected.get((prompt, generation))
+        if key is None:
+            continue
+        rate = row.get("avg_ts")
+        if key in results or type(rate) not in (float, int) or not math.isfinite(rate) or rate <= 0:
+            raise ValueError(f"invalid or duplicate llama-bench result for {key}")
+        results[key] = round(rate, 2)
+    missing = [metric for metric in expected.values() if metric not in results]
+    if missing:
+        raise ValueError(f"llama-bench missing requested results: {', '.join(missing)}")
+    return results
+
+
 def bench_llama_cpp() -> dict:
     bin_path, model_path, ld = resolve_llama_paths()
     if not bin_path.is_file() or not model_path.is_file():
@@ -299,21 +202,24 @@ def bench_llama_cpp() -> dict:
         return {"llama_skipped": f"missing {missing}"}
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = ld + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-    cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
+    cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json", "--verbose"]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed rc={proc.returncode}: {proc.stderr[-500:]}")
-    rows = json.loads(proc.stdout)
-    res = {}
-    for row in rows:
-        if row.get("n_prompt", 0) > 0 and row.get("n_gen", 0) == 0:
-            res["llama_pp512_tps"] = round(float(row["avg_ts"]), 2)
-        elif row.get("n_gen", 0) > 0 and row.get("n_prompt", 0) == 0:
-            res["llama_tg128_tps"] = round(float(row["avg_ts"]), 2)
-    return res
+    try:
+        results = parse_llama_bench(json.loads(proc.stdout))
+    except ValueError as err:
+        raise RuntimeError(str(err)) from err
+    if not has_cuda_model_offload(proc.stderr):
+        raise RuntimeError("llama-bench did not report CUDA model offload")
+    return results
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--queued-transfers", action="store_true",
+                        help="also time pinned copies queued on a private CUDA stream")
+    args = parser.parse_args(argv)
     if torch is None:
         print(json.dumps({"passed": False, "error": "PyTorch is not installed"}))
         return 1
@@ -330,8 +236,12 @@ def main() -> int:
         "device_name": name,
         "torch_version": torch.__version__,
     }
-    res.update(bench_pcie_and_d2d())
-    res.update(bench_pytorch())
+    res.update(bench_pcie_and_d2d(include_queued=args.queued_transfers))
+    try:
+        res.update(bench_pytorch())
+    except ValueError as exc:
+        print(json.dumps({**res, "passed": False, "error": str(exc)}))
+        return 1
     res.update(bench_llama_cpp())
     print(json.dumps(res))
     return 0

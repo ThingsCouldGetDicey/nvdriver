@@ -24,6 +24,7 @@ pub const PTE_VALID_TRUE: u64 = 1 << 0;
 pub const PTE_APERTURE_VIDEO_MEMORY: u64 = 0 << 1;
 pub const PTE_APERTURE_PEER_MEMORY: u64 = 1 << 1;
 pub const PTE_APERTURE_SYSTEM_COHERENT_MEMORY: u64 = 2 << 1;
+pub const PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY: u64 = 3 << 1;
 pub const PTE_VOL_TRUE: u64 = 1 << 3;
 pub const PTE_PRIVILEGE_TRUE: u64 = 1 << 5;
 pub const PTE_READ_ONLY_TRUE: u64 = 1 << 6;
@@ -152,6 +153,36 @@ pub const fn make_pte_4k(phys: u64, is_video: bool, prot: Protection, cached: bo
     make_pte_4k_kind(phys, is_video, prot, cached, PTE_KIND_PITCH)
 }
 
+/// Exact `make_pte_pascal` (`dev_mmu.h:609`) for `NV_MMU_VER2_PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY`
+/// (`aperture = 3`), used when mapping peer PCIe BAR1 MMIO windows where coherent snooping never
+/// receives a completion on Ampere/Ada/Blackwell (#522).
+#[inline]
+pub const fn make_pte_sys_non_coherent_4k_kind(
+    phys: u64,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> u64 {
+    let vol = if cached { 0 } else { PTE_VOL_TRUE };
+    let ro = match prot {
+        Protection::ReadOnly => PTE_READ_ONLY_TRUE,
+        Protection::ReadWrite | Protection::ReadWriteAtomic => 0,
+    };
+    let atomic_disable = match prot {
+        Protection::ReadWriteAtomic => 0,
+        Protection::ReadOnly | Protection::ReadWrite => PTE_ATOMIC_DISABLE_TRUE,
+    };
+    // NV_MMU_VER2_PTE_ADDRESS_SYS 53:8 (46 bits, dev_mmu.h:628)
+    let addr_bits = ((phys >> 12) & 0x0000_3fff_ffff_ffff) << 8;
+    PTE_VALID_TRUE
+        | PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY
+        | vol
+        | ro
+        | atomic_disable
+        | addr_bits
+        | ((kind & 0xff) << 56)
+}
+
 /// Exact `make_pte_pascal` (`uvm_pascal_mmu.c:244-311`, `gv100/dev_mmu.h:604-642`) for
 /// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` (`aperture = 1`) with 3-bit `peer_id` in bits `35:33`
 /// (`NV_MMU_VER2_PTE_ADDRESS_VID_PEER`) and remote VRAM address in bits `32:8`.
@@ -189,6 +220,19 @@ pub const fn make_pte_peer_4k_kind(
 #[inline]
 pub const fn make_sked_reflected_pte() -> u64 {
     PTE_VALID_TRUE | (PTE_KIND_SMSKED_MESSAGE << 56)
+}
+
+/// The 4 KiB PTE of page `page` (0..512) of the 2 MiB window that the 2 MiB PTE `pte_2m` maps: the same
+/// aperture, volatile, read-only, atomic, privilege, peer and kind bits, the address advanced by `page` pages.
+/// Stock builds 2 MiB and 4 KiB PTEs with the same `tree->hal->make_pte` (580.178.04 uvm_va_block.c:6576 in
+/// `block_gpu_pte_write_2m`, :6208 in `block_gpu_pte_write_4k`), `make_pte_pascal` (uvm_pascal_mmu.c:244-311),
+/// whose address field holds `phys >> 12` from bit 8 for every aperture (`ADDRESS_SYS` 53:8, `ADDRESS_VID` 32:8).
+/// A 2 MiB-aligned address leaves bits 16:8 zero, so OR-ing the page index in equals `make_pte` of
+/// `phys + page * 4 KiB`: the PTE a split writes for a page it leaves unchanged
+/// (`block_gpu_pte_big_split_write_4k`, uvm_va_block.c:6238).
+#[inline]
+pub const fn split_2m_pte(pte_2m: u64, page: usize) -> u64 {
+    pte_2m | ((page as u64 & 0x1ff) << 8)
 }
 
 /// Exact `make_sparse_pte_pascal`: `VALID_FALSE | VOL_TRUE`.
