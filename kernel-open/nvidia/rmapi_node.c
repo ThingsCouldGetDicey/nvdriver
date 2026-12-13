@@ -10095,11 +10095,15 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         return 0;
     }
 #endif
-    for (u64 index = mapping.page_index; index < mapping.page_index + pages; index++) {
-        /* On failure the caller removes the area and with it the pages inserted so far. */
-        if (vm_insert_page(vma, address, alloc->pages[index]))
-            return -EAGAIN;
-        address += PAGE_SIZE;
+    {
+        u64 index;
+
+        for (index = mapping.page_index; index < mapping.page_index + pages; index++) {
+            /* On failure the caller removes the area and with it the pages inserted so far. */
+            if (vm_insert_page(vma, address, alloc->pages[index]))
+                return -EAGAIN;
+            address += PAGE_SIZE;
+        }
     }
     return 0;
 }
