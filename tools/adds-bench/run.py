@@ -60,24 +60,50 @@ def analyse(raw, rounds, waiters):
             "note": "Within-run descriptive percentiles; correlated waiters are not independent trials."}
 
 
-def run_child(cmd, **kwargs):
-    """On catchable termination, subprocess.run kills and reaps its child."""
+def run_child(cmd, *, timeout, check=False, **kwargs):
+    """Retain the direct child before propagating catchable cancellation."""
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     previous = {sig: signal.getsignal(sig) for sig in signals}
+    cancelled = None
+    child = None
 
     def interrupted(signum, _frame):
-        # Do not let another catchable termination interrupt child cleanup.
-        for sig in signals:
-            signal.signal(sig, signal.SIG_IGN)
-        raise InterruptedError(f"benchmark interrupted by signal {signum}")
+        nonlocal cancelled
+        # Never raise inside Popen: the child may exist without a handle.
+        if cancelled is None:
+            cancelled = signum
 
     try:
         for sig in signals:
             signal.signal(sig, interrupted)
-        return subprocess.run(cmd, **kwargs)
+        if cancelled is not None:
+            raise InterruptedError(f"benchmark interrupted by signal {cancelled}")
+        child = subprocess.Popen(cmd, **kwargs)
+        deadline = time.monotonic() + timeout
+        while cancelled is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            try:
+                child.wait(timeout=min(remaining, 0.1))
+                break
+            except subprocess.TimeoutExpired:
+                pass
+        if cancelled is not None:
+            raise InterruptedError(f"benchmark interrupted by signal {cancelled}")
+        result = subprocess.CompletedProcess(cmd, child.returncode)
+        if check:
+            result.check_returncode()
+        return result
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+        try:
+            if child is not None:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 def main():

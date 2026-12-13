@@ -48,6 +48,39 @@ class Tests(unittest.TestCase):
                         # Only check the known child PID; do not kill by name.
                         self.assertFalse(Path(f"/proc/{child_pid}").exists())
 
+    def test_cancel_during_popen_retains_and_reaps_child(self):
+        real_popen = subprocess.Popen
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signum=signum):
+                children = []
+                def launch(*args, **kwargs):
+                    child = real_popen(*args, **kwargs)
+                    children.append(child)
+                    os.kill(os.getpid(), signum)
+                    return child
+                previous = signal.getsignal(signum)
+                try:
+                    with patch("run.subprocess.Popen", side_effect=launch):
+                        with self.assertRaises(InterruptedError):
+                            run.run_child([sys.executable, "-c", "import time; time.sleep(60)"],
+                                          timeout=5, check=True)
+                    self.assertEqual(len(children), 1)
+                    self.assertIsNotNone(children[0].returncode)
+                    self.assertEqual(signal.getsignal(signum), previous)
+                finally:
+                    for child in children:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait()
+
+    def test_supervised_child_timeout_and_exit(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run.run_child([sys.executable, "-c", "import time; time.sleep(60)"], timeout=.05)
+        result = run.run_child([sys.executable, "-c", "raise SystemExit(7)"], timeout=5)
+        self.assertEqual(result.returncode, 7)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run.run_child([sys.executable, "-c", "raise SystemExit(7)"], timeout=5, check=True)
+
     def test_complete(self):
         s=analyse(RAW,2,2)
         self.assertEqual(s["completion_interval_ns"],{"p50":15,"p95":30,"p99":30})
