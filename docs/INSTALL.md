@@ -165,7 +165,7 @@ of target binding. The namespace launcher does not transfer ownership.
 Shared stock device-node
 aliases are not published by default in this mode (`PUBLISH_CHAR_ALIASES=0`),
 but nvdriver node permissions are still configured. Permission-only udev
-rules must reload successfully before teardown; stale rules are not accepted. A refused reload restores the prior managed file (or removes the newly created file) and reports any rollback failure. Module loading and exact-target verification share the same literal whitespace-separated arguments. An explicit
+rules must reload successfully before teardown; stale rules are not accepted. A refused reload restores the prior managed file (or removes the newly created file) and reports any rollback failure. Module loading and exact-target verification share the same literal whitespace-separated arguments; the last explicit single-BDF assignment is checked, including double-quoted values. An explicit
 `PUBLISH_CHAR_ALIASES=1` retains the legacy alias behavior if appropriate.
 The installer does not stop stock persistence or detach unrelated standard
 NVIDIA device-node mounts in this mode. It can still reload the nvdriver
@@ -406,4 +406,4 @@ If you installed `nvdriver` via `configuration.nix`:
    sudo reboot
    ```
 
-The installer preserves administrator udev symlinks (including `/dev/null` masks) and refuses to replace them. Cooperating invocations serialize on the existing policy-directory inode. Early permission-only adoption retains the prior file until old nvdriver removal is confirmed; ordinary failure or INT/TERM before that point restores it if the new policy is still the expected file. An external edit is preserved and the snapshot retained for explicit recovery. SIGKILL/power loss is not a transactional rollback guarantee.
+The installer preserves administrator udev symlinks (including `/dev/null` masks) and refuses to replace them. Cooperating invocations serialize on the existing policy-directory inode. Early permission-only adoption retains the prior file until old nvdriver removal is confirmed; ordinary failure or INT/TERM before that point restores it if the new policy is still the expected file. Rollback moves the displaced entry into a private snapshot before checking it, and restores with a no-clobber link. A replacement detected before or during rollback is preserved at the live path when possible, otherwise in the reported snapshot for explicit recovery. A non-cooperating administrator can still change the live path; the directory lock does not serialize arbitrary external writers, and rollback may briefly leave the path absent. SIGKILL/power loss is not a transactional rollback guarantee.

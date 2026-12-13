@@ -151,6 +151,48 @@ exit 1
             self.assertEqual(self.run_policy(code,rules),['refused','external policy'])
             self.assertEqual(next(p for p in Path(t).iterdir() if p.name.startswith('.nvdriver-policy.')).joinpath('prior').read_text(),'prior aliases\n')
 
+    def test_rollback_preserves_replacement_at_displacement(self):
+        for had_prior in (False, True):
+            for recreate in (False, True):
+                with self.subTest(had_prior=had_prior, recreate=recreate), tempfile.TemporaryDirectory() as t:
+                    rules = Path(t) / "rules"
+                    if had_prior:
+                        rules.write_text("prior policy\n")
+                    code = """sudo() {
+    if [ "$1" = udevadm ]; then return 0; fi
+    if [ "$1" = mv ] && [[ "${!#}" == */displaced ]]; then
+        printf 'external replacement\n' > "$NVDRIVER_UDEV_RULES.new"
+        command mv -T -- "$NVDRIVER_UDEV_RULES.new" "$NVDRIVER_UDEV_RULES"
+        command "$@" || return $?
+        if [ "$recreate" = 1 ]; then printf 'later writer\n' > "$NVDRIVER_UDEV_RULES"; fi
+        return 0
+    fi
+    command "$@"
+}
+recreate="$2"
+nvdriver_configure_udev 0 "$1" retain
+if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
+"""
+                    self.assertEqual(self.run_policy(code, rules, int(recreate)), ["refused"])
+                    backup = next(Path(t).glob(".nvdriver-policy.*"))
+                    self.assertEqual((backup / "displaced").read_text(), "external replacement\n")
+                    self.assertEqual(rules.read_text(), "later writer\n" if recreate else "external replacement\n")
+                    if had_prior:
+                        self.assertEqual((backup / "prior").read_text(), "prior policy\n")
+
+    def test_effective_pci_target_matches_final_parameter(self):
+        code = 'nvdriver_parse_modprobe_args "$1"; printf "<%s>\\n" "$(nvdriver_effective_pci_target "${nvdriver_modprobe_args[@]}")"'
+        for args, target in [
+            ('pci_target=0000:01:00.0 pci_target=0000:02:00.0', '0000:02:00.0'),
+            ('pci_target=*\npci_target="0000:02:00.0"', '0000:02:00.0'),
+            ('pci_target=0000:01:00.0 pci-target=*', '*'),
+            ('runtime_engines=1', '*'),
+            ('pci_target=', ''),
+            ('pci_target="0000:01:00.0,0000:02:00.0"', '0000:01:00.0,0000:02:00.0'),
+        ]:
+            with self.subTest(args=args):
+                self.assertEqual(self.run_policy(code, args), [f"<{target}>"])
+
     def test_policy_directory_lock_serializes_cooperating_writers(self):
         with tempfile.TemporaryDirectory() as t:
             code='nvdriver_lock_udev "$1"; if (exec {fd}<"$1"; flock -n "$fd"); then echo unlocked; else echo busy; fi'
@@ -187,9 +229,8 @@ exit 1
         self.assertLess(source.index('nvdriver_guard_live_persistence '), source.index('nvdriver_configure_udev 0 '))
         self.assertLess(source.index('nvdriver_configure_udev 0 '), source.index('echo "== unload =="'))
         self.assertLess(source.index('trap - EXIT INT TERM'), source.index('nvdriver_finish_udev commit'))
-        self.assertIn('for arg in "'+chr(36)+'{nvdriver_modprobe_args[@]}"; do', source)
+        self.assertIn('nvdriver_effective_pci_target "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)
         self.assertIn('sudo modprobe nvidia_rs "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)
-        self.assertIn('target='+chr(36)+'{arg#pci_target=}', source)
         self.assertLess(source.index('nvdriver_verify_target /sys/bus/pci'), source.index('echo "nvdriver installed and verified."'))
 
     def test_no_action_for_missing_or_non_mounts(self):

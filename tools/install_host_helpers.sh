@@ -115,7 +115,7 @@ nvdriver_lock_udev() {
 }
 
 nvdriver_finish_udev() {
-  local action="$1" current
+  local action="$1" current displaced
   [ -n "${NVDRIVER_UDEV_BACKUP:-}" ] || return 0
   if [ "$action" = rollback ]; then
     # The staged file still exists if publication did not occur. Preserve
@@ -124,16 +124,45 @@ nvdriver_finish_udev() {
       echo "ABORT: policy was not published; retained $NVDRIVER_UDEV_BACKUP" >&2
       return 1
     fi
-    current=$(sudo sha256sum -- "$NVDRIVER_UDEV_RULES") || return 1
-    if [ "$(printf %s "$current" | cut -d " " -f 1)" != "$NVDRIVER_UDEV_NEXT_SHA" ] || sudo test -L "$NVDRIVER_UDEV_RULES"; then
-      echo "ABORT: policy changed outside this transition; retained $NVDRIVER_UDEV_BACKUP" >&2
+    displaced="$NVDRIVER_UDEV_BACKUP/displaced"
+    # Preserve the actual directory entry we remove. A non-cooperating
+    # administrator can replace the file after the first digest check.
+    # Never overwrite a newly published entry when restoring either file.
+    if ! sudo test -e "$displaced" && ! sudo test -L "$displaced"; then
+      if sudo test -L "$NVDRIVER_UDEV_RULES" || ! sudo test -f "$NVDRIVER_UDEV_RULES"; then
+        echo "ABORT: policy changed outside this transition; retained $NVDRIVER_UDEV_BACKUP" >&2
+        return 1
+      fi
+      current=$(sudo sha256sum -- "$NVDRIVER_UDEV_RULES") || return 1
+      if [ "$(printf %s "$current" | cut -d " " -f 1)" != "$NVDRIVER_UDEV_NEXT_SHA" ]; then
+        echo "ABORT: policy changed outside this transition; retained $NVDRIVER_UDEV_BACKUP" >&2
+        return 1
+      fi
+      # Both paths reside on the same filesystem; the destination is private.
+      sudo mv -T -- "$NVDRIVER_UDEV_RULES" "$displaced" || return 1
+    fi
+    if sudo test -L "$displaced" || ! sudo test -f "$displaced" ||
+       ! current=$(sudo sha256sum -- "$displaced") ||
+       [ "$(printf %s "$current" | cut -d " " -f 1)" != "$NVDRIVER_UDEV_NEXT_SHA" ]; then
+      # Link is a no-clobber filesystem operation. Preserve the displaced
+      # entry even if another writer already recreated the live name.
+      sudo ln -P -T -- "$displaced" "$NVDRIVER_UDEV_RULES" ||
+        echo "WARN: could not restore displaced policy; recover it from $displaced" >&2
+      sudo udevadm control --reload-rules || true
+      echo "ABORT: displaced policy was not ours; retained $NVDRIVER_UDEV_BACKUP" >&2
       return 1
     fi
     if [ "$NVDRIVER_UDEV_HAD_PRIOR" = 1 ]; then
-      sudo mv -T -- "$NVDRIVER_UDEV_BACKUP/prior" "$NVDRIVER_UDEV_RULES" || return 1
-    else
-      sudo rm -- "$NVDRIVER_UDEV_RULES" || return 1
+      sudo ln -P -T -- "$NVDRIVER_UDEV_BACKUP/prior" "$NVDRIVER_UDEV_RULES" || {
+        echo "ABORT: live policy recreated during rollback; retained $NVDRIVER_UDEV_BACKUP" >&2
+        return 1
+      }
+      sudo rm -- "$NVDRIVER_UDEV_BACKUP/prior" || return 1
+    elif sudo test -e "$NVDRIVER_UDEV_RULES" || sudo test -L "$NVDRIVER_UDEV_RULES"; then
+      echo "ABORT: live policy recreated during rollback; retained $NVDRIVER_UDEV_BACKUP" >&2
+      return 1
     fi
+    sudo rm -- "$displaced" || return 1
     sudo udevadm control --reload-rules || echo "WARN: restored policy reload failed; verify daemon adoption." >&2
   elif [ "$action" = commit ]; then
     if [ "$NVDRIVER_UDEV_HAD_PRIOR" = 1 ]; then
@@ -198,6 +227,22 @@ nvdriver_parse_modprobe_args() {
   local normalized
   normalized=$(printf %s "$1" | tr '\n' ' ') || return 1
   IFS=$' \t\n' read -r -a nvdriver_modprobe_args <<< "$normalized"
+}
+
+# Kernel module parameters are processed in order: the last assignment wins.
+# Normalize a matching pair of double quotes without evaluating shell syntax.
+nvdriver_effective_pci_target() {
+  local arg target="*"
+  for arg in "$@"; do
+    case "$arg" in
+      pci_target=*|pci-target=*) target=${arg#*=} ;;
+    esac
+  done
+  if [[ "$target" == \"*\" ]]; then
+    target=${target#\"}
+    target=${target%\"}
+  fi
+  printf '%s' "$target"
 }
 
 # Read-only ownership check, not a transfer of PCI ownership.

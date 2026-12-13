@@ -458,19 +458,13 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
 # Only report successful binding when the explicit single-device target
 # really belongs to nvdriver. Existing wildcard/legacy modes are unchanged.
 if [ "$UNLOAD_STOCK" = "0" ]; then
-  for arg in "${nvdriver_modprobe_args[@]}"; do
-    case "$arg" in
-      pci_target=*)
-        target=${arg#pci_target=}
-        if [[ "$target" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-1][0-9a-fA-F]\.[0-7]$ ]]; then
-          nvdriver_verify_target /sys/bus/pci "$target" || {
-            echo "ABORT: selected PCI device $target is not bound to nvidia_rs; module identity alone is not GPU verification." >&2
-            exit 1
-          }
-        fi
-        ;;
-    esac
-  done
+  target=$(nvdriver_effective_pci_target "${nvdriver_modprobe_args[@]}")
+  if [[ "$target" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-1][0-9a-fA-F]\.[0-7]$ ]]; then
+    nvdriver_verify_target /sys/bus/pci "$target" || {
+      echo "ABORT: selected PCI device $target is not bound to nvidia_rs; module identity alone is not GPU verification." >&2
+      exit 1
+    }
+  fi
 fi
 echo "nvdriver installed and verified."
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
