@@ -118,10 +118,12 @@ nvdriver_finish_udev() {
   local action="$1" current displaced
   [ -n "${NVDRIVER_UDEV_BACKUP:-}" ] || return 0
   if [ "$action" = rollback ]; then
-    # The staged file still exists if publication did not occur. Preserve
-    # the snapshot and leave the original or externally edited policy alone.
-    if sudo test -e "$NVDRIVER_UDEV_BACKUP/next"; then
-      echo "ABORT: policy was not published; retained $NVDRIVER_UDEV_BACKUP" >&2
+    # The staged inode remains linked in the private directory. It lets
+    # the EXIT trap recognize publication even before the flag is assigned.
+    if [ "$NVDRIVER_UDEV_PUBLISHED" = 0 ] &&
+       { sudo test -L "$NVDRIVER_UDEV_RULES" ||
+         ! sudo test "$NVDRIVER_UDEV_RULES" -ef "$NVDRIVER_UDEV_BACKUP/next"; }; then
+      nvdriver_restore_unpublished
       return 1
     fi
     displaced="$NVDRIVER_UDEV_BACKUP/displaced"
@@ -129,7 +131,8 @@ nvdriver_finish_udev() {
     # administrator can replace the file after the first digest check.
     # Never overwrite a newly published entry when restoring either file.
     if ! sudo test -e "$displaced" && ! sudo test -L "$displaced"; then
-      if sudo test -L "$NVDRIVER_UDEV_RULES" || ! sudo test -f "$NVDRIVER_UDEV_RULES"; then
+      if sudo test -L "$NVDRIVER_UDEV_RULES" || ! sudo test -f "$NVDRIVER_UDEV_RULES" ||
+         ! sudo test "$NVDRIVER_UDEV_RULES" -ef "$NVDRIVER_UDEV_BACKUP/next"; then
         echo "ABORT: policy changed outside this transition; retained $NVDRIVER_UDEV_BACKUP" >&2
         return 1
       fi
@@ -142,6 +145,7 @@ nvdriver_finish_udev() {
       sudo mv -T -- "$NVDRIVER_UDEV_RULES" "$displaced" || return 1
     fi
     if sudo test -L "$displaced" || ! sudo test -f "$displaced" ||
+       ! sudo test "$displaced" -ef "$NVDRIVER_UDEV_BACKUP/next" ||
        ! current=$(sudo sha256sum -- "$displaced") ||
        [ "$(printf %s "$current" | cut -d " " -f 1)" != "$NVDRIVER_UDEV_NEXT_SHA" ]; then
       # Link is a no-clobber filesystem operation. Preserve the displaced
@@ -153,11 +157,11 @@ nvdriver_finish_udev() {
       return 1
     fi
     if [ "$NVDRIVER_UDEV_HAD_PRIOR" = 1 ]; then
-      sudo ln -P -T -- "$NVDRIVER_UDEV_BACKUP/prior" "$NVDRIVER_UDEV_RULES" || {
+      sudo ln -P -T -- "$NVDRIVER_UDEV_BACKUP/publication-prior" "$NVDRIVER_UDEV_RULES" || {
         echo "ABORT: live policy recreated during rollback; retained $NVDRIVER_UDEV_BACKUP" >&2
         return 1
       }
-      sudo rm -- "$NVDRIVER_UDEV_BACKUP/prior" || return 1
+      sudo rm -- "$NVDRIVER_UDEV_BACKUP/prior" "$NVDRIVER_UDEV_BACKUP/publication-prior" || return 1
     elif sudo test -e "$NVDRIVER_UDEV_RULES" || sudo test -L "$NVDRIVER_UDEV_RULES"; then
       echo "ABORT: live policy recreated during rollback; retained $NVDRIVER_UDEV_BACKUP" >&2
       return 1
@@ -166,17 +170,35 @@ nvdriver_finish_udev() {
     sudo udevadm control --reload-rules || echo "WARN: restored policy reload failed; verify daemon adoption." >&2
   elif [ "$action" = commit ]; then
     if [ "$NVDRIVER_UDEV_HAD_PRIOR" = 1 ]; then
-      sudo rm -- "$NVDRIVER_UDEV_BACKUP/prior" || return 1
+      sudo rm -- "$NVDRIVER_UDEV_BACKUP/prior" "$NVDRIVER_UDEV_BACKUP/publication-prior" || return 1
     fi
   else
     return 1
   fi
+  sudo rm -- "$NVDRIVER_UDEV_BACKUP/next" || return 1
   sudo rmdir -- "$NVDRIVER_UDEV_BACKUP" || echo "WARN: retained backup $NVDRIVER_UDEV_BACKUP" >&2
   NVDRIVER_UDEV_BACKUP=
 }
 
+# Never overwrite a concurrent writer when restoring an entry displaced
+# before publication. Keep all evidence if the live name is occupied.
+nvdriver_restore_unpublished() {
+  local prior="$NVDRIVER_UDEV_BACKUP/publication-prior"
+  if sudo test -e "$prior" || sudo test -L "$prior"; then
+    if sudo test "$prior" -ef "$NVDRIVER_UDEV_RULES" &&
+       ! sudo test -L "$prior" && ! sudo test -L "$NVDRIVER_UDEV_RULES"; then
+      :
+    elif ! sudo ln -P -T -- "$prior" "$NVDRIVER_UDEV_RULES"; then
+      echo "WARN: cannot restore displaced policy without overwriting; recover from $prior" >&2
+    fi
+    sudo udevadm control --reload-rules || true
+  fi
+  echo "ABORT: policy publication incomplete; retained $NVDRIVER_UDEV_BACKUP" >&2
+  NVDRIVER_UDEV_BACKUP=
+}
+
 nvdriver_configure_udev() {
-  local aliases="$1" rules="$2" retain="${3:-commit}" backup had_prior=0 digest
+  local aliases="$1" rules="$2" retain="${3:-commit}" backup had_prior=0 digest prior_identity current_identity
   # Respect administrator masks and custom symlinks. Never activate rules
   # by replacing a symlink (including /dev/null) with a regular file.
   if sudo test -L "$rules"; then
@@ -186,7 +208,10 @@ nvdriver_configure_udev() {
   [ -z "${NVDRIVER_UDEV_BACKUP:-}" ] || return 1
   backup=$(sudo mktemp -d -- "$(dirname -- "$rules")/.nvdriver-policy.XXXXXXXX") || return 1
   if sudo test -e "$rules"; then
-    if ! sudo cp -a -- "$rules" "$backup/prior"; then
+    if ! sudo test -f "$rules" || sudo test -L "$rules" ||
+       ! prior_identity=$(sudo stat -c '%d:%i:%f:%u:%g:%s:%y' -- "$rules") ||
+       ! sudo cp -a -- "$rules" "$backup/prior" ||
+       sudo test -L "$backup/prior" || ! sudo test -f "$backup/prior"; then
       echo "ABORT: could not preserve prior udev policy; retained $backup" >&2
       return 1
     fi
@@ -198,16 +223,33 @@ nvdriver_configure_udev() {
     return 1
   fi
   digest=$(sudo sha256sum -- "$backup/next") || return 1
-  # Arm rollback before the atomic rename. A signal delivered after mv
-  # returns must see the complete metadata, with the guard assigned last.
+  # Arm rollback before moving the live entry or linking the staged inode.
+  # A signal immediately after either operation sees complete metadata.
   NVDRIVER_UDEV_RULES="$rules"
   NVDRIVER_UDEV_HAD_PRIOR="$had_prior"
   NVDRIVER_UDEV_NEXT_SHA=$(printf %s "$digest" | cut -d " " -f 1)
+  NVDRIVER_UDEV_PUBLISHED=0
   NVDRIVER_UDEV_BACKUP="$backup"
-  if sudo test -L "$rules" || ! sudo mv -T -- "$backup/next" "$rules"; then
-    echo "ABORT: udev policy publication failed; retained $backup" >&2
+  if [ "$had_prior" = 1 ]; then
+    # Move the actual entry to a private name, not merely a stale copy.
+    # Validate after displacement, including type, inode and contents.
+    if ! sudo mv -T -- "$rules" "$backup/publication-prior" ||
+       sudo test -L "$backup/publication-prior" ||
+       ! sudo test -f "$backup/publication-prior" ||
+       ! current_identity=$(sudo stat -c '%d:%i:%f:%u:%g:%s:%y' -- "$backup/publication-prior") ||
+       [ "$current_identity" != "$prior_identity" ] ||
+       ! sudo cmp -s -- "$backup/prior" "$backup/publication-prior"; then
+      nvdriver_restore_unpublished
+      return 1
+    fi
+  fi
+  # link(2) fails if any entry appeared at the live name, including a mask.
+  # Retain next as an inode witness until commit or completed rollback.
+  if ! sudo ln -P -T -- "$backup/next" "$rules"; then
+    nvdriver_restore_unpublished
     return 1
   fi
+  NVDRIVER_UDEV_PUBLISHED=1
   if ! sudo udevadm control --reload-rules; then
     if [ "$aliases" = "0" ]; then
       nvdriver_finish_udev rollback || echo "ABORT: rollback failed; inspect retained $backup" >&2

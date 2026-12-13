@@ -112,6 +112,50 @@ stat() {
             self.assertEqual(self.run_policy(code,rules),['refused','refused'])
             self.assertTrue(rules.is_symlink());self.assertEqual(os.readlink(rules),'/dev/null')
 
+    def test_publication_preserves_intervening_masks(self):
+        for existed, stage in ((True, "move"), (True, "link"), (False, "link")):
+            with self.subTest(existed=existed, stage=stage), tempfile.TemporaryDirectory() as t:
+                rules = Path(t) / "rules"
+                if existed:
+                    rules.write_text("prior policy")
+                code = """stage="$2"
+rules="$1"
+sudo() {
+    if [ "$1" = udevadm ]; then return 0; fi
+    if { [ "$stage" = move ] && [ "$1" = mv ] && [[ "$*" == *"/publication-prior" ]]; } ||
+       { [ "$stage" = link ] && [ "$1" = ln ] && [[ "$*" == *"/next "* ]]; }; then
+        command ln -sfn /dev/null "$rules"
+    fi
+    command "$@"
+}
+if nvdriver_configure_udev 0 "$1" retain; then echo accepted; else echo refused; fi
+"""
+                self.assertEqual(self.run_policy(code, rules, stage), ["refused"])
+                self.assertTrue(rules.is_symlink())
+                self.assertEqual(os.readlink(rules), "/dev/null")
+                backup = next(Path(t).glob(".nvdriver-policy.*"))
+                if existed:
+                    self.assertEqual((backup / "prior").read_text(), "prior policy")
+                    if stage == "move":
+                        self.assertEqual(os.readlink(backup / "publication-prior"), "/dev/null")
+
+    def test_signal_after_displacement_restores_original(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules = Path(t) / "rules"
+            rules.write_text("prior policy")
+            code = """(
+trap 'nvdriver_finish_udev rollback || true; exit 0' TERM
+sudo() {
+    if [ "$1" = udevadm ]; then return 0; fi
+    command "$@" || return $?
+    if [ "$1" = mv ] && [[ "$*" == *"/publication-prior" ]]; then kill -TERM "$BASHPID"; fi
+}
+nvdriver_configure_udev 0 "$1" retain
+exit 1
+)"""
+            self.run_policy(code, rules)
+            self.assertEqual(rules.read_text(), "prior policy")
+
     def test_early_policy_rollback_after_unload_failure(self):
         with tempfile.TemporaryDirectory() as t:
             rules=Path(t)/'rules';rules.write_text('prior aliases\n')
@@ -127,13 +171,13 @@ stat() {
                 if existed:
                     rules.write_text("prior policy\n")
                 # Simulate the interrupt in the parent immediately after the
-                # atomic rename. All privileged operations are fixture-only.
+                # no-clobber link. All privileged operations are fixture-only.
                 code = """(
 trap 'nvdriver_finish_udev rollback; exit 0' TERM
 sudo() {
     if [ "$1" = udevadm ]; then return 0; fi
     command "$@" || return $?
-    if [ "$1" = mv ] && [[ "$*" == *"/next "* ]]; then kill -TERM "$BASHPID"; fi
+    if [ "$1" = ln ] && [[ "$*" == *"/next "* ]]; then kill -TERM "$BASHPID"; fi
 }
 nvdriver_configure_udev 0 "$1" retain
 exit 1
