@@ -2,6 +2,11 @@
 import contextlib
 import io
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +18,36 @@ RAW = HEADER+"0,0,100,50,2,5,1\n0,1,100,50,2,15,1\n1,0,300,90,3,20,1\n1,1,300,90
 
 
 class Tests(unittest.TestCase):
+    def test_supervised_child_termination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ready = Path(tmp) / "pid"
+            code = ("import run,sys; run.run_child([sys.executable, '-c', "
+                    "'import os,time,sys; open(sys.argv[1], \"w\").write(str(os.getpid())); "
+                    "time.sleep(60)', sys.argv[1]], timeout=65, check=True)")
+            with subprocess.Popen([sys.executable, "-B", "-c", code, str(ready)],
+                                  cwd=Path(__file__).parent,
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL) as parent:
+                child_pid = None
+                try:
+                    deadline = time.monotonic() + 5
+                    while not ready.exists() or not ready.read_text():
+                        if time.monotonic() >= deadline:
+                            self.fail("child did not start")
+                        time.sleep(.02)
+                    child_pid = int(ready.read_text())
+                    parent.send_signal(signal.SIGTERM)
+                    self.assertNotEqual(parent.wait(timeout=5), 0)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(child_pid, 0)
+                finally:
+                    if parent.poll() is None:
+                        parent.send_signal(signal.SIGTERM)
+                        parent.wait(timeout=5)
+                    if child_pid is not None:
+                        # Only check the known child PID; do not kill by name.
+                        self.assertFalse(Path(f"/proc/{child_pid}").exists())
+
     def test_complete(self):
         s=analyse(RAW,2,2)
         self.assertEqual(s["completion_interval_ns"],{"p50":15,"p95":30,"p99":30})

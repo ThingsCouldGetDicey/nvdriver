@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import statistics
+import signal
 import subprocess
 import time
 from identity import binding, normalize_bdf, reported_bdf
@@ -57,6 +58,26 @@ def analyse(raw, rounds, waiters):
             "true_wakeups": None, "gpu_idle_gaps": None, "consumer_start_latency": None,
             "correctness": "all consumer outputs verified",
             "note": "Within-run descriptive percentiles; correlated waiters are not independent trials."}
+
+
+def run_child(cmd, **kwargs):
+    """On catchable termination, subprocess.run kills and reaps its child."""
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    previous = {sig: signal.getsignal(sig) for sig in signals}
+
+    def interrupted(signum, _frame):
+        # Do not let another catchable termination interrupt child cleanup.
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+        raise InterruptedError(f"benchmark interrupted by signal {signum}")
+
+    try:
+        for sig in signals:
+            signal.signal(sig, interrupted)
+        return subprocess.run(cmd, **kwargs)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def main():
@@ -150,7 +171,7 @@ def main():
         raise SystemExit("GPU busy; no benchmark launched")
     try:
         with (a.output/"raw.csv").open("w") as raw, (a.output/"stderr.log").open("w") as err:
-            result = subprocess.run(cmd,cwd=base,stdout=raw,stderr=err,timeout=a.timeout,check=False)
+            result = run_child(cmd,cwd=base,stdout=raw,stderr=err,timeout=a.timeout,check=False)
         meta["returncode"] = result.returncode
         if result.returncode:
             raise RuntimeError("benchmark failed; inspect raw evidence")

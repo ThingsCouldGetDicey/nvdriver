@@ -32,7 +32,12 @@ CUDA_VISIBLE_DEVICES and Vulkan ICD selection must target the requested board.
 The runner refuses existing directories and a busy GPU by default. Point
 utilisation is not proof of isolation. Completed rounds are flushed to CSV
 before the next round; timeouts retain those rows as partial evidence, not
-a validated run.
+a validated run. Catchable SIGINT, SIGTERM and SIGHUP interrupt the
+runner and terminate/reap its direct benchmark child. This is not a guarantee
+of GPU quiescence, and SIGKILL, supervisor failure or a host crash cannot be
+handled by the runner. After any interruption, verify that the original
+benchmark process has exited and its GPU work has drained before retrying
+or manually switching drivers. Never use a failed capture for paired analysis.
 
 ## Metrics and limits
 - Idle waits 20 ms after the benchmark's device setup completes, immediately
