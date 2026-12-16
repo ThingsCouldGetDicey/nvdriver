@@ -9,19 +9,25 @@ Measures:
   5. Memory-bound LayerNorm+GELU block & FP16 Transformer fwd+bwd (ms/iter)
   6. llama.cpp (sm_70) LLM prompt eval (pp512) & token generation (tg128) (tok/s)
 
-Emits one JSON object on stdout with `"passed": true`.
+Emits one JSON object on stdout with `"passed": true` on success.
+Transfer bandwidth is reported only after final destination validation outside
+the timed loops; use the same script revision for comparisons.
 """
 from __future__ import annotations
 
+import argparse
 import ctypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 
+from cuda_transfer_bench import bench_pcie_and_d2d
+from llama_cpp_parity import has_cuda_model_offload
 try:
     import torch
 except ImportError:  # pragma: no cover - allows offline helper imports without torch
@@ -58,6 +64,8 @@ def resolve_llama_paths() -> tuple[Path, Path, str]:
 
 def cuda_event_bench(fn, warmup: int = 5, iters: int = 20) -> float:
     """Returns average GPU time per iteration in seconds using CUDA events."""
+    import torch
+
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
@@ -68,7 +76,10 @@ def cuda_event_bench(fn, warmup: int = 5, iters: int = 20) -> float:
         fn()
     end.record()
     torch.cuda.synchronize()
-    return max((start.elapsed_time(end) / 1000.0) / iters, 1e-12)
+    elapsed_ms = start.elapsed_time(end)
+    if not math.isfinite(elapsed_ms) or elapsed_ms <= 0:
+        raise ValueError(f"invalid CUDA event interval: {elapsed_ms} ms for {iters} iterations")
+    return elapsed_ms / 1000.0 / iters
 
 
 def _configure_libcuda(cuda: ctypes.CDLL) -> None:
@@ -263,6 +274,8 @@ def bench_pcie_and_d2d(*, d2d_bytes=512 * 1024 * 1024, pcie_bytes=256 * 1024 * 1
 
 
 def bench_pytorch() -> dict:
+    import torch
+
     dev = torch.device("cuda:0")
     torch.manual_seed(42)
 
@@ -350,6 +363,30 @@ def bench_pytorch() -> dict:
     }
 
 
+def parse_llama_bench(rows) -> dict:
+    expected = {(512, 0): "llama_pp512_tps", (0, 128): "llama_tg128_tps"}
+    results = {}
+    if not isinstance(rows, list):
+        raise ValueError("llama-bench results must be a JSON array")
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid llama-bench result")
+        prompt, generation = row.get("n_prompt"), row.get("n_gen")
+        if type(prompt) is not int or type(generation) is not int:
+            raise ValueError("llama-bench token counts must be integers")
+        key = expected.get((prompt, generation))
+        if key is None:
+            continue
+        rate = row.get("avg_ts")
+        if key in results or type(rate) not in (float, int) or not math.isfinite(rate) or rate <= 0:
+            raise ValueError(f"invalid or duplicate llama-bench result for {key}")
+        results[key] = round(rate, 2)
+    missing = [metric for metric in expected.values() if metric not in results]
+    if missing:
+        raise ValueError(f"llama-bench missing requested results: {', '.join(missing)}")
+    return results
+
+
 def bench_llama_cpp() -> dict:
     bin_path, model_path, ld = resolve_llama_paths()
     if not bin_path.is_file() or not model_path.is_file():
@@ -359,43 +396,43 @@ def bench_llama_cpp() -> dict:
         return {"llama_skipped": f"missing {missing}"}
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = ld + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-    cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
+    cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json", "--verbose"]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed rc={proc.returncode}: {proc.stderr[-500:]}")
-    rows = json.loads(proc.stdout)
-    workloads = {(512, 0): "llama_pp512_tps", (0, 128): "llama_tg128_tps"}
-    res = {}
-    for row in rows:
-        metric = workloads.get((row.get("n_prompt"), row.get("n_gen")))
-        if metric is not None:
-            res[metric] = round(float(row["avg_ts"]), 2)
-    missing_metrics = [metric for metric in workloads.values() if metric not in res]
-    if missing_metrics:
-        raise RuntimeError(f"llama-bench missing requested results: {', '.join(missing_metrics)}")
-    return res
+    try:
+        results = parse_llama_bench(json.loads(proc.stdout))
+    except ValueError as err:
+        raise RuntimeError(str(err)) from err
+    if not has_cuda_model_offload(proc.stderr):
+        raise RuntimeError("llama-bench did not report CUDA model offload")
+    return results
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--queued-transfers", action="store_true",
+                        help="also time pinned copies queued on a private CUDA stream")
+    args = parser.parse_args(argv)
     if torch is None:
         print(json.dumps({"passed": False, "error": "PyTorch is not installed"}))
         return 1
-    if torch.cuda.device_count() < 1:
-        print(json.dumps({"passed": False, "error": "no CUDA GPUs detected"}))
+    res = {}
+    try:
+        if torch.cuda.device_count() < 1:
+            raise RuntimeError("no CUDA GPUs detected")
+        name = torch.cuda.get_device_name(0)
+        _init = torch.empty(1, device="cuda:0")
+        torch.cuda.synchronize()
+        del _init
+        res.update(device_name=name, torch_version=torch.__version__)
+        res.update(bench_pcie_and_d2d(include_queued=args.queued_transfers))
+        res.update(bench_pytorch())
+        res.update(bench_llama_cpp())
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        print(json.dumps({**res, "passed": False, "error": str(exc)}))
         return 1
-    name = torch.cuda.get_device_name(0)
-    # Force CUDA primary context creation before direct libcuda calls.
-    _init = torch.empty(1, device="cuda:0")
-    torch.cuda.synchronize()
-    del _init
-    res = {
-        "passed": True,
-        "device_name": name,
-        "torch_version": torch.__version__,
-    }
-    res.update(bench_pcie_and_d2d())
-    res.update(bench_pytorch())
-    res.update(bench_llama_cpp())
+    res["passed"] = True
     print(json.dumps(res))
     return 0
 

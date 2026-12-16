@@ -102,6 +102,8 @@ class FirmwareStoreTests(unittest.TestCase):
         ], check=True)
 
     def setUp(self):
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -757,6 +759,25 @@ class FirmwareStoreTests(unittest.TestCase):
                 (source / "manifest.json").write_text(json.dumps(manifest))
                 with self.assertRaises(ValueError):
                     installer.install_archives([source], self.dest)
+                self.assertFalse(self.dest.exists())
+
+    def test_cli_rejects_non_object_manifest_and_inventory_entries(self):
+        source = self.archive("580.178.04")
+        manifest_path = source / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        for value, diagnostic in (
+            ([], "firmware manifest must be a JSON object"),
+            ({**manifest, "files": [None]}, "firmware inventory entry 1 must be a JSON object"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                manifest_path.write_text(json.dumps(value))
+                result = subprocess.run(
+                    [sys.executable, INSTALLER, "--destdir", self.dest, source],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
                 self.assertFalse(self.dest.exists())
 
     def test_duplicate_release_rejected_before_installation(self):
