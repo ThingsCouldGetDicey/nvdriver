@@ -2,7 +2,7 @@
 import contextlib
 import importlib.util
 import io
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -47,6 +47,13 @@ class ContributorMap(unittest.TestCase):
         source.write_bytes(b"changed")
         self.assertEqual(self.check(), 0)
         self.assertEqual(self.generate(), initial)
+
+    def test_markdown_is_platform_independent(self):
+        initial = self.generate()
+        # Emulate Windows path formatting without requiring a Windows filesystem.
+        with patch.object(GUIDE, "Path", PureWindowsPath):
+            self.assertEqual(self.check(), 0)
+            self.assertEqual(self.generate(), initial)
 
     def test_missing_source_and_guide(self):
         self.generate()
