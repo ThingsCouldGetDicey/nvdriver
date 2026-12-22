@@ -82,11 +82,20 @@ class ContributorMap(unittest.TestCase):
     def test_unmapped_namespace_member_and_overlap(self):
         self.generate()
         source = self.make("src/nvidia/src/gpu/new_component_manifest.rs")
+        with self.assertRaisesRegex(ValueError, "unmapped source"):
+            GUIDE.render(self.root)
         self.assertEqual(self.check(), 1)
         source.unlink()
         domain = GUIDE.DOMAINS[0]
         overlapping = (*domain[:2], (*domain[2], "src/nvidia/src/gpu/chip_arch.rs"), *domain[3:])
         with patch.object(GUIDE, "DOMAINS", (overlapping, *GUIDE.DOMAINS[1:])):
+            with self.assertRaisesRegex(ValueError, "duplicate source"):
+                GUIDE.render(self.root)
+            self.assertEqual(self.check(), 1)
+        duplicate = (*domain[:2], (*domain[2], domain[2][0]), *domain[3:])
+        with patch.object(GUIDE, "DOMAINS", (duplicate, *GUIDE.DOMAINS[1:])):
+            with self.assertRaisesRegex(ValueError, "duplicate selector"):
+                GUIDE.render(self.root)
             self.assertEqual(self.check(), 1)
 
     def test_pending_source_arrival_needs_no_refresh(self):
