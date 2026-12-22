@@ -13,6 +13,8 @@ GUIDE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GUIDE)
 
 
+# Keep discovery fixture-only: generation-docs and validate_all perform the
+# real checkout freshness check separately.
 class ContributorMap(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -99,8 +101,11 @@ class ContributorMap(unittest.TestCase):
         self.output.write_bytes(self.output.read_bytes() + b"manual edit")
         self.assertEqual(self.check(), 1)
 
-    def test_checked_in_map(self):
-        self.assertEqual(GUIDE.main(["--check"], root=ROOT), 0)
+    def test_markdown_links_match_declared_targets(self):
+        generated = self.generate().decode("utf-8")
+        self.assertIn("[`src/nvidia/src/hardware.rs`](../src/nvidia/src/hardware.rs)", generated)
+        self.assertIn("[`src/nvidia/src/gpu/chip_arch*.rs`](../src/nvidia/src/gpu)", generated)
+        self.assertIn("[`tools/verify_generation_readiness.py`](../tools)", generated)
 
 
 if __name__ == "__main__":
