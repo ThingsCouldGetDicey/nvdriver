@@ -53,6 +53,9 @@ class CorrelationTest(unittest.TestCase):
                 p.correlate(t,l)
 
     def test_invalid_claims_and_times_rejected(self):
+        for value in (10**400, float("inf"), float("nan"), -1, True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "invalid timestamp or rate"):
+                p.finite(value)
         t,l = fixture()
         t["transfer_evidence"]["phases"][0]["GBps"] = 2.
         with self.assertRaisesRegex(ValueError, "inconsistent transfer rate"):

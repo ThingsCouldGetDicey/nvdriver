@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 
 CLOCK = "time.monotonic (same host only)"
 BDF = re.compile(r"([0-9a-f]{4,8}):([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])", re.I)
@@ -23,7 +24,7 @@ def canonical_bdf(value):
 
 
 def finite(value):
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+    if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
         raise ValueError("invalid timestamp or rate")
     return float(value)
 
