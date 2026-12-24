@@ -322,6 +322,7 @@ fn failed_comparison_removes_the_test_mapping_and_reports_the_stage() {
         assert_eq!(model.trace.last().unwrap(), "r:100c80:208001");
     }
     let mut model = Model::new(0x7fff0);
+    model.fb.insert(plan.inputs.verify_page, 0x1122_3344);
     model.cache_status = Some(NvStatus(0x55));
     let mut window = primed(0x7fff0);
     assert_eq!(
@@ -329,6 +330,24 @@ fn failed_comparison_removes_the_test_mapping_and_reports_the_stage() {
         Err(Error::Cache(NvStatus(0x55)))
     );
     assert_eq!(model.translate(0), None);
+    // From saving the test word, a failed first eviction goes straight to
+    // unmapping and invalidation. No further PRAMIN or BAR2 pattern access.
+    assert_eq!(model.word(plan.inputs.verify_page), PATTERN);
+    assert_eq!(model.entry(plan.entry(0).unwrap()), SPARSE_PTE);
+    let saved = model
+        .trace
+        .iter()
+        .position(|t| t == "r:70e000:11223344")
+        .expect("saved PRAMIN word");
+    assert!(!model.trace[..saved].iter().any(|t| t.starts_with("L:")));
+    assert_eq!(
+        model.trace[saved..].join(" "),
+        concat!(
+            "r:70e000:11223344 w:70e000:abcdabcd r:70e000:abcdabcd L:31 ",
+            "f R:3f7000:0 W:3fc000:8 W:3fc004:0 f R:3f7000:0 ",
+            "ts:105 r:100c80:208001 w:100cb8:7fffa20 w:100cec:0 w:100cbc:80000005 r:100c80:208001"
+        )
+    );
     // The original leaves the window at the test page on this path, with its
     // cached base still naming the default, so selecting the default is a no-op.
     assert_eq!(model.window, 0x7fdf7);
@@ -1175,4 +1194,37 @@ fn compare_original_gp106_bar2_setup() {
     std::println!(
         "{count} GP106 cases, {complete} complete, {stopped} stopped early, {accesses} accesses"
     );
+}
+
+#[test]
+fn gv100_hidden_bar2_method_buffer_ptes_fit_inside_rm_aperture() {
+    let plan = Plan::new(v100()).expect("V100 BAR2 plan");
+    let mb_bytes = u64::from(super::super::placement::ce_fault_method_buffer_bytes(0x1ff));
+    assert_eq!(mb_bytes, 0x4000);
+    let hidden_base = plan.inputs().hidden_base;
+    let hidden_limit = plan.inputs().hidden_limit;
+    assert_eq!((hidden_base, hidden_limit), (0x0200_0000, 0x0a09_0fff));
+
+    let rm_end = plan.bar2_mapping_bytes();
+    let levels_start = plan.page_levels_va();
+    // Sample first, middle, and final 16 KiB fault method buffer slots across hidden BAR2.
+    let slots = [
+        hidden_base,
+        hidden_base + mb_bytes,
+        hidden_base + 128 * mb_bytes,
+        (hidden_limit + 1 - mb_bytes) & !0xfff,
+    ];
+    for base_va in slots {
+        for page in 0..(mb_bytes / 0x1000) {
+            let va = base_va + page * 0x1000;
+            let bar2_off = u64::from(plan.entry_offset(va).expect("hidden BAR2 PTE offset"));
+            assert!(
+                bar2_off >= levels_start && bar2_off + 8 <= rm_end,
+                "VA {va:#x} PTE BAR2 offset {bar2_off:#x} outside [{levels_start:#x}..{rm_end:#x})"
+            );
+            assert_eq!(bar2_off & 7, 0);
+        }
+    }
+    // Past the final 2 MiB hidden page table must be rejected rather than aliasing another table.
+    assert!(plan.entry_offset((hidden_limit | 0x1f_ffff) + 1).is_err());
 }

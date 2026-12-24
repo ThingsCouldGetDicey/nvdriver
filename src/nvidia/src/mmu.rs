@@ -591,6 +591,7 @@ pub mod gv100_channel;
 
 #[path = "mmu/engine_discovery.rs"]
 pub mod engine_discovery;
+pub mod kepler_engine_table;
 
 #[path = "mmu/engine_cache.rs"]
 pub mod engine_cache;
@@ -617,6 +618,7 @@ pub mod fault_setup;
 
 pub mod bar2;
 
+pub mod bar1_dynamic;
 pub mod bar1_setup;
 pub mod bar2_setup;
 pub mod gp106;
