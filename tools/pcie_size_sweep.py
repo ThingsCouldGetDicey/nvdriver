@@ -225,7 +225,7 @@ def main():
     args = parser.parse_args()
     try:
         validate_sizes(args.sizes, args.repeats)
-        journal = output_journal(args.output)
+        output_journal(args.output)
     except (ValueError, FileExistsError) as exc:
         parser.error(str(exc))
     from perf_bench import torch, bench_pcie_and_d2d
@@ -239,7 +239,8 @@ def main():
         def retain(row):
             raw.write(json.dumps(row, allow_nan=False) + "\n")
             raw.flush()
-        result = sweep(args.sizes, args.repeats, lambda size: bench_pcie_and_d2d(d2d_bytes=size, pcie_bytes=size), retain)
+        result = sweep(args.sizes, args.repeats, lambda size: bench_pcie_and_d2d(
+            d2d_bytes=size, pcie_bytes=size, include_evidence=True), retain)
         result["torch_version"] = str(torch.__version__)
         result["device_name"] = torch.cuda.get_device_name(args.device)
         reservation.publish(result)

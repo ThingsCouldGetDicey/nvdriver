@@ -35,6 +35,16 @@ class CorrelationTest(unittest.TestCase):
         self.assertEqual(h["observed_complete_ceiling_min_GBps"], 4.)
         self.assertIsNone(d["observed_complete_ceiling_min_GBps"])
 
+    def test_half_open_copy_window(self):
+        transfers, profile = fixture()
+        sample = profile["samples"][0]
+        profile["samples"] = [sample]
+        for start, end, count in [(9, 10, 0), (10, 10, 1), (10, 11, 1), (11, 11, 0), (11, 12, 0)]:
+            with self.subTest(start=start, end=end):
+                sample.update(monotonic_start_s=start, monotonic_end_s=end)
+                phase = p.correlate(transfers, profile)["phases"][0]
+                self.assertEqual(phase["overlapping_link_samples"], count)
+
     def test_different_boot_or_endpoint_is_not_comparable(self):
         for field,value in [("boot_id_sha256", "b"*64), ("endpoint", "0000:02:00.0"), ("boot_id_sha256", None)]:
             t,l = fixture()

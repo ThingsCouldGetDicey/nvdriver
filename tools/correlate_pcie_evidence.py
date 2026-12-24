@@ -83,7 +83,9 @@ def correlate(transfers, profile):
         rate = size * len(intervals) / sum(b-a for a,b in intervals) / 1e9
         if not math.isclose(rate, finite(phase["GBps"]), rel_tol=1e-9):
             raise ValueError("inconsistent transfer rate")
-        overlap = [row for row in link_samples if any(row[0] < b and row[1] >= a for a,b in intervals)]
+        # Half-open copy windows include a point sample at the start, but not a read ending there.
+        overlap = [row for row in link_samples
+                   if any(row[0] < b and (row[1] > a or row[0] == row[1] == a) for a, b in intervals)]
         contained = [row for row in overlap if any(a <= row[0] and row[1] <= b for a,b in intervals)]
         complete_rates = [row[2] for row in contained if row[3] and row[2] is not None]
         results.append({"phase": name, "measured_wall_GBps": rate,

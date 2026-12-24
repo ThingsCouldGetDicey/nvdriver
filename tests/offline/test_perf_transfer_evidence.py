@@ -1,14 +1,11 @@
-import importlib.util
+import ctypes
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 import sys
 
-# Never initialize CUDA in the offline test.
-with patch.dict(sys.modules, {"torch": None}):
-    spec = importlib.util.spec_from_file_location("perf_bench", Path(__file__).resolve().parents[2] / "tools/perf_bench.py")
-    perf = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(perf)
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[2] / "tools"), *sys.path]):
+    import cuda_transfer_bench as perf
 
 
 class PhaseTest(unittest.TestCase):
@@ -39,10 +36,9 @@ class FakeCuda:
 
     @staticmethod
     def addr(value):
-        return value.value if hasattr(value, "value") else value
+        return value.value if isinstance(value, (ctypes.c_void_p, ctypes.c_uint64)) else value
 
     def allocate(self, out, size):
-        import ctypes
         buf = ctypes.create_string_buffer(size)
         addr = ctypes.addressof(buf)
         out._obj.value = addr
@@ -52,12 +48,10 @@ class FakeCuda:
     cuMemAlloc_v2 = cuMemAllocHost_v2 = allocate
 
     def cuMemsetD32_v2(self, dst, word, count):
-        import ctypes
         ctypes.memmove(self.addr(dst), word.to_bytes(4, "little") * count, count * 4)
         return 0
 
     def copy(self, kind, dst, src, count):
-        import ctypes
         if self.no_op != kind:
             ctypes.memmove(self.addr(dst), self.addr(src), count)
         return 0
@@ -83,14 +77,13 @@ class FakeCuda:
 
 class TransferTest(unittest.TestCase):
     def run_mock(self, fake):
-        with patch.object(perf.ctypes, "CDLL", return_value=fake), patch.object(perf, "_configure_libcuda"):
-            return perf.bench_pcie_and_d2d(d2d_bytes=32, pcie_bytes=12)
+        with patch.object(ctypes, "CDLL", return_value=fake), patch.object(perf, "bind"):
+            return perf.bench_pcie_and_d2d(d2d_bytes=32, pcie_bytes=12, include_evidence=True)
 
     def test_sizes_rejected_before_native_access(self):
-        import ctypes
         limit=min(sys.maxsize, ctypes.c_size_t(-1).value)
         for d,h in ((limit+1,4),(8,limit+1),(True,4),(8,4.0),(0,4),(4,8),(5,4)):
-            with self.subTest(d=d,h=h), patch.object(perf.ctypes,'CDLL') as native:
+            with self.subTest(d=d,h=h), patch.object(ctypes,'CDLL') as native:
                 with self.assertRaises(ValueError):
                     perf.bench_pcie_and_d2d(d2d_bytes=d,pcie_bytes=h)
                 native.assert_not_called()
@@ -105,16 +98,26 @@ class TransferTest(unittest.TestCase):
         self.assertIsNone(e["pci_bdf"])
         self.assertIn("hbm_d2d_gbps", result)
 
+    def test_failed_release_does_not_skip_other_allocations(self):
+        class BadFree(FakeCuda):
+            def cuMemFreeHost(self, ptr):
+                self.free(ptr)
+                return 7
+
+        fake = BadFree()
+        with self.assertRaisesRegex(RuntimeError, "cuMemFreeHost.*7"):
+            self.run_mock(fake)
+        self.assertFalse(fake.alloc)
+
     def test_dirty_reused_destination_cannot_hide_d2d_noop(self):
         class DirtyCuda(FakeCuda):
             def allocate(self, out, size):
-                import ctypes
                 result = super().allocate(out, size)
-                ctypes.memmove(out._obj.value, b"\x78\x56\x34\x12" * (size // 4), size)
+                ctypes.memmove(out._obj.value, b"\xa5" * (size // 2) + b"\x5a" * (size // 2), size)
                 return result
             cuMemAlloc_v2 = cuMemAllocHost_v2 = allocate
         f = DirtyCuda("d2d")
-        with self.assertRaisesRegex(RuntimeError, "data mismatch"):
+        with self.assertRaisesRegex(RuntimeError, "D2D.*incorrect"):
             self.run_mock(f)
         self.assertFalse(f.alloc)
 
@@ -124,7 +127,6 @@ class TransferTest(unittest.TestCase):
                 super().__init__()
                 self.timed = False
             def copy(self, kind, dst, src, count):
-                import ctypes
                 result = super().copy(kind, dst, src, count)
                 if kind == "d2h" and self.timed:
                     ctypes.memset(self.addr(dst), 0x11, count)
@@ -138,7 +140,7 @@ class TransferTest(unittest.TestCase):
             finally:
                 f.timed = False
         with patch.object(perf, "measure_phase", side_effect=corrupt_during_measurement):
-            with self.assertRaisesRegex(RuntimeError, "data mismatch"):
+            with self.assertRaisesRegex(RuntimeError, "D2H.*incorrect"):
                 self.run_mock(f)
         self.assertFalse(f.alloc)
 
@@ -146,6 +148,6 @@ class TransferTest(unittest.TestCase):
         for kind in ("d2d", "h2d", "d2h"):
             with self.subTest(kind=kind):
                 f = FakeCuda(kind)
-                with self.assertRaisesRegex(RuntimeError, "data mismatch"):
+                with self.assertRaisesRegex(RuntimeError, "incorrect"):
                     self.run_mock(f)
                 self.assertFalse(f.alloc)

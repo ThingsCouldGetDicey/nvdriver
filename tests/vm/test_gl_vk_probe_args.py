@@ -4,6 +4,11 @@ import os
 import subprocess
 import tempfile
 
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -15,7 +20,8 @@ def must(cond, msg):
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "probe")
-        subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
+        cc = cc_cmd()
+        subprocess.run([*cc, "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
                         os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.c"), "-ldl"], check=True)
 
         def run(*a):
@@ -33,7 +39,9 @@ def main():
         # a render node cannot be honored by Vulkan or the EGL device path
         for bad in (("/dev/dri/renderD129", "--only-vk"), ("/dev/dri/renderD129", "--with-vk"),
                     ("/dev/dri/renderD129", "--egl-device"), ("--bogus",), ("a", "b"),
-                    ("--with-vk", "--only-gles"), ("--only-gles", "--only-vk"), ("--only-vk", "--egl-device")):
+                    ("--with-vk", "--only-gles"), ("--only-gles", "--only-vk"), ("--only-vk", "--egl-device"),
+                    ("--expect-renderer", "NVIDIA", "--expect-renderer", "llvmpipe"),
+                    ("--expect-renderer=NVIDIA", "--expect-renderer=llvmpipe")):
             must(run(*bad)[0] == 2, f"accepted {bad}")
     print("gl_vk_probe args: ok")
 

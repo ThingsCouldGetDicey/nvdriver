@@ -29,10 +29,16 @@ class ModesetSemSurfRmTests(unittest.TestCase):
                 "static void kms_semsurf_waiter_put(",
                 "static void kms_semsurf_rm_callback_ex(",
                 "static void kms_semsurf_destroy(",
-                "static u64 kms_semsurf_read(",
+                "static int kms_semsurf_read(",
+                "static void kms_semsurf_link_local(",
+                "static void kms_semsurf_unlink_local(",
+                "static void kms_semsurf_publish_unlock(",
                 "static int kms_semsurf_signal(",
+                "static int kms_semsurf_arm(",
+                "int nv_rs_kms_semsurf_advance(",
                 "static int kms_semsurf_register_waiter(",
                 "static bool kms_semsurf_cancel_waiter(",
+                "bool nv_rs_kms_semsurf_cancel_advances(",
             )
         )
 
@@ -56,6 +62,7 @@ typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
 #define NV_SEMSURF_CMD_REGISTER_WAITER   0x00da0003U
 #define NV_SEMSURF_CMD_SET_VALUE         0x00da0004U
 #define NV_SEMSURF_CMD_UNREGISTER_WAITER 0x00da0005U
+#define NV_ERR_NO_MEMORY 0x51U
 #define NV_ERR_BUSY_RETRY                0x00000003U
 #define NV_RM_STATUS_ALREADY_SIGNALLED   0x0000007bU
 
@@ -68,9 +75,6 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
 static inline void list_del_init(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
 }
-static inline void list_move_tail(struct list_head *e, struct list_head *h) {
-    list_del_init(e); list_add_tail(e, h);
-}
 static inline void list_splice_init(struct list_head *l, struct list_head *h) {
     if (l->next == l) return;
     l->next->prev = h; l->prev->next = h->next;
@@ -78,10 +82,11 @@ static inline void list_splice_init(struct list_head *l, struct list_head *h) {
     INIT_LIST_HEAD(l);
 }
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+static unsigned visits;
 #define list_for_each_entry_safe(pos, n, head, member) \
     for (pos = container_of((head)->next, typeof(*pos), member), \
          n = container_of(pos->member.next, typeof(*pos), member); \
-         &pos->member != (head); \
+         &pos->member != (head) && (++visits, 1); \
          pos = n, n = container_of(n->member.next, typeof(*n), member))
 
 typedef int spinlock_t;
@@ -98,6 +103,10 @@ static int live_allocs;
 static void *kzalloc(size_t sz, int gfp) { (void)gfp; live_allocs++; return calloc(1, sz); }
 static void kfree(void *p) { if (p) { live_allocs--; free(p); } }
 static void kvfree(void *p) { free(p); }
+typedef int32_t s32;
+enum { NV_RS_SEMSURF_WAITER_REGISTER, NV_RS_SEMSURF_WAITER_FIRE, NV_RS_SEMSURF_SET_VALUE };
+static void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status)
+{ (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
 
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_rm_kernel_cb_ex {
@@ -112,6 +121,7 @@ struct nv_rs_kms_semsurf_waiter {
     unsigned long id;
     u64 index;
     u64 wait_value;
+    u64 post;
     nv_rs_kms_semsurf_cb_t cb;
     void *ctx;
     bool armed;
@@ -127,9 +137,12 @@ struct nv_rs_kms_semsurf {
     u32 rm_sem_mem_handle;
     u32 rm_max_mem_handle;
     struct list_head waiters;
+    struct nv_rs_kms_semsurf_waiter *last_advance;
 };
 
 static u32 next_ctrl_rc;
+static unsigned claimed_writes, retry_sleeps;
+static void usleep_range(unsigned lo, unsigned hi) { assert(lo && hi >= lo); retry_sleeps++; }
 static int next_read_rc;
 static u64 rm_slots[8];
 static u32 last_ctrl_cmd, last_ctrl_size;
@@ -146,6 +159,10 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     memcpy(last_ctrl_words, params, size <= sizeof(last_ctrl_words) ? size : sizeof(last_ctrl_words));
     if (cmd == NV_SEMSURF_CMD_SET_VALUE && next_ctrl_rc == 0U && last_ctrl_words[0] < 8ULL)
         rm_slots[last_ctrl_words[0]] = last_ctrl_words[1];
+    if (cmd == NV_SEMSURF_CMD_UNREGISTER_WAITER && claimed_writes) {
+        claimed_writes--;
+        return NV_ERR_BUSY_RETRY;
+    }
     return next_ctrl_rc;
 }
 
@@ -228,16 +245,57 @@ int main(void)
     assert(kms_semsurf_signal(ss, 2, 100) == 0);
     assert(last_ctrl_cmd == NV_SEMSURF_CMD_SET_VALUE && last_ctrl_size == 16U);
     assert(last_ctrl_words[0] == 2ULL && last_ctrl_words[1] == 100ULL);
-    assert(kms_semsurf_read(ss, 2) == 100ULL);
-    assert(kms_semsurf_read(ss, 0) == 0ULL);
+    u64 v = 1;
+    assert(kms_semsurf_read(ss, 2, &v) == 0 && v == 100ULL);
+    assert(kms_semsurf_read(ss, 0, &v) == 0 && v == 0ULL);
     /* RM-backed read consults RM even past local ss->count (ss->count == 4). */
     rm_slots[6] = 777ULL;
-    assert(kms_semsurf_read(ss, 6) == 777ULL);
+    assert(kms_semsurf_read(ss, 6, &v) == 0 && v == 777ULL);
+    /* A failed RM read reports its errno, not a zero value. */
     next_read_rc = -EAGAIN;
-    assert(kms_semsurf_read(ss, 2) == 0ULL);
+    assert(kms_semsurf_read(ss, 2, &v) == -EAGAIN);
+    /* Busy RM locks: the diagnostic read does not wait. */
+    next_read_rc = -EBUSY;
+    assert(kms_semsurf_read(ss, 2, &v) == -EBUSY);
     next_read_rc = 0;
     next_ctrl_rc = NV_ERR_BUSY_RETRY;
     assert(kms_semsurf_signal(ss, 2, 101) == -EAGAIN);
+
+    /* Imported waits must register the pair, even if the input fence is ready. */
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 101, 102) == -EAGAIN);
+    next_ctrl_rc = 0U;
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 101, 102) == 0);
+    assert(last_ctrl_cmd == NV_SEMSURF_CMD_REGISTER_WAITER && last_ctrl_size == 32U);
+    assert(last_ctrl_words[0] == 2 && last_ctrl_words[1] == 101);
+    assert(last_ctrl_words[2] == 102 && last_ctrl_words[3] != 0);
+    u64 cookie = last_ctrl_words[3];
+    next_ctrl_rc = 0x51;
+    assert(!nv_rs_kms_semsurf_cancel_advances(ss));
+    claimed_writes = 2;
+    next_ctrl_rc = 0;
+    assert(nv_rs_kms_semsurf_cancel_advances(ss));
+    assert(last_ctrl_cmd == NV_SEMSURF_CMD_UNREGISTER_WAITER);
+    assert(last_ctrl_words[0] == 2 && last_ctrl_words[1] == 101);
+    assert(last_ctrl_words[2] == cookie);
+    assert(!claimed_writes && retry_sleeps == 2);
+
+    /* A completed write may still have a callback in flight. */
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 101, 102) == 0);
+    kcb = (struct nv_rs_rm_kernel_cb_ex *)(uintptr_t)last_ctrl_words[3];
+    claimed_writes = 1;
+    next_ctrl_rc = 0x57U;
+    assert(nv_rs_kms_semsurf_cancel_advances(ss));
+    assert(!claimed_writes && retry_sleeps == 3);
+    kcb->func(kcb->arg, NULL, 0, 0, 0);
+    assert(ss->waiters.next == &ss->waiters);
+    next_ctrl_rc = NV_ERR_NO_MEMORY;
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 101, 102) == -ENOMEM);
+    next_ctrl_rc = NV_RM_STATUS_ALREADY_SIGNALLED;
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 101, 102) == 0);
+    next_ctrl_rc = 0;
+    assert(rm_slots[2] == 100);
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 102, 102) == -EINVAL);
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 103, 102) == -EINVAL);
 
     /* 5b. Non-RM local surface continues to use ss->values directly. */
     struct nv_rs_kms_semsurf *local = kzalloc(sizeof(*local), GFP_KERNEL);
@@ -245,8 +303,38 @@ int main(void)
     local->count = 2;
     INIT_LIST_HEAD(&local->waiters);
     assert(kms_semsurf_signal(local, 1, 55) == 0);
-    assert(kms_semsurf_read(local, 1) == 55ULL);
-    assert(kms_semsurf_read(local, 2) == 0ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 55ULL);
+    assert(kms_semsurf_read(local, 2, &v) == -EINVAL);
+    assert(nv_rs_kms_semsurf_advance(local, 1, 56, 57) == 0);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 55ULL);
+    assert(nv_rs_kms_semsurf_advance(local, 1, 55, 56) == 0);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 57ULL);
+    assert(nv_rs_kms_semsurf_advance(local, 1, 58, 59) == 0);
+    assert(nv_rs_kms_semsurf_cancel_advances(local));
+    assert(kms_semsurf_signal(local, 1, 58) == 0);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 58ULL);
+    assert(nv_rs_kms_semsurf_advance(local, 1, 55, 57) == 0);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 58ULL);
+    visits = 0;
+    for (u64 i = 20000; i; --i)
+        assert(nv_rs_kms_semsurf_advance(local, 0, i, i + 1) == 0);
+    assert(visits <= 20000);
+    visits = 0;
+    assert(nv_rs_kms_semsurf_advance(local, 0, 0, 1) == 0);
+    assert(visits == 40000); /* once to publish and once to release */
+    assert(kms_semsurf_read(local, 0, &v) == 0 && v == 20001);
+    assert(!local->last_advance);
+    visits = 0;
+    for (u64 i = 20002; i <= 40001; ++i)
+        assert(nv_rs_kms_semsurf_advance(local, 0, i, i + 1) == 0);
+    assert(visits == 0);
+    assert(kms_semsurf_signal(local, 0, 20002) == 0);
+    assert(kms_semsurf_read(local, 0, &v) == 0 && v == 40002 && !local->last_advance);
+    assert(nv_rs_kms_semsurf_advance(local, 0, 40003, 40004) == 0);
+    assert(nv_rs_kms_semsurf_advance(local, 1, 60, 61) == 0);
+    assert(kms_semsurf_signal(local, 0, 40003) == 0);
+    assert(local->last_advance && local->last_advance->index == 1);
+    assert(nv_rs_kms_semsurf_cancel_advances(local) && !local->last_advance);
     kms_semsurf_destroy(&dev, local);
 
     /* 6. Destroy frees rm_semsurf_handle FIRST before memory handles and leaks 0 allocations. */
