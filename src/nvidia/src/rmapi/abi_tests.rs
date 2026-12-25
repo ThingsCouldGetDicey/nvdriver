@@ -496,10 +496,14 @@ fn gpu_id_info_mobile_flag_of_a_gsp_gpu() {
 
 #[test]
 fn profile_620_and_621_control_diffs_and_guards() {
-    use crate::profile::{self, v620_85_02, v621_73_03};
+    use crate::profile::{self, v620_73_04, v620_85_02, v621_73_03};
     use crate::rmapi::cache::ControlCache;
 
-    for prof in [&v620_85_02::PROFILE, &v621_73_03::PROFILE] {
+    for prof in [
+        &v620_73_04::PROFILE,
+        &v620_85_02::PROFILE,
+        &v621_73_03::PROFILE,
+    ] {
         assert_eq!(prof.open_items, 0, "{}", prof.version);
         assert!(prof.major() >= 620, "{}", prof.version);
         profile::set_thread_override(Some(Some(prof)));
@@ -529,6 +533,8 @@ fn profile_620_and_621_control_diffs_and_guards() {
             (0x2080_1112, 0x5c040, 3468),
             (0x2080_3001, 0x10118, 64),
             (0x2080_3002, 0x10108, 27704),
+            (0x2080_3050, 0x100_0048, 57400),
+            (0x2080_3051, 0x100_0044, 56),
             (0x2080_3083, 0x100_0048, 40),
         ] {
             let m = control_info_in(Abi::Gmc, cmd).unwrap();
@@ -595,4 +601,31 @@ fn profile_620_and_621_control_diffs_and_guards() {
             assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 0);
         }
     }
+}
+
+#[test]
+fn gss_legacy_privileged_gates_all_five_unflagged_controls() {
+    for cmd in [
+        0x2080_c601u32,
+        0x2080_c602,
+        0x2080_c603,
+        0x2080_e0d0,
+        0x2080_e805,
+    ] {
+        assert!(
+            abi::gss_legacy_privileged(cmd),
+            "cmd {cmd:#x} must be gated as RM_GSS_LEGACY_MASK_PRIVILEGED"
+        );
+        assert_eq!(
+            abi::gss_legacy_check(cmd, 8, true, false),
+            Err(crate::rmapi::status::INSUFFICIENT_PERMISSIONS.0)
+        );
+        assert_eq!(abi::gss_legacy_check(cmd, 8, true, true), Ok(()));
+    }
+    assert!(!abi::gss_legacy_privileged(0x2080_8001));
+    assert!(!abi::gss_legacy_privileged(0x2080_4001));
+    assert!(!abi::gss_legacy_privileged(0x2080_0101));
+
+    let route = include_str!("../../kernel/gsp_route.rs");
+    assert!(route.contains("nv_rs_core::rmapi::abi::gss_legacy_privileged(cmd) && !admin"));
 }
