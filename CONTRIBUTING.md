@@ -36,9 +36,9 @@ must describe the architectural impact and update the human-authored guides
 where behavior or onboarding changes; otherwise explain why no guide change
 is required. Maintainers should route review to the relevant domain role in
 the map; these roles do not designate named owners, and any contributor with relevant
-evidence and expertise may review any domain. Repository maintainers
-must configure the Future-generation documentation check as required if they
-want it to prevent merges.
+evidence and expertise may review any domain. To block merges when the map
+check fails, maintainers can require the `generation-docs` status check
+from the **Future-generation documentation** workflow.
 
 ## Strict Kernel-Module Hygiene Rules
 
