@@ -64,13 +64,17 @@ impl StartupPlan {
         }
     }
 
+    /// The existing GA100-specific copy mapping is not a portable provider.
+    pub(super) fn ga100_copy_mapping_supported(boot: BootId) -> bool {
+        boot.profile()
+            .is_some_and(|p| p.family == ArchFamily::Ampere && p.boot42_impl == 0)
+    }
+
     /// Preserve the existing family selectors exactly, including the old
     /// default for an unrecognized family. Actual admission is upstream.
     pub fn for_existing_boot(boot: BootId, gmc: bool) -> Self {
         let arch = boot.arch_family();
-        let ga100 = boot
-            .profile()
-            .is_some_and(|p| p.family == ArchFamily::Ampere && p.boot42_impl == 0);
+        let ga100 = Self::ga100_copy_mapping_supported(boot);
         Self {
             v3: matches!(arch, Some(f) if matches!(f.mmu_format(), MmuFormat::Ver3)),
             copy: match arch {

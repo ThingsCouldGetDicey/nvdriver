@@ -2,7 +2,7 @@ use super::capability_contract::{ComponentId, ComponentKind as K, InterfaceVersi
 use super::component_manifest::{
     BindError, BoundPlan, DeviceScope, Firmware, Implementation, Manifest, Policy,
 };
-use super::gsp_runtime_plan::{Stage, StartupPlan};
+use super::gsp_runtime_plan::{CopySetup, Stage, StartupPlan};
 
 /// Exact interface identity for the existing startup execution seam.
 /// Multiple memory instances distinguish the ordered providers, not GPU engines.
@@ -123,6 +123,13 @@ pub fn prepare_reviewed<E>(
     let Stage::Telemetry(telemetry) = stage(6)? else {
         return Err(ReviewedError::InvalidStartup);
     };
+    // Physical qualification and matching provider identities do not extend
+    // a stage beyond its existing architecture-specific scope.
+    if copy == CopySetup::Ga100ClassDatabase
+        && !StartupPlan::ga100_copy_mapping_supported(scope.chip)
+    {
+        return Err(ReviewedError::InvalidStartup);
+    }
     let plan = StartupPlan::from_reviewed_choices(v3, copy, bar1, telemetry);
     let mut i = 0;
     plan.execute(|expected| {
@@ -153,7 +160,7 @@ pub fn execute_reviewed<E>(
 #[cfg(test)]
 mod tests {
     extern crate std;
-    use super::super::gsp_runtime_plan::{Bar1Setup, CopySetup, TelemetrySetup};
+    use super::super::gsp_runtime_plan::{Bar1Setup, TelemetrySetup};
     use super::super::{
         capability_contract::{Activation, Capability, Contract, Qualification},
         chip_arch::BootId,
@@ -380,6 +387,30 @@ mod tests {
         let (result, calls) = fixture(s, &stages, Qualification::Physical, &order, s, None);
         assert_eq!(result, Err(ReviewedError::InvalidStartup));
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn ga100_copy_mapping_rejects_non_ga100_scope_before_dispatch() {
+        let ga100 = BootId::decode(0, 0x17000000);
+        let mut stages = Vec::new();
+        StartupPlan::for_existing_boot(ga100, false)
+            .execute(|stage| {
+                stages.push(stage);
+                Ok::<(), i32>(())
+            })
+            .unwrap();
+        let order = stages.iter().copied().map(requirement).collect::<Vec<_>>();
+        // Exact matching scope, providers and physical qualification are
+        // insufficient to authorize an architecture-specific provider.
+        for boot42 in [0x17200000, 0x16600000, 0x19200000, 0x1b200000, 0x3f100000] {
+            let s = DeviceScope {
+                chip: BootId::decode(0, boot42),
+                ..scope()
+            };
+            let (result, calls) = fixture(s, &stages, Qualification::Physical, &order, s, None);
+            assert_eq!(result, Err(ReviewedError::InvalidStartup), "{boot42:#x}");
+            assert!(calls.is_empty());
+        }
     }
 
     #[test]
