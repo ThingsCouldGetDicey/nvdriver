@@ -156,6 +156,42 @@ exit 1
             self.run_policy(code, rules)
             self.assertEqual(rules.read_text(), "prior policy")
 
+    def test_legacy_alias_publication_rolls_back_on_signal(self):
+        # Exercise the actual late installer stanza, with only its rules
+        # path redirected to a fixture. No installation or real sudo.
+        source = (ROOT / "install.sh").read_text()
+        start = source.index('if [ "$CONFIGURE_UDEV" = "1" ] && [ "$PUBLISH_CHAR_ALIASES" != "0" ]; then')
+        end = source.index("\nfi", start) + len("\nfi")
+        stanza = source[start:end].replace("/etc/udev/rules.d/70-nvdriver.rules", '"$1"')
+        for operation, existed in (("mv", True), ("ln", True), ("ln", False)):
+            for signal, status in (("TERM", 143), ("INT", 130)):
+                with self.subTest(operation=operation, existed=existed, signal=signal), tempfile.TemporaryDirectory() as t:
+                    rules = Path(t) / "rules"
+                    if existed:
+                        rules.write_text("prior policy")
+                    code = """
+set +e
+(
+set -e
+CONFIGURE_UDEV=1
+PUBLISH_CHAR_ALIASES=1
+sudo() {
+    if [ "$1" = udevadm ]; then return 0; fi
+    command "$@" || return $?
+    if { [ "$1" = mv ] && [[ "$*" == *"/publication-prior" ]] && [ "$2" = -T ]; } ||
+       { [ "$1" = ln ] && [[ "$*" == *"/next "* ]]; }; then
+        if [ "$1" = "$interrupt_operation" ]; then kill -"$interrupt_signal" "$BASHPID"; fi
+    fi
+}
+""" + "\ninterrupt_operation=" + operation + "\ninterrupt_signal=" + signal + "\n" + stanza + """
+)
+rc=$?
+test "$rc" = """ + str(status)
+                    self.run_policy(code, rules)
+                    self.assertEqual(rules.exists(), existed)
+                    if existed:
+                        self.assertEqual(rules.read_text(), "prior policy")
+
     def test_early_policy_rollback_after_unload_failure(self):
         with tempfile.TemporaryDirectory() as t:
             rules=Path(t)/'rules';rules.write_text('prior aliases\n')
