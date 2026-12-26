@@ -175,6 +175,8 @@ set +e
 set -e
 CONFIGURE_UDEV=1
 PUBLISH_CHAR_ALIASES=1
+fixture_rules="$1"
+release_policy_lock() { touch "$fixture_rules.lock-released"; }
 sudo() {
     if [ "$1" = udevadm ]; then return 0; fi
     command "$@" || return $?
@@ -188,6 +190,7 @@ sudo() {
 rc=$?
 test "$rc" = """ + str(status)
                     self.run_policy(code, rules)
+                    self.assertTrue(Path(str(rules) + ".lock-released").exists())
                     self.assertEqual(rules.exists(), existed)
                     if existed:
                         self.assertEqual(rules.read_text(), "prior policy")
@@ -308,7 +311,8 @@ if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
         source = (ROOT / 'install.sh').read_text()
         self.assertLess(source.index('nvdriver_guard_live_persistence '), source.index('nvdriver_configure_udev 0 '))
         self.assertLess(source.index('nvdriver_configure_udev 0 '), source.index('echo "== unload =="'))
-        self.assertLess(source.index('trap - EXIT INT TERM'), source.index('nvdriver_finish_udev commit'))
+        early = source.index('nvdriver_configure_udev 0 ')
+        self.assertLess(source.index('trap release_policy_lock EXIT', early), source.index('nvdriver_finish_udev commit', early))
         self.assertIn('nvdriver_effective_pci_target "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)
         self.assertIn('sudo modprobe nvidia_rs "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)
         self.assertLess(source.index('nvdriver_verify_target /sys/bus/pci'), source.index('echo "nvdriver installed and verified."'))

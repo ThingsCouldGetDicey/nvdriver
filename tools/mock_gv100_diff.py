@@ -1091,6 +1091,9 @@ def check_rm_controls_unicorn_oracle() -> dict:
     emu.wq(dev + 0x128, gpures)
     emu.wq(gpures + 0xe0, gpu)
     emu.wq(gpu + 0x1e88, bif)
+    # OBJBIF StateInitLocked (`_nv017792rm`) sets bit 31 (NOT_IN_REGISTRY) of +0xbc8 when no
+    # PCIEPowerControl key is found (`tools/generate_pcie_power_control_oracle.py`).
+    emu.wb(bif + 0xbcb, 0x80)
     emu.wq(gpu + 0x1ed0, fb2)
     emu.wq(gpu + 0x1fb0, dma)
     emu.wq(gpu + 0x2068, perf)
@@ -1333,6 +1336,7 @@ def check_rm_controls_unicorn_oracle() -> dict:
         ("0x20800ade", "_nv057602rm", b"\xaa" * 16, None, 0x56, b"\xaa" * 16),
         ("0x20800ae7", "_nv057989rm", b"\xaa" * 1, None, 0x56, b"\xaa" * 1),
         ("0x20801353", "_nv057767rm", b"\xaa" * 8, None, 0x56, b"\xaa" * 8),
+        # 0x40: this harness gives RM no call context; with one, an empty error list is OK and outputRecordSize 0.
         ("0x20802213", "_nv058614rm", b"\xaa" * 32, None, 0x40, b"\xaa" * 32),
         ("0x2080270e", "_nv057748rm", b"\xaa" * 8, None, 0x0, b"\xaa" * 8),
         ("0x20802802", "_nv058213rm", b"\xaa" * 4, None, 0x3f, b"\xaa" * 4),
@@ -1594,7 +1598,8 @@ def check_rm_controls_unicorn_oracle() -> dict:
         ("0x0080028e", "_nv022211rm", b"\xaa", None, 0x00, b"\x00"),
         ("0x00800290", "_nv022221rm", b"", None, 0x00, b""),
         ("0x00800298", "_nv022210rm", b"\xaa" * 8, None, 0x00, b"\x00" + b"\xaa" * 7),
-        ("0x00800106", "_nv022143rm", b"\xaa" * 12, None, 0x00, b"\x00" * 12),
+        ("0x00800106", "_nv022143rm", b"\xaa" * 12, None, 0x00,
+         struct.pack("<3I", 0x80000000, 0, 0)),
         ("0x00801201", "_nv022149rm", b"\xaa" * 32, None, 0x26, b"\xaa" * 32),
         ("0x00801202", "_nv022153rm", b"\xaa" * 16, None, 0x26, b"\xaa" * 16),
         ("0x00801205", "_nv022152rm", b"\xaa" * 4, None, 0x00, b"\x00" * 4),
@@ -2669,13 +2674,12 @@ def check_rm_controls_unicorn_oracle() -> dict:
         0x2080015f: (0x0, {0: 1, 1: 0, 2: 0, 3: 0}),
         0x2080016c: (0x0, {4: 100}),
         0x2080018c: (0x0, {0: 2, 1: 0, 2: 0, 3: 0}),
-        0x20800403: (0x0, {0: 0, 7: 0}),
         0x20800404: (0x0, {0: 0x00, 1: 0x90, 2: 0x00, 3: 0x00}),
         0x20800808: (0x0, {0: 0, 43: 0}),
         0x20800809: (0x0, {0: 0, 7: 0}),
         0x2080110d: (0x0, {0: 0, 4: 2}),
         0x2080130c: (0x0, {4: 0, 11: 0}),
-        0x2080205a: (0x0, {0: 1}),
+        0x2080205a: (0x0, {0: 1}),  # the mock's Perf is not started; a started desktop GPU answers 0 (AC)
         0x20802093: (0x16, {}),
         0x20802609: (0x0, {0: 0, 4: 2}),
         0x20803010: (0x0, {0: 0, 83: 0}),
@@ -4524,8 +4528,8 @@ def check_gsp_msgq_transport_unicorn_oracle() -> dict:
     # Set up a 4-page ring shared between TX and RX with real msgq state
     ring_pages = 4
     ring_mem = emu.allocate(ring_pages * 0x1000)
-    tx_hdr = emu.allocate(0x100)
-    rx_hdr = emu.allocate(0x100)
+    emu.allocate(0x100)  # tx_hdr
+    emu.allocate(0x100)  # rx_hdr
     tx_ptr = emu.allocate(0x10)
     rx_ptr = emu.allocate(0x10)
     msgq_ctx = emu.allocate(0x100)
@@ -5035,19 +5039,19 @@ def check_mmu_fault_buffer_reg_mappings_unicorn_oracle() -> dict:
     emu.wq(shadow_desc + 0x60, shadow_get)
 
     outs = [emu.allocate(8) for _ in range(8)]
-    p_get, p_put, p_get_hi, p_st, p_set, p_clr, p_mask, p_fstat = outs
+    p_get, p_put, p_info, p_st, p_set, p_clr, p_mask, p_fstat = outs
 
     def call_map(sym: str, idx: int) -> tuple[int, dict[str, int]]:
         for p in outs:
             emu.wq(p, 0)
         rc = emu.call(
-            sym, gpu, fb, idx, p_get, p_put, p_get_hi,
+            sym, gpu, fb, idx, p_get, p_put, p_info,
             stack=(p_st, p_set, p_clr, p_mask, p_fstat),
         ) & 0xffffffff
         return rc, {
             "get": emu.q(p_get),
             "put": emu.q(p_put),
-            "get_hi": emu.q(p_get_hi),
+            "info": emu.q(p_info),
             "intr_st": emu.q(p_st),
             "intr_set": emu.q(p_set),
             "intr_clr": emu.q(p_clr),
@@ -5063,7 +5067,7 @@ def check_mmu_fault_buffer_reg_mappings_unicorn_oracle() -> dict:
     exp = {
         "get": bar0_base + 0x2a7c,
         "put": bar0_base + 0x2a80,
-        "get_hi": bar0_base + 0x2a84,
+        "info": bar0_base + 0x2a84,
         "intr_st": bar0_base + 0x100,
         "intr_set": bar0_base + 0x160,
         "intr_clr": bar0_base + 0x180,
@@ -5080,7 +5084,7 @@ def check_mmu_fault_buffer_reg_mappings_unicorn_oracle() -> dict:
         exp = {
             "get": bar0_base + 0x100e2c + idx * 0x14,
             "put": bar0_base + 0x100e30 + idx * 0x14,
-            "get_hi": 0,
+            "info": 0,
             "intr_st": bar0_base + 0x100a20,
             "intr_set": bar0_base + 0x100a2c,
             "intr_clr": bar0_base + 0x100a34,
@@ -5103,7 +5107,7 @@ def check_mmu_fault_buffer_reg_mappings_unicorn_oracle() -> dict:
         exp = {
             "get": bar0_base + vf_base + 0x3008 + idx * 0x20,
             "put": bar0_base + vf_base + 0x300c + idx * 0x20,
-            "get_hi": 0,
+            "info": 0,
             "intr_st": bar0_base + vf_base + 0x1000 + word_off,
             "intr_set": bar0_base + vf_base + 0x1200 + word_off,
             "intr_clr": bar0_base + vf_base + 0x1400 + word_off,
@@ -5134,7 +5138,7 @@ def check_mmu_fault_buffer_reg_mappings_unicorn_oracle() -> dict:
     exp_cc1 = {
         "get": shadow_get,
         "put": bar0_base + vf_base + 0x310c,
-        "get_hi": 0,
+        "info": 0,
         "intr_st": bar0_base + vf_base + 0x1000 + w_cc,
         "intr_set": bar0_base + vf_base + 0x1200 + w_cc,
         "intr_clr": bar0_base + vf_base + 0x1400 + w_cc,

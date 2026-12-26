@@ -11,7 +11,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from emulated_qemu import qemu_command
-from guest_results import validate_guest_results
+from guest_results import validate_gp100_result, validate_guest_results
 
 
 def _decode_stream(chunk):
@@ -26,7 +26,7 @@ def _parse_ram_mb(raw):
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected")
+        raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected") from None
     if value <= 0:
         raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected")
     return str(value)
@@ -74,13 +74,14 @@ def run_guest(R, O, options, build_busy=False):
         "-device", "edu,addr=01.0,dma_mask=4294967295",
         "-kernel", str(kernel),
         "-initrd", str(initrd),
-        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel",
+        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel printk.devkmsg=on",
     ]
     if options.iommu:
         args[args.index("-append") + 1] += " intel_iommu=on iommu.strict=1"
         args += ["-device", "intel-iommu,intremap=off,caching-mode=on"]
     suffix = "-iommu" if options.iommu else ""
     timeout = False
+    stderr = ""
     validation_errors = []
     required_inputs = (kernel, initrd, R / "target/vm-module/nv_rs_edu_test.ko")
     publishing = O / ".edu-publishing"
@@ -99,7 +100,8 @@ def run_guest(R, O, options, build_busy=False):
     else:
         try:
             p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
-            out = p.stdout + p.stderr
+            stderr = p.stderr
+            out = p.stdout + stderr
             code = p.returncode
         except subprocess.TimeoutExpired as e:
             timeout = True
@@ -124,7 +126,13 @@ def run_guest(R, O, options, build_busy=False):
             validation_errors.append("EDU guest result is not a JSON object")
             continue
         results.append(result)
+    if code not in (None, 0) and not results:
+        detail = stderr.strip()[:1024]
+        message = f"EDU guest command exited with status {code} without a valid guest result"
+        validation_errors.append(f"{message}: {detail}" if detail else message)
     validation_errors.extend(validate_guest_results(results, out, options.iommu))
+    if results:  # Without any result the guest never came to its last load.
+        validation_errors.extend(validate_gp100_result(out, options.iommu))
 
     input_hashes = {}
     for artifact in required_inputs:
@@ -141,7 +149,7 @@ def run_guest(R, O, options, build_busy=False):
         "timeout": timeout,
         "guest_results": results,
         "command": args,
-        "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
+        "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks, and the GP100 first open behind a register model, in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
         "inputs": input_hashes,
         "specification": "https://www.qemu.org/docs/master/specs/edu.html",
     }

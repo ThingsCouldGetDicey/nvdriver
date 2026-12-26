@@ -1200,7 +1200,7 @@ pub(crate) fn run_runtime_hold(
             computed.usable,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
-        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
+        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window_live(clamped_vram);
         let use_dynamic =
             nv_rs_core::mmu::bar1_dynamic::should_use_dynamic_bar1(aperture, video_last);
         // When PCI BAR1 is smaller than usable VRAM (Quadro GV100 256 MiB / 32 GiB, TITAN V
@@ -1233,6 +1233,8 @@ pub(crate) fn run_runtime_hold(
         if !use_dynamic {
             io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
         }
+        // SAFETY: The runtime lease keeps `pci` live. The caller holds the RM API lock
+        // and activation acquires the node lock in that order.
         let startup = unsafe {
             crate::rmapi_node::activate_runtime(
                 pci,
@@ -1254,6 +1256,8 @@ pub(crate) fn run_runtime_hold(
                     1 => {
                         let ok = on_gr_reset(io.registers);
                         nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });
+                        #[cfg(not(nv_rs_edu_guest))]
+                        crate::rmapi_engine::notify_gr_reset_complete(pci);
                     }
                     3 => {
                         let mut cfg = [0u32; 4];
@@ -1437,6 +1441,9 @@ mod runtime_hold_tests {
         fn fixture_vram_disable();
         fn fixture_vram_window_value() -> u32;
         fn fixture_vram_word(physical: u64) -> u32;
+        fn fixture_tlb_config(fail: bool, busy: bool);
+        fn fixture_tlb_set_ack(ack: u32);
+        fn fixture_tlb_disable();
     }
 
     #[test]
@@ -1540,12 +1547,6 @@ mod runtime_hold_tests {
     #[test]
     fn runtime_bar1_mmio_refuses_rejected_invalidate_acknowledgements() {
         use crate::gpu::{GpuLease, ProbeInfo, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver};
-
-        unsafe extern "C" {
-            fn fixture_tlb_config(fail: bool, busy: bool);
-            fn fixture_tlb_set_ack(ack: u32);
-            fn fixture_tlb_disable();
-        }
 
         unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
             unsafe { fixture_fault_size_lock() }

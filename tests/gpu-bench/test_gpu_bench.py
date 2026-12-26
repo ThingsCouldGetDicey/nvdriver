@@ -72,10 +72,38 @@ class Transfers(unittest.TestCase):
                     self.bench(fault=fault, queued=True)
                 self.check_released()
 
+    def test_evidence_keeps_queued_transfers(self):
+        report = bench_pcie_and_d2d(include_queued=True, include_evidence=True, d2d_bytes=4096, pcie_bytes=2048)
+        self.assertIn("pcie_h2d_queued_gbps", report)
+        self.assertIn("pcie_d2h_queued_gbps", report)
+        self.assertEqual([p["name"] for p in report["transfer_evidence"]["phases"]], ["d2d", "h2d", "d2h"])
+        self.assertEqual([self.cuda.fake_count(i) for i in (4, 5)], [12, 12])
+        self.check_released()
+
     def test_rejects_wrong_transfer_result_even_if_cuda_returns_success(self):
         with self.assertRaisesRegex(RuntimeError, "incorrect device data"):
             self.bench(fault=3)
         self.check_released()
+
+    def test_final_bytes_reject_timed_noops_and_interior_corruption(self):
+        cases = (
+            (13, False, "D2D"), (14, False, "H2D"), (15, False, "D2H"),
+            (16, False, "D2D"), (17, False, "H2D"), (18, False, "D2H"),
+            (19, True, "H2D"), (20, True, "D2H"), (21, False, "D2D"),
+        )
+        for fault, queued, label in cases:
+            with self.subTest(fault=fault), patch("cuda_transfer_bench.VERIFY_BLOCK_BYTES", 512):
+                with self.assertRaisesRegex(RuntimeError, label + ".*incorrect"):
+                    self.bench(fault=fault, queued=queued)
+                self.check_released()
+
+    def test_small_equal_and_nondividing_validation_blocks(self):
+        for size, pcie in ((4, 4), (12, 8), (4096, 4096), (4096, 2048)):
+            with self.subTest(size=size, pcie=pcie), patch("cuda_transfer_bench.VERIFY_BLOCK_BYTES", 13):
+                self.cuda.fake_reset(0)
+                report = bench_pcie_and_d2d(include_queued=True, d2d_bytes=size, pcie_bytes=pcie)
+                self.assertEqual(len(report), 5)
+                self.check_released()
 
     def test_failed_context_drain_preserves_buffers_used_by_pending_copies(self):
         with self.assertRaisesRegex(RuntimeError, "cuCtxSynchronize"):
@@ -95,7 +123,7 @@ class Transfers(unittest.TestCase):
         self.assertEqual(self.cuda.fake_count(7), 0)
 
     def test_failed_d2d_fill_retains_only_the_buffer_being_filled(self):
-        for fault in (11, 12):
+        for fault in (11, 12, 22):
             with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, "cuCtxSynchronize"):
                 self.bench(fault=fault)
             self.assertEqual([self.cuda.fake_count(i) for i in range(4)], [1, 0, 0, 0])

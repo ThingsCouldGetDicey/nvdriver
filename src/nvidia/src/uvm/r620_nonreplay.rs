@@ -471,7 +471,8 @@ pub fn service_one(
                 (f, NrOutcome::ClearFailed(ch, e, ks))
             }
         },
-        Serviced::NotManaged => {
+        // a deferred address needs a replay, which a non-replayable fault does not get: as one outside any VA range
+        Serviced::NotManaged | Serviced::Deferred => {
             let ks = schedule_kill(io, table, i, &ch, w);
             (f, kill_outcome(ch, ks))
         }
@@ -509,7 +510,7 @@ fn schedule_kill(
 // ---- the kill queue (schedule_kill_channel / kill_channel_delayed, uvm_gpu_non_replayable_faults.c:549-603) ----
 
 /// The fatal non-replayable faults queued for the kill work at most: matches [`INSTANCE_TABLE_ENTRIES`]
-/// (512, matching `ga10x_objects::MAX_CHAN`), as stock embeds one `kill_channel_q_item` per live
+/// (every channel `ga10x_objects` can hold), as stock embeds one `kill_channel_q_item` per live
 /// `uvm_user_channel_t` (`uvm_user_channel.h:206-215`, `uvm_gpu_non_replayable_faults.c:572-603`) so
 /// every live channel can have a pending kill without overflowing; the instance table's `killed` flag
 /// keeps it to at most one per channel life.
@@ -741,4 +742,61 @@ pub fn bases_of(bases: &[RunlistBases], runlist: u32) -> Option<RunlistBases> {
         .iter()
         .copied()
         .find(|b| b.runlist == runlist && b.runlist_pri_base != 0 && b.chram_pri_base != 0)
+}
+
+#[cfg(test)]
+mod r13_tests {
+    extern crate alloc;
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn register_header_word_zeroing_clears_all_24032_bytes() {
+        let geo = ShadowGeometry::new(0x10_0000, 0x1000).unwrap();
+        let mut buf = vec![0xa5u8; REGISTER_SHADOW_PARAMS];
+        let queue_dma = 0x0000_0002_3456_7000u64;
+        assert_eq!(register_header(&mut buf, queue_dma, &geo), Some(()));
+        assert_eq!(
+            u64::from_le_bytes(
+                buf[REGISTER_QUEUE_OFFSET..REGISTER_QUEUE_OFFSET + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            queue_dma
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                buf[REGISTER_SIZE_OFFSET..REGISTER_SIZE_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            geo.size
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                buf[REGISTER_METADATA_SIZE_OFFSET..REGISTER_METADATA_SIZE_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            geo.metadata_size
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                buf[REGISTER_TYPE_OFFSET..REGISTER_TYPE_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            FAULT_BUFFER_NON_REPLAYABLE
+        );
+        // Every byte outside the written header fields (including the entire 3000-entry PTE array) must be 0.
+        for (i, &b) in buf.iter().enumerate() {
+            let in_header = (REGISTER_QUEUE_OFFSET..REGISTER_QUEUE_OFFSET + 8).contains(&i)
+                || (REGISTER_SIZE_OFFSET..REGISTER_SIZE_OFFSET + 4).contains(&i)
+                || (REGISTER_METADATA_SIZE_OFFSET..REGISTER_METADATA_SIZE_OFFSET + 4).contains(&i)
+                || (REGISTER_TYPE_OFFSET..REGISTER_TYPE_OFFSET + 4).contains(&i);
+            if !in_header {
+                assert_eq!(b, 0, "non-zero stale byte at offset {i}");
+            }
+        }
+    }
 }

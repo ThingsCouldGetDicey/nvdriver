@@ -202,6 +202,28 @@ def observed_printing(fixture, object_path):
 
 
 class KernelModuleGate(unittest.TestCase):
+    @unittest.skipUnless("aarch64" in subprocess.check_output(["as", "--version"], text=True),
+                         "ARM64 assembler required")
+    def test_scs_reserves_x18_except_for_link_register_push_pop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = Path(tmp) / "scs.o"
+            for ins, allowed in [
+                ("str x30, [x18], #8", True), ("ldr x30, [x18, #-8]!", True),
+                ("ldp x0, x18, [sp]", False), ("str x0, [x18], #16", False),
+                ("ldr x0, [x18], #8", False), ("mov w18, w0", False),
+                ("mov x1, #0x18", True),
+            ]:
+                with self.subTest(ins=ins):
+                    subprocess.run(["as", "-o", obj, "-"], input=".text\n" + ins + "\n",
+                                   text=True, check=True)
+                    # Tiny objects intentionally lack the driver exports.
+                    run = subprocess.run([sys.executable, CHECKER, "--object-only", obj],
+                                         env=dict(os.environ, NV_RS_KERNEL_SCS="1"),
+                                         capture_output=True, text=True)
+                    self.assertEqual(json.loads(run.stdout)["checks"]["no_ARM64_x18_clobber_under_scs"],
+                                     allowed, run.stderr)
+
+
     @unittest.skipUnless(any(os.access(p, os.X_OK) for p in ("/usr/sbin/modinfo", "/sbin/modinfo")),
                          "needs kmod's modinfo in a standard administration directory")
     def test_modinfo_outside_user_path(self):
@@ -408,6 +430,76 @@ class KernelModuleGate(unittest.TestCase):
             self.assertNotIn("no_PCI_aliases", report["checks"])
             self.assertTrue(check(object_path)["checks"]["module_present"])
             CASES_RUN.append("module-required")
+
+    def test_got_relocation_check_matches_reloc_type_and_got_section_only(self):
+        OUT.mkdir(parents=True, exist_ok=True)
+        modinfo = '.section .modinfo,"a"\n.asciz "name=nvidia_rs"\n'
+        cases = (
+            (
+                "got_substring_in_symbol_and_section",
+                '.section .text.nv_rs_FORGOT_helper,"ax"\n'
+                '.globl nv_rs_FORGOT_helper\n'
+                'nv_rs_FORGOT_helper:\n'
+                ' call nv_rs_FORGOT_target@PLT\n'
+                ' ret\n',
+                True,
+            ),
+            (
+                "gotpcrel_relocation",
+                '.text\n'
+                '.globl helper\n'
+                'helper:\n'
+                ' movq ext_sym@GOTPCREL(%rip), %rax\n'
+                ' ret\n',
+                False,
+            ),
+            (
+                "rela_got_section",
+                '.section .got,"aw"\n'
+                '.quad ext_sym\n',
+                False,
+            ),
+        )
+        entry_obj = case_object("entry")
+        for name, asm_body, expected_pass in cases:
+            with self.subTest(case=name):
+                mod_path = OUT / f"got-case-{name}.ko"
+                subprocess.run(
+                    ["as", "-o", str(mod_path)],
+                    input=modinfo + asm_body,
+                    text=True,
+                    check=True,
+                )
+                report = check(entry_obj, mod_path)
+                self.assertEqual(report["checks"]["no_unsupported_GOT_relocations"], expected_pass)
+                CASES_RUN.append(f"got-check-{name}")
+
+    @unittest.skipIf(len(os.sched_getaffinity(0)) < 2, "one CPU: the disassembly is not split")
+    def test_split_disassembly_finds_a_fault_in_any_part(self):
+        OUT.mkdir(parents=True, exist_ok=True)
+        calls = OUT / "objdump-calls"
+        with tempfile.TemporaryDirectory() as tools:
+            wrapper = Path(tools) / "objdump"
+            wrapper.write_text(f'#!/bin/sh\necho call >>"{calls}"\nexec "{shutil.which("objdump")}" "$@"\n')
+            wrapper.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}")
+            for bad in (None, 0, 100, 199):
+                with self.subTest(fault_in_section=bad):
+                    source = "".join(f'.section .text.f{i},"ax"\n.type f{i}, @function\nf{i}:\n endbr64\n'
+                                     + (" movaps %xmm0, %xmm1\n" if i == bad else " nop\n") + " ret\n" for i in range(200))
+                    path = OUT / "split-disassembly.o"
+                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    reports, counts = [], []
+                    for cpus in (sorted(os.sched_getaffinity(0)), sorted(os.sched_getaffinity(0))[:1]):
+                        calls.unlink(missing_ok=True)
+                        run = subprocess.run([sys.executable, str(CHECKER), "--object-only", str(path)], env=env,
+                                             capture_output=True, text=True, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
+                        reports.append(json.loads(run.stdout[run.stdout.index("{"):run.stdout.rindex("}") + 1]))
+                        counts.append(len(calls.read_text().split()))
+                    self.assertEqual(reports[0], reports[1])
+                    self.assertGreater(counts[0], 1, "the disassembly was not split")
+                    self.assertEqual(counts[1], 1)
+                    self.assertEqual(reports[0]["checks"]["no_SIMD_x87_registers"], bad is None)
 
     def test_rethunk_checks_compiler_builtin_names(self):
         # The name must not exempt code emitted by an unhardened compiler_builtins.
