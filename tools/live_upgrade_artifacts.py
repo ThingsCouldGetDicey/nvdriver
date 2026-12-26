@@ -80,6 +80,8 @@ def verify_manifest(root, manifest, running_kernel):
     for entry in manifest["artifacts"]:
         if not isinstance(entry, dict) or set(entry) != {"path", "kind", "size", "sha256"}:
             raise ValueError("invalid artifact record")
+        if type(entry["size"]) is not int or entry["size"] < 0:
+            raise ValueError("invalid artifact size")
         if entry["path"] in inventory:
             raise ValueError("duplicate artifact path")
         inventory[entry["path"]] = entry["kind"]

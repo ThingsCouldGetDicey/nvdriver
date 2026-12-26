@@ -1,5 +1,6 @@
 """Read-only manifest tests; no module or firmware is actually loaded."""
 from pathlib import Path
+import json
 import os
 import sys
 import tempfile
@@ -32,6 +33,20 @@ class ManifestTests(unittest.TestCase):
         self.assertFalse(result["module_abi_verified"])
         self.assertFalse(result["signatures_verified"])
         self.assertFalse(result["live_activation_supported"])
+
+    def test_manifest_size_requires_nonnegative_integer(self):
+        for data, impostors in ((b"", (False, 0.0, "0", None, -1)),
+                                (b"x", (True, 1.0, "1", None, -1))):
+            (self.root / "firmware.bin").write_bytes(data)
+            manifest = self.manifest()
+            self.assertTrue(verify_manifest(self.root, manifest, "test-kernel")
+                            ["selected_artifacts_match"])
+            for value in impostors:
+                with self.subTest(data=data, value=value):
+                    malformed = json.loads(json.dumps(manifest))
+                    malformed["artifacts"][0]["size"] = value
+                    with self.assertRaisesRegex(ValueError, "invalid artifact size"):
+                        verify_manifest(self.root, malformed, "test-kernel")
 
     def test_changed_removed_or_wrong_kernel_rejected(self):
         m = self.manifest()
