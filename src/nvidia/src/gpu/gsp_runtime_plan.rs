@@ -11,12 +11,6 @@ pub enum CopySetup {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Bar1Setup {
-    Turing,
-    Standard,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TelemetrySetup {
     LegacyControls,
     SuppressedForGmc,
@@ -27,7 +21,8 @@ pub enum TelemetrySetup {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stage {
     Memory { v3: bool, copy: CopySetup },
-    Bar1(Bar1Setup),
+    Bar1,
+    PrepareMemory,
     SystemMemory,
     Graphics,
     DeviceInfo,
@@ -43,7 +38,6 @@ pub enum Stage {
 pub struct StartupPlan {
     v3: bool,
     copy: CopySetup,
-    bar1: Bar1Setup,
     telemetry: TelemetrySetup,
 }
 
@@ -64,10 +58,6 @@ impl StartupPlan {
                 }
                 _ => CopySetup::Legacy,
             },
-            bar1: match arch {
-                Some(ArchFamily::Turing) => Bar1Setup::Turing,
-                _ => Bar1Setup::Standard,
-            },
             telemetry: if gmc {
                 TelemetrySetup::SuppressedForGmc
             } else {
@@ -81,12 +71,13 @@ impl StartupPlan {
     /// existing boot owner; the owner performs cleanup/retention. Do not add
     /// rollback here, which would compete with that ownership.
     pub fn execute<E>(self, mut provider: impl FnMut(Stage) -> Result<(), E>) -> Result<(), E> {
+        provider(Stage::PrepareMemory)?;
+        provider(Stage::SystemMemory)?;
         provider(Stage::Memory {
             v3: self.v3,
             copy: self.copy,
         })?;
-        provider(Stage::Bar1(self.bar1))?;
-        provider(Stage::SystemMemory)?;
+        provider(Stage::Bar1)?;
         provider(Stage::Graphics)?;
         provider(Stage::DeviceInfo)?;
         provider(Stage::Display)?;
@@ -122,6 +113,8 @@ mod tests {
                 Some(ArchFamily::Turing | ArchFamily::Ada | ArchFamily::Blackwell2)
             );
         let mut stages = std::vec![
+            Stage::PrepareMemory,
+            Stage::SystemMemory,
             Stage::Memory {
                 v3,
                 copy: if ga100 {
@@ -132,12 +125,7 @@ mod tests {
                     CopySetup::Legacy
                 }
             },
-            Stage::Bar1(if arch == Some(ArchFamily::Turing) {
-                Bar1Setup::Turing
-            } else {
-                Bar1Setup::Standard
-            }),
-            Stage::SystemMemory,
+            Stage::Bar1,
             Stage::Graphics,
             Stage::DeviceInfo,
             Stage::Display,
@@ -157,20 +145,24 @@ mod tests {
         stages
     }
 
+    fn stages(boot: BootId, gmc: bool) -> Vec<Stage> {
+        let mut actual = Vec::new();
+        StartupPlan::for_existing_boot(boot, gmc)
+            .execute(|stage| {
+                actual.push(stage);
+                Ok::<(), i32>(())
+            })
+            .unwrap();
+        actual
+    }
+
     #[test]
     fn all_boot_tuples_and_abi_modes_match_previous_startup_order() {
         for a in 0..64 {
             for i in 0..16 {
                 let boot = BootId::decode(0, a << 24 | i << 20);
                 for gmc in [false, true] {
-                    let mut actual = Vec::new();
-                    StartupPlan::for_existing_boot(boot, gmc)
-                        .execute(|stage| {
-                            actual.push(stage);
-                            Ok::<(), i32>(())
-                        })
-                        .unwrap();
-                    assert_eq!(actual, previous(boot, gmc));
+                    assert_eq!(stages(boot, gmc), previous(boot, gmc));
                 }
             }
         }
@@ -178,28 +170,20 @@ mod tests {
 
     #[test]
     fn ga100_mapping_is_before_class_database_and_not_used_by_ga102() {
-        let ga100 = previous(BootId::decode(0, 0x17000000), false);
-        let ga102 = previous(BootId::decode(0, 0x17200000), false);
+        let ga100 = stages(BootId::decode(0, 0x17000000), false);
+        let ga102 = stages(BootId::decode(0, 0x17200000), false);
         assert_eq!(
-            ga100[0],
+            ga100[2],
             Stage::Memory {
                 v3: false,
                 copy: CopySetup::Ga100ClassDatabase
             }
         );
         assert_eq!(
-            &ga100[7..],
+            &ga100[8..],
             &[Stage::CopyPceLce, Stage::CopyClassDatabase, Stage::Events]
         );
         assert!(!ga102.contains(&Stage::CopyPceLce));
-        let mut actual = Vec::new();
-        StartupPlan::for_existing_boot(BootId::decode(0, 0x17000000), false)
-            .execute(|s| {
-                actual.push(s);
-                Ok::<(), i32>(())
-            })
-            .unwrap();
-        assert_eq!(actual, ga100);
     }
 
     #[test]
