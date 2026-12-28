@@ -1,6 +1,6 @@
 # Generation integration readiness test (epic #1034)
 
-Run on a candidate with #1065, #1082, #1084, #1086, #1107 and #1128 applied:
+Run from the repository root:
 
 ```sh
 python3 tools/verify_generation_readiness.py
@@ -13,7 +13,7 @@ binds typed providers for six real reusable selector APIs (firmware files, VRAM 
 dispatcher. The synthetic route has no permission in the production allowlist; the
 test supplies a local explicit allowance only. Stale identity and physical-policy
 promotion are rejected. All existing profile/BOOT42 local-route choices are compared
-with the previous implementation.
+with a reviewed list of local routes and class counts keyed by release and BOOT42 tuple.
 
 This is readiness of the shared integration format and one complete integration
 seam. It is not a claim that all existing architecture-specific implementations
@@ -25,11 +25,11 @@ hardware admission tables and never use this fixture for GPU operations.
 
 The synthetic extension depends on all six reused selectors. The test verifies their outputs and checks that a different device generation cannot reuse the bound plan. It is an offline composition example, not a generated production hardware configuration or evidence that these particular interfaces coexist in any real GPU.
 
-The dependency-complete candidate also runs this fixture as the generation_readiness step of tools/validate_all.sh. The patch-only draft cannot run that step in isolation before its listed prerequisites are applied.
+tools/validate_all.sh runs this fixture as its generation_readiness step.
 
 For an auditable inventory of this synthetic integration, use
-`python3 tools/verify_generation_readiness.py --json` after prerequisites
-are applied. The report records measured Rust execution counters, plan
+`python3 tools/verify_generation_readiness.py --json`.
+The report records measured Rust execution counters, plan
 decisions and actual input/harness/generated file line counts, byte counts
 and SHA-256 digests. The synthetic target uses one generated Rust contract
 file and does not require editing a production subsystem for that fixture.

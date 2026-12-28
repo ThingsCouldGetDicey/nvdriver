@@ -3,7 +3,17 @@
 //! Keep the historical split-RM owner view (64 engine slots, eight-bit
 //! runlist IDs, last value wins). Report information lost by this projection;
 //! the report is diagnostic, not a hardware compatibility or admission decision.
+use super::kchan::DeviceInfoEngine;
 use crate::le::get;
+use crate::uvm::r620_nonreplay::ENGINE_DATA_CHRAM_PRI_BASE;
+
+#[derive(Clone, Copy)]
+pub struct PageLayout {
+    pub stride: usize,
+    pub entries_offset: usize,
+    pub engine_offset: usize,
+    pub runlist_offset: usize,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageSummary {
@@ -18,14 +28,39 @@ pub struct PageSummary {
     pub overwritten: u32,
 }
 
+/// Track capture completeness separately from the owner's bounded projection.
+#[derive(Default)]
+pub struct Enumeration {
+    missing: bool,
+    final_page: bool,
+}
+
+impl Enumeration {
+    pub fn observe(&mut self, page: PageSummary, copied: bool) {
+        // A zeroed request can look like a final page without a full reply.
+        self.missing |= !copied
+            || page.missing_header_fields != 0
+            || page.incomplete_entries != 0
+            || page.reported != page.consumed
+            || (page.more && page.consumed == 0);
+        self.final_page = !page.more;
+    }
+
+    pub fn complete(&self) -> bool {
+        self.final_page && !self.missing
+    }
+}
+
 /// Apply one returned page, preserving the existing count clamp, missing-field
 /// defaults, eight-bit projection and last-wins behavior. Stride comes from the
 /// selected firmware layout; never infer a new layout from reply contents.
 pub fn apply_runlist_page(
     bytes: &[u8],
-    stride: usize,
+    layout: PageLayout,
     runlists: &mut [u8; 64],
     valid: &mut [bool; 64],
+    engines: &mut [DeviceInfoEngine],
+    count: &mut usize,
 ) -> PageSummary {
     let reported = get::u32(bytes, 4);
     let more = bytes.get(8).copied();
@@ -40,18 +75,38 @@ pub fn apply_runlist_page(
         overwritten: 0,
     };
     for i in 0..summary.consumed as usize {
-        let entry = stride.checked_mul(i).and_then(|n| n.checked_add(12));
+        let entry = layout
+            .stride
+            .checked_mul(i)
+            .and_then(|n| n.checked_add(layout.entries_offset));
         let engine = entry
-            .and_then(|n| n.checked_add(8))
+            .and_then(|n| n.checked_add(layout.engine_offset))
             .and_then(|n| get::u32(bytes, n));
         let runlist = entry
-            .and_then(|n| n.checked_add(12))
+            .and_then(|n| n.checked_add(layout.runlist_offset))
             .and_then(|n| get::u32(bytes, n));
         if engine.is_none() || runlist.is_none() {
             summary.incomplete_entries += 1;
         }
         let t = engine.unwrap_or(u32::MAX) as usize;
         let rl = runlist.unwrap_or(0);
+        // Preserve the full-width upstream engine topology, including
+        // entries outside the legacy projection and truncated defaults.
+        if *count < engines.len() && layout.stride >= 36 {
+            let tail = |offset| {
+                entry
+                    .and_then(|n| n.checked_add(layout.stride - offset))
+                    .and_then(|n| get::u32(bytes, n))
+                    .unwrap_or(0)
+            };
+            engines[*count] = DeviceInfoEngine {
+                rm_engine_type: engine.unwrap_or(u32::MAX),
+                runlist: rl,
+                pbdma: [tail(36), tail(32)],
+                num_pbdmas: tail(20),
+            };
+            *count += 1;
+        }
         if t >= runlists.len() {
             if engine.is_some() {
                 summary.outside_model += 1;
@@ -66,12 +121,134 @@ pub fn apply_runlist_page(
     summary
 }
 
+/// BAR0 offset of the channel RAM of GR0's runlist (`ENGINE_INFO_TYPE_CHRAM_PRI_BASE`), when one of the first
+/// `consumed` entries of the page is GR0: of the last one, whose runlist [`apply_runlist_page`] keeps as well.
+/// `engineData` begins the entry, and the index is the same in 580, 615, 620 and 621.
+pub fn gr0_chram_base(bytes: &[u8], layout: PageLayout, consumed: u32) -> Option<u32> {
+    const GR0: u32 = 1; // RM_ENGINE_TYPE_GR0
+    let word = |i: usize, offset: usize| {
+        let entry = layout
+            .stride
+            .checked_mul(i)?
+            .checked_add(layout.entries_offset)?;
+        get::u32(bytes, entry.checked_add(offset)?)
+    };
+    let gr0 = (0..consumed as usize)
+        .rev()
+        .find(|&i| word(i, layout.engine_offset) == Some(GR0))?;
+    word(gr0, 4 * ENGINE_DATA_CHRAM_PRI_BASE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gpu::ga10x_gsp as fw;
     extern crate std;
     use std::vec;
+
+    fn project(
+        bytes: &[u8],
+        stride: usize,
+        map: &mut [u8; 64],
+        valid: &mut [bool; 64],
+    ) -> PageSummary {
+        apply_runlist_page(
+            bytes,
+            PageLayout {
+                stride,
+                entries_offset: 12,
+                engine_offset: 8,
+                runlist_offset: 12,
+            },
+            map,
+            valid,
+            &mut [],
+            &mut 0,
+        )
+    }
+
+    #[test]
+    fn the_channel_ram_of_gr0_is_found_in_every_release() {
+        // entry sizes of 580, 615 and 620.85/621
+        for stride in [100, 104, 108] {
+            let layout = PageLayout {
+                stride,
+                entries_offset: 12,
+                engine_offset: 8,
+                runlist_offset: 12,
+            };
+            let mut bytes = vec![0; 12 + 3 * stride];
+            for (i, engine, chram) in [(0, 9, 0x111_0000), (1, 1, 0x222_0000), (2, 10, 0x333_0000)]
+            {
+                fw::wr32(&mut bytes, 12 + i * stride + 8, engine).unwrap();
+                fw::wr32(&mut bytes, 12 + i * stride + 56, chram).unwrap();
+            }
+            assert_eq!(gr0_chram_base(&bytes, layout, 3), Some(0x222_0000));
+            assert_eq!(gr0_chram_base(&bytes, layout, 1), None);
+            assert_eq!(gr0_chram_base(&bytes[..12 + stride + 56], layout, 3), None);
+            // GR0 twice: the runlist and the channel RAM come from the same entry
+            for (i, runlist) in [(0, 5), (1, 6), (2, 7)] {
+                fw::wr32(&mut bytes, 12 + i * stride + 12, runlist).unwrap();
+            }
+            fw::wr32(&mut bytes, 4, 3).unwrap();
+            fw::wr32(&mut bytes, 12 + 2 * stride + 8, 1).unwrap();
+            let (mut map, mut valid) = ([0; 64], [false; 64]);
+            project(&bytes, stride, &mut map, &mut valid);
+            assert_eq!(map[1], 7);
+            assert_eq!(gr0_chram_base(&bytes, layout, 3), Some(0x333_0000));
+        }
+    }
+
+    #[test]
+    fn selected_layout_preserves_full_topology_and_projection() {
+        for (stride, eng, rl) in [(100, 8, 12), (104, 12, 16), (108, 16, 20)] {
+            let mut bytes = vec![0; 12 + 2 * stride];
+            fw::wr32(&mut bytes, 4, 2).unwrap();
+            for (i, t, r) in [(0, 9, 0x123), (1, 90, 0x456)] {
+                let e = 12 + i * stride;
+                for (offset, value) in [
+                    (eng, t),
+                    (rl, r),
+                    (stride - 36, 17),
+                    (stride - 32, 19),
+                    (stride - 20, 2),
+                ] {
+                    fw::wr32(&mut bytes, e + offset, value).unwrap();
+                }
+            }
+            let mut map = [0; 64];
+            let mut valid = [false; 64];
+            let mut engines = [DeviceInfoEngine {
+                rm_engine_type: 0,
+                runlist: 0,
+                pbdma: [0; 2],
+                num_pbdmas: 0,
+            }; 2];
+            let mut count = 0;
+            let page = apply_runlist_page(
+                &bytes,
+                PageLayout {
+                    stride,
+                    entries_offset: 12,
+                    engine_offset: eng,
+                    runlist_offset: rl,
+                },
+                &mut map,
+                &mut valid,
+                &mut engines,
+                &mut count,
+            );
+            assert_eq!(count, 2);
+            assert_eq!(page.outside_model, 1);
+            assert_eq!(map[9], 0x23);
+            assert!(valid[9]);
+            assert_eq!(engines[0].runlist, 0x123);
+            assert_eq!(engines[1].rm_engine_type, 90);
+            assert_eq!(engines[1].runlist, 0x456);
+            assert_eq!(engines[1].pbdma, [17, 19]);
+            assert_eq!(engines[1].num_pbdmas, 2);
+        }
+    }
 
     // Direct transcription of the previous owner's page loop.
     fn old(bytes: &[u8], stride: usize, map: &mut [u8; 64], valid: &mut [bool; 64]) -> (u32, bool) {
@@ -90,7 +267,7 @@ mod tests {
 
     #[test]
     fn matches_previous_projection_and_pagination() {
-        for stride in [100, 104] {
+        for stride in [100, 104, 108] {
             for seed in 0..1024u32 {
                 let mut bytes = vec![0; 12 + 32 * stride];
                 fw::wr32(&mut bytes, 4, seed % 40).unwrap();
@@ -120,12 +297,41 @@ mod tests {
                 let mut av = core::array::from_fn(|i| (i as u32 + seed).is_multiple_of(3));
                 let mut bv = av;
                 let previous = old(&bytes[..len], stride, &mut a, &mut av);
-                let result = apply_runlist_page(&bytes[..len], stride, &mut b, &mut bv);
+                let result = project(&bytes[..len], stride, &mut b, &mut bv);
                 assert_eq!((result.consumed, result.more), previous);
                 assert_eq!(a, b);
                 assert_eq!(av, bv);
             }
         }
+    }
+
+    #[test]
+    fn empty_final_page_requires_copyback() {
+        let page = project(&[0; 12], 100, &mut [0; 64], &mut [false; 64]);
+        let mut missing = Enumeration::default();
+        missing.observe(page, false);
+        assert!(!missing.complete());
+        let mut received = Enumeration::default();
+        received.observe(page, true);
+        assert!(received.complete());
+    }
+
+    #[test]
+    fn page_limit_and_missing_intermediate_reply_leave_capture_incomplete() {
+        let mut bytes = [0; 112];
+        bytes[4] = 1;
+        bytes[8] = 1;
+        let page = project(&bytes, 100, &mut [0; 64], &mut [false; 64]);
+        let mut limited = Enumeration::default();
+        let mut missing = Enumeration::default();
+        for i in 0..4 {
+            limited.observe(page, true);
+            missing.observe(page, i != 1);
+        }
+        assert!(!limited.complete());
+        let final_page = PageSummary { more: false, ..page };
+        missing.observe(final_page, true);
+        assert!(!missing.complete());
     }
 
     #[test]
@@ -140,7 +346,7 @@ mod tests {
         fw::wr32(&mut bytes, 12 + 3 * 100 + 8, 10).unwrap();
         let mut map = [0; 64];
         let mut valid = [false; 64];
-        let result = apply_runlist_page(&bytes, 100, &mut map, &mut valid);
+        let result = project(&bytes, 100, &mut map, &mut valid);
         assert_eq!(
             result,
             PageSummary {
@@ -158,7 +364,7 @@ mod tests {
         assert!(valid[9] && valid[10]);
         assert_eq!(map[10], 0); // Historical default retained.
         assert_eq!(
-            apply_runlist_page(&[], usize::MAX, &mut map, &mut valid).missing_header_fields,
+            project(&[], usize::MAX, &mut map, &mut valid).missing_header_fields,
             2
         );
     }

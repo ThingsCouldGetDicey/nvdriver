@@ -6,7 +6,7 @@ isolated test GPU, enable the read-only module parameter
 `firmware_provenance=1` when loading the test module using the existing
 bring-up procedure. Do not rebind a working display GPU for this test.
 
-Version 3 of the existing split-RM loader associates observations with a module-lifetime
+Version 5 of the existing split-RM loader associates observations with a module-lifetime
 attempt ID and the existing suspend/DMA generation. After a main GSP-RM
 container or the GMC auxiliary ucodes container has staged successfully,
 and before its original firmware handle is released, the kernel hashes the
@@ -40,6 +40,11 @@ this diagnostic's defined observation set was collected. It does not imply
 successful full startup, real hardware qualification, verified ABI/board
 limits or authorization to switch to generated provider selection.
 
+Attempt IDs come from a module-wide atomic counter. In all versions, the
+parser rejects reuse of an ID even on a different PCI device in one capture.
+Interleaved observations with distinct IDs remain valid; numeric begin order
+is not required. Keep separate module lifetimes in separate captures.
+
 ## Version 2 auxiliary observations
 
 The attempt begins before the existing initialization step. The capture records
@@ -48,6 +53,7 @@ external booter inputs before handle release, and the final bundled load/unload
 pair after release fallback is settled. On non-FMC paths it also hashes the
 existing VBIOS copy (including its normalized padding), not a new ROM read.
 An explicit required-role mask records the existing FMC/non-FMC path selection.
+From V4 the parser checks this mask against the recorded chip family.
 The parser requires role 0 (bootloader) for FMC and all four roles (bootloader,
 load/unload booters, copied VBIOS) otherwise; missing hashes and inconsistent
 roles are incomplete. Version 1 logs remain parseable but cannot supply these
@@ -102,7 +108,9 @@ attestation. V4 non-FMC capture requires all those records and the
 applicable auxiliary inputs; FMC retains the bootloader-only auxiliary set.
 The exact matcher compares these additional fields and format as before.
 
-The compiled-interface stream domain v2 additionally fingerprints the selected
+The compiled-interface stream domain v2 includes a v3 GMC transport section
+that fingerprints the host queue stride and record limit from msgq_gmc
+alongside the selected
 GMC profile major release, continuation-record function ID, plaintext/encrypted
 RPC length bounds, large-record/stale-slot limits and the eleven compiled
 GMCAPI command IDs. This is definition coverage, not evidence of actual
@@ -115,7 +123,9 @@ V5 records the actual selected StartupPlan's versioned policy bits immediately
 before the split-RM executor runs. Bit 0 selects MMU v3, bit 1 the copy class
 database, bit 2 Turing BAR1 and bit 3 GMC telemetry suppression. A completion
 marker follows successful required initialization and the existing best-effort
-providers. It does not imply all optional facilities succeeded.
+providers only when DeviceInfo returned full pages through a final page.
+A missing reply or a fourth page with bMore leaves the capture incomplete.
+The marker does not imply all optional facilities succeeded.
 
 The parser distinguishes prestart_complete from capture_complete. The former
 requires the initial observation set and boundary; the latter additionally
@@ -129,4 +139,4 @@ lease. This snapshot is collected after GSP boot, not before firmware boot.
 It cannot be substituted for a full verified DeviceScope or independently
 authenticated physical qualification, and grants no activation permission.
 
-Selection policy encoding version 2 adds bit 4 for the upstream GA100 PCE-LCE mapping stage, which precedes class-database synchronization. Its use is restricted to exact GA100 and requires the class DB bit. Old version-1 snapshots remain readable but cannot match version-2 selection fingerprints.
+Selection policy encoding version 2 adds bit 4 for the upstream GA100 PCE-LCE mapping stage, which precedes class-database synchronization. Its use is restricted to exact GA100 and requires the class DB bit. Policy version 2 also requires the Turing BAR1 bit exactly on Turing. Old version-1 snapshots remain readable but cannot match version-2 selection fingerprints.

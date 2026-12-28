@@ -125,9 +125,8 @@ pub fn prepare_reviewed<E>(
     };
     // Physical qualification and matching provider identities do not extend
     // a stage beyond its existing architecture-specific scope.
-    if copy == CopySetup::Ga100ClassDatabase
-        && !StartupPlan::ga100_copy_mapping_supported(scope.chip)
-    {
+    let ga100 = StartupPlan::ga100_copy_mapping_supported(scope.chip);
+    if (copy == CopySetup::Ga100ClassDatabase) != ga100 {
         return Err(ReviewedError::InvalidStartup);
     }
     let plan = StartupPlan::from_reviewed_choices(v3, copy, bar1, telemetry);
@@ -383,6 +382,16 @@ mod tests {
         assert_eq!(result, Err(ReviewedError::Provider(-12)));
         assert_eq!(calls, &stages[..8]);
         stages.remove(7);
+        let order = stages.iter().copied().map(requirement).collect::<Vec<_>>();
+        let (result, calls) = fixture(s, &stages, Qualification::Physical, &order, s, None);
+        assert_eq!(result, Err(ReviewedError::InvalidStartup));
+        assert!(calls.is_empty());
+
+        // Rebind the entire sequence with generic class DB memory and no Copy 1.
+        stages[0] = Stage::Memory {
+            v3: false,
+            copy: CopySetup::ClassDatabase,
+        };
         let order = stages.iter().copied().map(requirement).collect::<Vec<_>>();
         let (result, calls) = fixture(s, &stages, Qualification::Physical, &order, s, None);
         assert_eq!(result, Err(ReviewedError::InvalidStartup));

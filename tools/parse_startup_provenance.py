@@ -44,8 +44,12 @@ def bounded(value, maximum=(1 << 64) - 1):
 def parse(raw):
     """One module lifetime per input; a duplicate begin is ambiguous."""
     attempts = {}
+    seen_attempt_ids = set()  # module-wide atomic counter
     versions = set()
     for lineno, line in enumerate(raw.splitlines(), 1):
+        # Both the record and malformed-prefix patterns require this literal.
+        if "provenance v" not in line:
+            continue
         match = PREFIX.search(line)
         if not match:
             if re.search(r"\bnvidia_rs\b.*\bprovenance v[0-9]+\b", line):
@@ -60,8 +64,9 @@ def parse(raw):
             if m := BEGIN.fullmatch(record):
                 attempt, generation = (bounded(int(x)) for x in m.groups())
                 key = (bdf, attempt)
-                if attempt == 0 or key in attempts:
+                if attempt == 0 or attempt in seen_attempt_ids:
                     raise ValueError("zero or duplicate attempt (separate module lifetimes)")
+                seen_attempt_ids.add(attempt)
                 attempts[key] = {"bdf": bdf, "attempt": attempt, "generation": generation,
                                  "firmware": {}, "facts": {}, "format": version, "auxiliary": {}}
                 continue
@@ -128,7 +133,8 @@ def parse(raw):
                 if (bits > (15 if policy_version == 1 else 31)
                         or bool(bits & 8) != bool(row["facts"]["revisions"][2])
                         or (policy_version == 2 and (
-                            bool(bits & 16) != (row["facts"]["identity"][0] == 0x170)
+                            bool(bits & 4) != (row["facts"]["identity"][0] >> 4 == 0x16)
+                            or bool(bits & 16) != (row["facts"]["identity"][0] == 0x170)
                             or (bits & 16 and not bits & 2)))):
                     raise ValueError("invalid prestart selection")
                 row["prestart"] = {"policy_version": policy_version, "selection_bits": bits}
@@ -231,11 +237,36 @@ def parse(raw):
             if required is None:
                 missing.append("auxiliary set")
             else:
+                if row["format"] >= 4 and "identity" in row["facts"]:
+                    chip = row["facts"]["identity"][0]
+                    arch = chip >> 4
+                    # Match GspFirmwareChipFamily::from_boot_id and boot_mode.
+                    if arch == 0x16 or chip == 0x170:
+                        mask = 127
+                    elif arch in (0x17, 0x19):
+                        mask = 63
+                    elif arch in (0x18, 0x1a, 0x1b, 0x1c):
+                        mask = 1
+                    else:
+                        mask = 0
+                    if required != mask:
+                        missing.append("auxiliary set disagrees with boot family")
+                    required = mask
                 expected = {str(i) for i in range(7 if row["format"] >= 4 else 4) if required & (1 << i)}
                 actual = set(row["auxiliary"])
                 missing += ["auxiliary role " + r for r in sorted(expected - actual)]
                 missing += ["unexpected auxiliary role " + r for r in sorted(actual - expected)]
             missing += ["auxiliary role " + r + " digest" for r, x in row["auxiliary"].items() if "sha256" not in x]
+        if row["format"] >= 4:
+            ext = row.get("extended", {})
+            new_fields = set(V4_FIELDS.values())
+            if required == 1:
+                if new_fields & ext.keys():
+                    missing.append("unexpected non-FMC security/carveout observations")
+            elif required in (63, 127):
+                missing += sorted(new_fields - ext.keys())
+                if "security" in ext and bool(ext["security"][2]) != (required == 127):
+                    missing.append("generic loader role disagrees with descriptor selection")
         if row["format"] == 5:
             # Pre-start projection intentionally excludes all facts discovered
             # by the later providers. It is not a complete DeviceScope.
@@ -244,15 +275,7 @@ def parse(raw):
                 pre_missing.append("RM catalog digest")
             if "prestart" not in row:
                 pre_missing.append("prestart boundary")
-            required = row.get("auxiliary_required")
-            ext = row.get("extended", {})
-            pre_ext = {k:v for k,v in ext.items() if k in V4_FIELDS.values()}
-            if required in (63,127):
-                pre_missing += sorted(set(V4_FIELDS.values()) - pre_ext.keys())
-                if "security" in pre_ext and bool(pre_ext["security"][2]) != (required == 127):
-                    pre_missing.append("generic loader role disagrees with descriptor selection")
-            elif required == 1 and pre_ext:
-                pre_missing.append("unexpected non-FMC security/carveout observations")
+            pre_ext = {k:v for k,v in row.get("extended", {}).items() if k in V4_FIELDS.values()}
             row["prestart_complete"] = not pre_missing
             row["prestart_missing"] = pre_missing
             if not pre_missing:
@@ -275,17 +298,6 @@ def parse(raw):
             for first in range(0, 64, 8):
                 if str(first) not in ext.get("runlists", {}):
                     missing.append("runlist group " + str(first))
-        if row["format"] >= 4:
-            ext = row.get("extended", {})
-            required = row.get("auxiliary_required")
-            new_fields = set(V4_FIELDS.values())
-            if required == 1:
-                if new_fields & ext.keys():
-                    missing.append("unexpected non-FMC security/carveout observations")
-            elif required in (63, 127):
-                missing += sorted(new_fields - ext.keys())
-                if "security" in ext and bool(ext["security"][2]) != (required == 127):
-                    missing.append("generic loader role disagrees with descriptor selection")
         if row["format"] == 5 and "prestart" in row and "policy" in row.get("extended", {}):
             if bool(row["prestart"]["selection_bits"] & 2) != bool(row["extended"]["policy"][1]):
                 missing.append("copy policy differs from selected startup plan")

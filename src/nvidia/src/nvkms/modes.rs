@@ -190,7 +190,13 @@ const ESTABLISHED_DMT: [(u16, NvkmsModeTiming); 12] = {
         (0x0008, FALLBACK_MODES[2]), // DMT 10h
         (0x0100, FALLBACK_MODES[3]), // DMT 09h
         (0x2000, FALLBACK_MODES[4]), // DMT 04h
-        (0x0800, edid_raster(31_500, [640, 664, 704, 832], [480, 489, 492, 520], NEG)),
+        // 580.178.04 _nv000614kms excludes the eight-pixel/line borders
+        // from the sync positions. _nv003336kms keeps the established
+        // table's 72 Hz rate instead of recomputing it from the clock.
+        (0x0800, NvkmsModeTiming {
+            refresh_mhz: 72_000,
+            ..standard_dmt(640, 480, 72).unwrap()
+        }),
         (0x0400, edid_raster(31_500, [640, 656, 720, 840], [480, 481, 484, 500], NEG)),
         (0x0200, edid_raster(36_000, [800, 824, 896, 1024], [600, 601, 603, 625], POS)),
         (0x0080, edid_raster(50_000, [800, 856, 976, 1040], [600, 637, 643, 666], POS)),
@@ -264,6 +270,23 @@ pub const fn validate_mode_timing(
     Ok(())
 }
 
+// A base DTD and DisplayID Type I/VII both describe vertical timing in
+// field lines. Keep the odd total for the half-line in each interlaced
+// field. edid_raster counts both fields when deriving the refresh.
+fn detailed_raster(
+    clock: u32,
+    horizontal: [u32; 4],
+    [active, start, end, total]: [u32; 4],
+    flags: u32,
+) -> NvkmsModeTiming {
+    let vertical = if flags & MODE_FLAG_INTERLACE != 0 {
+        [2 * active, 2 * start, 2 * end, 2 * total + 1]
+    } else {
+        [active, start, end, total]
+    };
+    edid_raster(clock, horizontal, vertical, flags)
+}
+
 /// Decodes an 18-byte EDID Detailed Timing Descriptor (DTD) into `NvkmsModeTiming`.
 pub fn parse_dtd(
     dtd: &[u8],
@@ -274,7 +297,7 @@ pub fn parse_dtd(
     if dtd.len() < 18 {
         return None;
     }
-    let pclk_10khz = u16::from_le_bytes([dtd[0], dtd[1]]) as u32;
+    let pclk_10khz = crate::le::idx::u16(dtd, 0) as u32;
     if pclk_10khz == 0 {
         return None;
     }
@@ -307,31 +330,10 @@ pub fn parse_dtd(
         MODE_FLAG_PVSYNC
     };
 
-    let interlaced = (flags & MODE_FLAG_INTERLACE) != 0;
-    let hsync_start = hactive.saturating_add(hsync_off);
-    let hsync_end = hsync_start.saturating_add(hsync_width);
-    let htotal = hactive.saturating_add(hblank);
-    // EDID DTDs encode vertical active/blank/sync in field lines for interlaced modes;
-    // normalize interlaced vertical dimensions to full frame lines (matching drm_edid / NVKMS).
-    let v_scale = if interlaced { 2u32 } else { 1u32 };
-    let vdisplay_frame = vactive.saturating_mul(v_scale);
-    let vsync_start = vdisplay_frame.saturating_add(vsync_off.saturating_mul(v_scale));
-    let vsync_end = vsync_start.saturating_add(vsync_width.saturating_mul(v_scale));
-    let vtotal = vdisplay_frame
-        .saturating_add(vblank.saturating_mul(v_scale))
-        .saturating_add(if interlaced { 1 } else { 0 });
-
+    let hsync_start = hactive + hsync_off;
+    let vsync_start = vactive + vsync_off;
     let timing = NvkmsModeTiming {
-        pixel_clock_khz,
-        hdisplay: hactive,
-        hsync_start,
-        hsync_end,
-        htotal,
-        vdisplay: vdisplay_frame,
-        vsync_start,
-        vsync_end,
-        vtotal,
-        flags,
+        preferred: u8::from(preferred),
         width_mm: if w_mm != 0 { w_mm } else { fallback_w_mm },
         height_mm: if h_mm != 0 { h_mm } else { fallback_h_mm },
         // 580.178.04 _nv003335kms packs both 12-bit DTD dimensions. Its
@@ -343,12 +345,22 @@ pub fn parse_dtd(
             }
             (w, h) => [w as u16, h as u16],
         },
-        // The odd full-frame total includes both half-lines. Count both fields
-        // in the numerator so integer division cannot discard a half-line.
-        refresh_mhz: compute_refresh_mhz(pixel_clock_khz * v_scale, htotal, vtotal),
-        preferred: if preferred { 1 } else { 0 },
-        source: MODE_SOURCE_EDID,
-        pad: [0; 2],
+        ..detailed_raster(
+            pixel_clock_khz,
+            [
+                hactive,
+                hsync_start,
+                hsync_start + hsync_width,
+                hactive + hblank,
+            ],
+            [
+                vactive,
+                vsync_start,
+                vsync_start + vsync_width,
+                vactive + vblank,
+            ],
+            flags,
+        )
     };
     if validate_mode_timing(
         &timing,
@@ -366,7 +378,7 @@ pub fn parse_dtd(
 
 /// Match VESA DMT 1.0 Rev. 13 by resolution and nominal rate, including the
 /// reduced-blanking 120 Hz DMTs that have no assigned two-byte timing ID.
-fn standard_dmt(hdisplay: u32, vdisplay: u32, refresh_hz: u32) -> Option<NvkmsModeTiming> {
+const fn standard_dmt(hdisplay: u32, vdisplay: u32, refresh_hz: u32) -> Option<NvkmsModeTiming> {
     const PP: u32 = MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC;
     const NN: u32 = MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC;
     const NP: u32 = MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC;
@@ -551,12 +563,117 @@ fn synthesize_standard_timing(
     }
 }
 
-/// Exact CTA-861 Short Video Descriptor (VIC) timing lookup for common desktop/TV modes.
+/// The CTA-861-G timing for `vic` when it fits the limits the other EDID timing sources are
+/// held to. A code whose mode `NVKMS_IOCTL_VALIDATE_MODE_INDEX` can never accept is not
+/// offered, so an EDID holding only such codes still gets the fallback list.
 fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
-    // CTA-861 1080i formats with alternating half-lines share the field raster.
-    let interlaced_1080 = |clock, sync_start, total| {
+    let timing = cta_vic_table(vic, w_mm, h_mm)?;
+    validate_mode_timing(
+        &timing,
+        MAX_DISPLAY_WIDTH,
+        MAX_DISPLAY_HEIGHT,
+        MAX_PIXEL_CLOCK_KHZ,
+    )
+    .ok()?;
+    Some(timing)
+}
+
+/// Exact CTA-861-G Short Video Descriptor (VIC `1..=127`, `193..=219`) timing table
+/// matching stock 580.178.04 / 620.85.02 `EIA861B[]` + `RRx1kToPclk` + `NVT_TIMINGtoNvModeTimings`.
+fn cta_vic_table(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
+    const POS: u32 = MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC;
+    const NEG: u32 = MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC;
+    const NEG_I: u32 = NEG | MODE_FLAG_INTERLACE;
+    const POS_I: u32 = POS | MODE_FLAG_INTERLACE;
+
+    // CTA-861 Tables 1 and 2. Wider 480p and 576p formats multiply every
+    // horizontal interval. The high refresh variants change only the rate.
+    let progressive_480 = |refresh_mhz, scale: u32| {
         (
-            clock,
+            refresh_mhz,
+            720 * scale,
+            736 * scale,
+            798 * scale,
+            858 * scale,
+            480,
+            489,
+            495,
+            525,
+            NEG,
+        )
+    };
+    let sd_480 = |refresh_mhz, scale: u32, interlaced: bool, vfp: u32| {
+        let v_scale = if interlaced { 2 } else { 1 };
+        let vd = 240 * v_scale;
+        let vss = (240 + vfp) * v_scale;
+        let vt = if interlaced { 524 } else { 263 };
+        (
+            refresh_mhz,
+            1440 * scale,
+            1478 * scale,
+            1602 * scale,
+            1716 * scale,
+            vd,
+            vss,
+            vss + 3 * v_scale,
+            vt,
+            if interlaced { NEG_I } else { NEG },
+        )
+    };
+    let progressive_576 = |refresh_mhz, scale: u32| {
+        // The stock 580/620 EIA861B table reports positive VSync only for VICs 29 and 30.
+        let vpol = if scale == 2 {
+            MODE_FLAG_PVSYNC
+        } else {
+            MODE_FLAG_NVSYNC
+        };
+        (
+            refresh_mhz,
+            720 * scale,
+            732 * scale,
+            796 * scale,
+            864 * scale,
+            576,
+            581,
+            586,
+            625,
+            MODE_FLAG_NHSYNC | vpol,
+        )
+    };
+    let sd_576 = |refresh_mhz, scale: u32, interlaced: bool| {
+        let v_scale = if interlaced { 2 } else { 1 };
+        (
+            refresh_mhz,
+            1440 * scale,
+            1464 * scale,
+            1590 * scale,
+            1728 * scale,
+            288 * v_scale,
+            290 * v_scale,
+            293 * v_scale,
+            312 * v_scale,
+            if interlaced { NEG_I } else { NEG },
+        )
+    };
+    let progressive_720 = |refresh_mhz, width, hfp, total, vtotal, flags| {
+        let sync_start = width + hfp;
+        (
+            refresh_mhz,
+            width,
+            sync_start,
+            sync_start + 40,
+            total,
+            720,
+            725,
+            730,
+            vtotal,
+            flags,
+        )
+    };
+    // CTA-861 1080i formats with alternating half-lines share the field raster.
+    let interlaced_1080 = |refresh_mhz, sync_start, total| {
+        (
+            refresh_mhz,
             1920,
             sync_start,
             sync_start + 44,
@@ -564,15 +681,31 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
             1080,
             1084,
             1094,
-            1125,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC | MODE_FLAG_INTERLACE,
+            1124,
+            POS_I,
         )
     };
-    // CTA-861-G tables 1 and 2: all 2160p formats share a vertical raster,
-    // an 88-pixel horizontal sync pulse, and positive sync polarity.
-    let progressive_2160 = |clock, width, sync_start, total| {
+    let progressive_1080 = |refresh_mhz, width, hfp, total, vtotal| {
+        let sync_start = width + hfp;
         (
-            clock,
+            refresh_mhz,
+            width,
+            sync_start,
+            sync_start + 44,
+            total,
+            1080,
+            1084,
+            1089,
+            vtotal,
+            POS,
+        )
+    };
+    // CTA-861-G tables 1 and 2: all 2160p formats share an 88-pixel HSync pulse,
+    // VSync at lines 2168..2178, and positive sync polarity.
+    let progressive_2160 = |refresh_mhz, width, hfp, total, vtotal| {
+        let sync_start = width + hfp;
+        (
+            refresh_mhz,
             width,
             sync_start,
             sync_start + 88,
@@ -580,113 +713,54 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
             2160,
             2168,
             2178,
-            2250,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+            vtotal,
+            POS,
         )
     };
-    // (pclk_khz, hdisp, hss, hse, htot, vdisp, vss, vse, vtot, flags)
-    let (pclk, hd, hss, hse, ht, vd, vss, vse, vt, flags) = match vic {
-        1 => (
-            25_175,
-            640,
-            656,
-            752,
-            800,
-            480,
-            490,
-            492,
-            525,
-            MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC,
-        ),
-        2 | 3 => (
-            27_000,
-            720,
-            736,
-            798,
-            858,
-            480,
-            489,
-            495,
-            525,
-            MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC,
-        ),
-        4 => (
-            74_250,
-            1280,
-            1390,
-            1430,
-            1650,
-            720,
-            725,
-            730,
-            750,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
-        5 => interlaced_1080(74_250, 2008, 2200),
-        16 => (
-            148_500,
-            1920,
-            2008,
-            2052,
-            2200,
-            1080,
-            1084,
-            1089,
-            1125,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
-        19 => (
-            74_250,
-            1280,
-            1720,
-            1760,
-            1980,
-            720,
-            725,
-            730,
-            750,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
-        20 => interlaced_1080(74_250, 2448, 2640),
-        31 => (
-            148_500,
-            1920,
-            2448,
-            2492,
-            2640,
-            1080,
-            1084,
-            1089,
-            1125,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
-        32 => (
-            74_250,
-            1920,
-            2558,
-            2602,
-            2750,
-            1080,
-            1084,
-            1089,
-            1125,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
-        34 => (
-            74_250,
-            1920,
-            2008,
-            2052,
-            2200,
-            1080,
-            1084,
-            1089,
-            1125,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
+    let progressive_4320 = |refresh_mhz, width, hfp, total, vtotal| {
+        let sync_start = width + hfp;
+        (
+            refresh_mhz,
+            width,
+            sync_start,
+            sync_start + 176,
+            total,
+            4320,
+            4336,
+            4356,
+            vtotal,
+            POS,
+        )
+    };
+    // (refresh_mhz, hdisp, hss, hse, htot, vdisp, vss, vse, vtot, flags)
+    let (refresh_mhz, hd, hss, hse, ht, vd, vss, vse, vt, flags) = match vic {
+        1 => (59_940, 640, 656, 752, 800, 480, 490, 492, 525, NEG),
+        2 | 3 => progressive_480(59_940, 1),
+        4 | 69 => progressive_720(59_940, 1280, 110, 1650, 750, POS),
+        5 => interlaced_1080(59_940, 2008, 2200),
+        6 | 7 => sd_480(59_940, 1, true, 4),
+        8 | 9 => sd_480(59_940, 1, false, 4),
+        10 | 11 => sd_480(59_940, 2, true, 4),
+        12 | 13 => sd_480(59_940, 2, false, 5),
+        14 | 15 => progressive_480(59_940, 2),
+        16 | 76 => progressive_1080(59_940, 1920, 88, 2200, 1125),
+        17 | 18 => progressive_576(50_000, 1),
+        19 | 68 => progressive_720(50_000, 1280, 440, 1980, 750, POS),
+        20 => interlaced_1080(50_000, 2448, 2640),
+        21 | 22 => sd_576(50_000, 1, true),
+        23 | 24 => sd_576(50_000, 1, false),
+        25 | 26 => sd_576(50_000, 2, true),
+        27 | 28 => sd_576(50_000, 2, false),
+        29 | 30 => progressive_576(50_000, 2),
+        31 | 75 => progressive_1080(50_000, 1920, 528, 2640, 1125),
+        32 | 72 => progressive_1080(23_976, 1920, 638, 2750, 1125),
+        33 | 73 => progressive_1080(25_000, 1920, 528, 2640, 1125),
+        34 | 74 => progressive_1080(29_970, 1920, 88, 2200, 1125),
+        35 | 36 => progressive_480(59_940, 4),
+        37 | 38 => progressive_576(50_000, 4),
         // VIC 39 uses two equal 625-line fields and negative vertical sync.
         39 => (
-            72_000,
+            50_000,
             1920,
             1952,
             2120,
@@ -697,58 +771,100 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
             1250,
             MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC | MODE_FLAG_INTERLACE,
         ),
-        40 => interlaced_1080(148_500, 2448, 2640),
-        46 => interlaced_1080(148_500, 2008, 2200),
-        63 => (
-            297_000,
-            1920,
-            2008,
-            2052,
-            2200,
-            1080,
-            1084,
-            1089,
-            1125,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        40 => interlaced_1080(100_000, 2448, 2640),
+        41 | 70 => progressive_720(100_000, 1280, 440, 1980, 750, POS),
+        42 | 43 => progressive_576(100_000, 1),
+        44 | 45 => sd_576(100_000, 1, true),
+        46 => interlaced_1080(119_880, 2008, 2200),
+        47 | 71 => progressive_720(119_880, 1280, 110, 1650, 750, POS),
+        48 | 49 => progressive_480(119_880, 1),
+        50 | 51 => sd_480(119_880, 1, true, 4),
+        52 | 53 => progressive_576(200_000, 1),
+        54 | 55 => sd_576(200_000, 1, true),
+        56 | 57 => progressive_480(239_760, 1),
+        58 | 59 => sd_480(239_760, 1, true, 4),
+        60 | 65 => progressive_720(23_976, 1280, 1760, 3300, 750, POS),
+        61 | 66 => progressive_720(25_000, 1280, 2420, 3960, 750, POS),
+        // Stock 580/620 EIA861B encodes negative HSync on VIC 62 and positive on VIC 67.
+        62 => progressive_720(
+            29_970,
+            1280,
+            1760,
+            3300,
+            750,
+            MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC,
         ),
-        93 | 103 => progressive_2160(297_000, 3840, 5116, 5500),
-        94 | 104 => progressive_2160(297_000, 3840, 4896, 5280),
-        95 | 105 => progressive_2160(297_000, 3840, 4016, 4400),
-        96 | 106 => progressive_2160(594_000, 3840, 4896, 5280),
-        97 | 107 => progressive_2160(594_000, 3840, 4016, 4400),
-        98 => progressive_2160(297_000, 4096, 5116, 5500),
-        99 => progressive_2160(297_000, 4096, 5064, 5280),
-        100 => progressive_2160(297_000, 4096, 4184, 4400),
-        101 => progressive_2160(594_000, 4096, 5064, 5280),
-        102 => progressive_2160(594_000, 4096, 4184, 4400),
-        114 | 116 => progressive_2160(594_000, 3840, 5116, 5500),
-        115 => progressive_2160(594_000, 4096, 5116, 5500),
-        117 | 119 => progressive_2160(1_188_000, 3840, 4896, 5280),
-        118 | 120 => progressive_2160(1_188_000, 3840, 4016, 4400),
-        218 => progressive_2160(1_188_000, 4096, 4896, 5280),
-        219 => progressive_2160(1_188_000, 4096, 4184, 4400),
+        63 | 78 => progressive_1080(119_880, 1920, 88, 2200, 1125),
+        64 | 77 => progressive_1080(100_000, 1920, 528, 2640, 1125),
+        67 => progressive_720(29_970, 1280, 1760, 3300, 750, POS),
+        79 => progressive_720(23_976, 1680, 1360, 3300, 750, POS),
+        80 => progressive_720(25_000, 1680, 1228, 3168, 750, POS),
+        81 => progressive_720(29_970, 1680, 700, 2640, 750, POS),
+        82 => progressive_720(50_000, 1680, 260, 2200, 750, POS),
+        83 => progressive_720(59_940, 1680, 260, 2200, 750, POS),
+        84 => progressive_720(100_000, 1680, 60, 2000, 825, POS),
+        85 => progressive_720(119_880, 1680, 60, 2000, 825, POS),
+        86 => progressive_1080(23_976, 2560, 998, 3750, 1100),
+        87 => progressive_1080(25_000, 2560, 448, 3200, 1125),
+        88 => progressive_1080(29_970, 2560, 768, 3520, 1125),
+        89 => progressive_1080(50_000, 2560, 548, 3300, 1125),
+        90 => progressive_1080(59_940, 2560, 248, 3000, 1100),
+        91 => progressive_1080(100_000, 2560, 218, 2970, 1250),
+        92 => progressive_1080(119_880, 2560, 548, 3300, 1250),
+        93 | 103 => progressive_2160(23_976, 3840, 1276, 5500, 2250),
+        94 | 104 => progressive_2160(25_000, 3840, 1056, 5280, 2250),
+        95 | 105 => progressive_2160(29_970, 3840, 176, 4400, 2250),
+        96 | 106 => progressive_2160(50_000, 3840, 1056, 5280, 2250),
+        97 | 107 => progressive_2160(59_940, 3840, 176, 4400, 2250),
+        98 => progressive_2160(23_976, 4096, 1020, 5500, 2250),
+        99 => progressive_2160(25_000, 4096, 968, 5280, 2250),
+        100 => progressive_2160(29_970, 4096, 88, 4400, 2250),
+        101 => progressive_2160(50_000, 4096, 968, 5280, 2250),
+        102 => progressive_2160(59_940, 4096, 88, 4400, 2250),
+        108 | 109 => progressive_720(47_950, 1280, 960, 2500, 750, POS),
+        110 => progressive_720(47_950, 1680, 810, 2750, 750, POS),
+        111 | 112 => progressive_1080(47_950, 1920, 638, 2750, 1125),
+        113 => progressive_1080(47_950, 2560, 998, 3750, 1100),
+        114 | 116 => progressive_2160(47_950, 3840, 1276, 5500, 2250),
+        115 => progressive_2160(47_950, 4096, 1020, 5500, 2250),
+        117 | 119 => progressive_2160(100_000, 3840, 1056, 5280, 2250),
+        118 | 120 => progressive_2160(119_880, 3840, 176, 4400, 2250),
+        121 => progressive_2160(23_976, 5120, 1996, 7500, 2200),
+        122 => progressive_2160(25_000, 5120, 1696, 7200, 2200),
+        123 => progressive_2160(29_970, 5120, 664, 6000, 2200),
+        124 => progressive_2160(47_950, 5120, 746, 6250, 2475),
+        125 => progressive_2160(50_000, 5120, 1096, 6600, 2250),
+        126 => progressive_2160(59_940, 5120, 164, 5500, 2250),
+        127 => progressive_2160(100_000, 5120, 1096, 6600, 2250),
+        // Stock 580/620 EIA861B uses exact 120.000 Hz (not 119.880 Hz) for VIC 193.
+        193 => progressive_2160(120_000, 5120, 164, 5500, 2250),
+        194 | 202 => progressive_4320(23_976, 7680, 2552, 11_000, 4500),
+        195 | 203 => progressive_4320(25_000, 7680, 2352, 10_800, 4400),
+        196 | 204 => progressive_4320(29_970, 7680, 552, 9000, 4400),
+        197 | 205 => progressive_4320(47_950, 7680, 2552, 11_000, 4500),
+        198 | 206 => progressive_4320(50_000, 7680, 2352, 10_800, 4400),
+        199 | 207 => progressive_4320(59_940, 7680, 552, 9000, 4400),
+        200 | 208 => progressive_4320(100_000, 7680, 2112, 10_560, 4500),
+        201 | 209 => progressive_4320(119_880, 7680, 352, 8800, 4500),
+        210 => progressive_4320(23_976, 10_240, 1492, 12_500, 4950),
+        211 => progressive_4320(25_000, 10_240, 2492, 13_500, 4400),
+        212 => progressive_4320(29_970, 10_240, 288, 11_000, 4500),
+        213 => progressive_4320(47_950, 10_240, 1492, 12_500, 4950),
+        214 => progressive_4320(50_000, 10_240, 2492, 13_500, 4400),
+        215 => progressive_4320(59_940, 10_240, 288, 11_000, 4500),
+        216 => progressive_4320(100_000, 10_240, 2192, 13_200, 4500),
+        217 => progressive_4320(119_880, 10_240, 288, 11_000, 4500),
+        218 => progressive_2160(100_000, 4096, 800, 5280, 2250),
+        219 => progressive_2160(119_880, 4096, 88, 4400, 2250),
         _ => return None,
-    };
-    // A short descriptor selects the fractional field rate for the 24, 30,
-    // 48, 60 and 120 Hz formats. VICs 1 through 3 already have a nominal
-    // clock for 59.94 Hz. Keep integer-only formats such as 50 Hz unchanged.
-    let interlaced = flags & MODE_FLAG_INTERLACE != 0;
-    let fields = if interlaced { 2 } else { 1 };
-    let nominal_mhz = compute_refresh_mhz(pclk * fields, ht, vt);
-    let refresh_mhz = match nominal_mhz {
-        24_000 => 23_976,
-        30_000 => 29_970,
-        48_000 => 47_950,
-        60_000 => 59_940,
-        120_000 => 119_880,
-        _ => nominal_mhz,
     };
     // For interlaced SVDs the stock converter reports twice the integer field
     // total. Its clock calculation includes one extra line across both fields,
     // including for VIC 39. The reply retains the table's field rate.
-    let reported_vtotal = if interlaced { vt & !1 } else { vt };
-    let frame_pixels = u64::from(ht) * u64::from(reported_vtotal + u32::from(interlaced));
-    let divisor = 10_000_000 * u64::from(fields);
+    let interlaced = flags & MODE_FLAG_INTERLACE != 0;
+    let fields = if interlaced { 2u64 } else { 1u64 };
+    let frame_pixels = u64::from(ht) * u64::from(vt + u32::from(interlaced));
+    let divisor = 10_000_000 * fields;
     let clock_10khz = (frame_pixels * u64::from(refresh_mhz) + divisor / 2) / divisor;
     Some(NvkmsModeTiming {
         pixel_clock_khz: (clock_10khz * 10) as u32,
@@ -759,7 +875,7 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
         vdisplay: vd,
         vsync_start: vss,
         vsync_end: vse,
-        vtotal: reported_vtotal,
+        vtotal: vt,
         flags,
         width_mm: w_mm,
         height_mm: h_mm,
@@ -769,6 +885,145 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
         source: MODE_SOURCE_EDID,
         pad: [0; 2],
     })
+}
+
+/// Whether the bytes of an EDID block add up to 0.
+fn edid_block_intact(block: &[u8; 128]) -> bool {
+    block.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)) == 0
+}
+
+/// One data block of a CTA-861 extension: `len` is what its header says, `data` what the collection holds of it.
+struct CtaDataBlock<'a> {
+    tag: u8,
+    len: usize,
+    data: &'a [u8],
+}
+
+/// The data blocks of a CTA-861 extension (bytes 4 up to its first timing). 580.178.04 `_nv002493kms` enters the
+/// data-block decoder only for CTA revision >= 3; older revisions keep only their detailed timings.
+fn cta_data_blocks(block: &[u8; 128]) -> impl Iterator<Item = CtaDataBlock<'_>> {
+    let end = if block[1] >= 3 {
+        usize::from(block[2]).min(127)
+    } else {
+        0
+    };
+    let mut rest = block.get(4..end).unwrap_or_default();
+    core::iter::from_fn(move || {
+        let (&header, tail) = rest.split_first()?;
+        let len = usize::from(header & 0x1f);
+        let (data, next) = tail.split_at(len.min(tail.len()));
+        rest = next;
+        Some(CtaDataBlock {
+            tag: header >> 5,
+            len,
+            data,
+        })
+    })
+}
+
+/// Whether the display's first HDMI vendor block says that it takes 30 bits per pixel (`DC_30bit`; 615.71.09
+/// `GetHDMISupportCap`, `nvkms-hdmi.c`). Stock's parser drops a block that says it is longer than the collection by
+/// more than one byte (`parseCta861DataBlockInfo`, `nvt_edidext_861.c`).
+fn hdmi_deep_color_30(edid: &[u8]) -> bool {
+    let (blocks, _) = edid.as_chunks::<128>();
+    let Some((base, extensions)) = blocks.split_first() else {
+        return false;
+    };
+    extensions
+        .iter()
+        .take(usize::from(base[126]))
+        .filter(|blk| blk[0] == 0x02 && edid_block_intact(blk))
+        .flat_map(cta_data_blocks)
+        .filter(|block| block.len <= block.data.len() + 1)
+        .find(|block| block.tag == 3 && matches!(block.data, [0x03, 0x0c, 0x00, ..]))
+        .is_some_and(|block| block.data.get(5).is_some_and(|caps| caps & 0x10 != 0))
+}
+
+/// The most bits per component of an RGB output that the display takes, of the depths 6, 8 and 10 (`rgb444.maxBpc` of
+/// 615.71.09 `nvDpyGetOutputColorFormatInfo`, `nvkms-dpy.c`). `dp`: its signal is DisplayPort.
+fn max_rgb_bpc(edid: &[u8], dp: bool) -> u32 {
+    if !edid_base_block_valid(edid) {
+        return 8;
+    }
+    let deep = if hdmi_deep_color_30(edid) { 10 } else { 8 };
+    if !dp {
+        return deep;
+    }
+    let input = edid[20];
+    if input & 0x80 == 0 || (edid[18], edid[19]) < (1, 4) {
+        return 8;
+    }
+    // an adapter from DisplayPort to HDMI (interface HDMI-a or HDMI-b)
+    if matches!(input & 0xf, 2 | 3) && deep == 8 {
+        return 8;
+    }
+    match input >> 4 & 7 {
+        3..=6 => 10,
+        2 => 8,
+        // 6 bits, or a depth the EDID does not tell, which stock takes for less than 8 too
+        _ => 6,
+    }
+}
+
+/// The output depth that `struct NvKmsDpyOutputColorParams` of a 615 or later client asks for: `format` at 0,
+/// `formatSpecified` at 4, `bpc` at 8, `bpcSpecified` at 12. `Ok(None)`: it names no depth. An error: the output cannot
+/// have that color (615.71.09 `GetDpyOutputColor` and `ValidateDpyOutputColor`, `nvkms-modepool.c`): the display does
+/// not take the depth, or it is not one of nvdriver's outputs, which are RGB with 8 or 10 bits (stock divergence
+/// SD-3536). So RGB without a depth is an error too on a display that takes 6 bits only.
+pub fn requested_output_bpc(edid: &[u8], dp: bool, color: &[u8; 16]) -> Result<Option<u32>, i32> {
+    const FORMAT_RGB: u32 = 0;
+    let max = max_rgb_bpc(edid, dp);
+    if color[4] != 0 && (crate::le::idx::u32(color, 0) != FORMAT_RGB || max < 8) {
+        return Err(EINVAL);
+    }
+    if color[12] == 0 {
+        return Ok(None);
+    }
+    match crate::le::idx::u32(color, 8) {
+        bpc @ (8 | 10) if bpc <= max => Ok(Some(bpc)),
+        _ => Err(EINVAL),
+    }
+}
+
+// HDMI 1.4b VSDB extended video codes 1..=4 share these CTA rasters.
+// HDMI VIC 4 uses the integer 24 Hz clock for the same raster as CTA VIC 98.
+const HDMI_TO_CTA: [u8; 4] = [95, 94, 93, 98];
+
+fn record_hdmi_vics(payload: &[u8], order: &mut [u8; HDMI_TO_CTA.len()]) {
+    // HDMI Licensing OUI, physical address, capabilities, TMDS clock and flags.
+    let [0x03, 0x0c, 0x00, _, _, _, _, flags, rest @ ..] = payload else {
+        return;
+    };
+    if flags & 0x20 == 0 {
+        return;
+    }
+    // Interlaced latency fields can only follow the progressive pair.
+    let latency_bytes = match flags & 0xc0 {
+        0xc0 => 4,
+        0x80 => 2,
+        _ => 0,
+    };
+    let Some([_, lengths, data @ ..]) = rest.get(latency_bytes..) else {
+        return;
+    };
+    // HDMI_VIC_LEN occupies the top three bits. Ignore any following 3D data.
+    let Some(codes) = data.get(..usize::from(lengths >> 5)) else {
+        return;
+    };
+    for &code in codes {
+        let Some(&vic) = HDMI_TO_CTA.get(usize::from(code.wrapping_sub(1))) else {
+            continue;
+        };
+        // 580.178.04 _nv003348kms moves each HDMI timing to the front.
+        // Keep only its first occurrence in that reversed order.
+        let mut next = vic;
+        for slot in order.iter_mut() {
+            core::mem::swap(slot, &mut next);
+            if next == vic || next == 0 {
+                break;
+            }
+        }
+    }
 }
 
 /// Fingerprint the raster and the reported rate used by NVKMS vertical range validation.
@@ -788,12 +1043,11 @@ fn mode_timing_hash(m: &NvkmsModeTiming) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut i = 0;
     while i < fields.len() {
-        let bytes = fields[i].to_le_bytes();
-        let mut b = 0;
-        while b < 4 {
-            h ^= bytes[b] as u64;
+        let mut shift = 0u32;
+        while shift < 32 {
+            h ^= ((fields[i] >> shift) & 0xff) as u64;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            b += 1;
+            shift += 8;
         }
         i += 1;
     }
@@ -804,9 +1058,10 @@ fn mode_timing_hash(m: &NvkmsModeTiming) -> u64 {
 const MODE_BATCH: usize = 48;
 // A base descriptor contains one DTD or up to six standard timings. Each
 // extension holds at most six detailed timings. visit() offers each one-byte
-// CTA VIC at most once across the EDID, even if several blocks advertise it.
+// CTA VIC at most once, plus four HDMI codes per retained CTA extension.
 const BASE_OFFERS: usize = 4 * 6 + 8 + ESTABLISHED_DMT.len();
-const MAX_OFFERS: usize = BASE_OFFERS + 6 * u8::MAX as usize + 256;
+const MAX_VIDEO_CODES: usize = 256 + 2 * HDMI_TO_CTA.len();
+const MAX_OFFERS: usize = BASE_OFFERS + 6 * u8::MAX as usize + MAX_VIDEO_CODES;
 
 fn batch_contains(keys: &[u64], clocks: &[u32], key: u64, clock: u32) -> bool {
     // The original selector cached fingerprints for the first 48 modes and
@@ -828,12 +1083,14 @@ fn displayid_detailed_timing(
     w_mm: u32,
     h_mm: u32,
 ) -> Option<NvkmsModeTiming> {
-    // This path exposes ordinary progressive, non-stereo timings.
-    if d[3] & 0x70 != 0 {
+    // Both R580 DisplayID decoders read the field scan flag from bit 4.
+    // Keep stereo outside this path.
+    if d[3] & 0x60 != 0 {
         return None;
     }
-    let word = |lo, hi| u32::from(u16::from_le_bytes([lo, hi])) + 1;
-    let clock = (u32::from_le_bytes([d[0], d[1], d[2], 0]) + 1) * clock_unit;
+    let word = |lo: u8, hi: u8| u32::from(crate::le::idx::u16(&[lo, hi], 0)) + 1;
+    let clock =
+        ((u32::from(d[0]) | (u32::from(d[1]) << 8) | (u32::from(d[2]) << 16)) + 1) * clock_unit;
     let hdisplay = word(d[4], d[5]);
     let htotal = hdisplay + word(d[6], d[7]);
     let hsync_start = hdisplay + word(d[8], d[9] & 0x7f);
@@ -850,25 +1107,32 @@ fn displayid_detailed_timing(
     } else {
         MODE_FLAG_NVSYNC
     };
+    let scan = if d[3] & 0x10 != 0 {
+        MODE_FLAG_INTERLACE
+    } else {
+        0
+    };
     let timing = NvkmsModeTiming {
-        pixel_clock_khz: clock,
-        hdisplay,
-        hsync_start,
-        hsync_end: hsync_start + word(d[10], d[11]),
-        htotal,
-        vdisplay,
-        vsync_start,
-        vsync_end: vsync_start + word(d[18], d[19]),
-        vtotal,
-        flags: hpol | vpol,
         width_mm: w_mm,
         height_mm: h_mm,
-        image_size_mm: [0; 2],
-        refresh_mhz: compute_refresh_mhz(clock, htotal, vtotal),
         // Type VII revision 2 reuses bit 7 for YCbCr 4:2:0 support.
         preferred: u8::from(revision < 2 && d[3] & 0x80 != 0),
-        source: MODE_SOURCE_EDID,
-        pad: [0; 2],
+        ..detailed_raster(
+            clock,
+            [
+                hdisplay,
+                hsync_start,
+                hsync_start + word(d[10], d[11]),
+                htotal,
+            ],
+            [
+                vdisplay,
+                vsync_start,
+                vsync_start + word(d[18], d[19]),
+                vtotal,
+            ],
+            hpol | vpol | scan,
+        )
     };
     validate_mode_timing(
         &timing,
@@ -918,7 +1182,7 @@ fn offer_displayid_modes(
 }
 
 /// Enumerates EDID modes (base DTDs, CTA and DisplayID extension timings, Standard Timings,
-/// Established Timings, and VESA fallback) and writes mode `mode_index` into `out`.
+/// Established Timings, HDMI vendor timings, and VESA fallback) and writes mode `mode_index` into `out`.
 ///
 /// Returns:
 /// - `0` when `mode_index` is valid and written into `out`
@@ -985,26 +1249,26 @@ impl EdidTimings<'_> {
     fn upper_bound(&self) -> u32 {
         // Each additional descriptor occupies a DTD slot and can supply six modes.
         let mut upper = BASE_MODE_SLOTS + 5 * self.additional_standard_descriptors().count() as u32;
-        let mut svd_bytes = 0;
+        let mut video_bytes = 0;
         for blk in self.extensions {
             if blk[0] == 0x02 {
                 let start = u32::from(blk[2]).min(127);
                 if start >= 4 {
-                    // Counting headers and invalid SVD bytes can only overestimate.
-                    svd_bytes += start - 4;
+                    // Counting headers and invalid video codes can only overestimate.
+                    video_bytes += start - 4;
                     upper += (127 - start) / 18;
                 }
             } else if blk[0] == 0x70 {
                 upper += (u32::from(blk[2]) / 20).min(6);
             }
         }
-        upper + svd_bytes.min(256)
+        upper + video_bytes.min(MAX_VIDEO_CODES as u32)
     }
 
     // Each pass consumes 48 distinct timings or finishes the lookup. Mark
     // later occurrences of that batch by ordinal so subsequent passes can
     // skip them. At the kernel entry (2,048 bytes, 15 extensions), at most
-    // BASE_OFFERS + 15 * 6 + 256 = 390 candidates need at most nine passes.
+    // BASE_OFFERS + 15 * 6 + 264 = 398 candidates need at most nine passes.
     // This also bounds end-of-list lookups and candidates later rejected by KMS.
     #[inline(never)]
     fn select<const BATCH: usize, const WORDS: usize>(
@@ -1053,7 +1317,6 @@ impl EdidTimings<'_> {
                 count += 1;
                 if count - 1 == target {
                     *out = mode;
-                    out.source = MODE_SOURCE_EDID;
                     return true;
                 }
                 false
@@ -1069,9 +1332,18 @@ impl EdidTimings<'_> {
 
     // Visit detailed and standard timings in source order. A repeated short
     // video code always decodes to the same timing for this monitor.
-    fn visit(&self, mut offer: impl FnMut(NvkmsModeTiming) -> bool) -> bool {
+    // Keep the extension parser's scratch space out of select's 48-entry key array frame.
+    #[inline(never)]
+    fn visit(&self, mut emit: impl FnMut(NvkmsModeTiming) -> bool) -> bool {
         #[cfg(test)]
         tests::TIMING_VISITS.set(tests::TIMING_VISITS.get() + 1);
+        let mut ordinary = false;
+        let mut offer = |mut mode: NvkmsModeTiming| {
+            ordinary = true;
+            // Established timings may reuse a VESA raster from FALLBACK_MODES.
+            mode.source = MODE_SOURCE_EDID;
+            emit(mode)
+        };
         let edid = self.base;
         // E-EDID 1.4 Table 3.12: a single nonzero byte encodes an aspect ratio.
         let (w_mm, h_mm) = match (edid[21], edid[22]) {
@@ -1097,33 +1369,26 @@ impl EdidTimings<'_> {
 
         // 2. CTA or DisplayID timings in extension order.
         let mut seen_vics = [0u64; 4];
+        // 580.178.04 _nv000681kms and _nv002498kms retain the first and
+        // last CTA collections, each with up to four vendor-specific blocks.
+        let mut hdmi = [[0; HDMI_TO_CTA.len()]; 2];
+        let mut hdmi_slot = 0;
         for blk in self.extensions {
-            let mut sum: u8 = 0;
-            let mut b = 0;
-            while b < 128 {
-                sum = sum.wrapping_add(blk[b]);
-                b += 1;
-            }
-            if sum == 0 && blk[0] == 0x70 && offer_displayid_modes(blk, w_mm, h_mm, &mut offer) {
+            let intact = edid_block_intact(blk);
+            if intact && blk[0] == 0x70 && offer_displayid_modes(blk, w_mm, h_mm, &mut offer) {
                 return true;
             }
-            if sum == 0 && blk[0] == 0x02 {
+            if intact && blk[0] == 0x02 {
+                let order = &mut hdmi[hdmi_slot];
+                *order = [0; HDMI_TO_CTA.len()];
+                hdmi_slot = 1;
+                let mut vendors = 0;
                 let dtd_start = (blk[2] as usize).min(127);
                 // 2a. CTA-861 Data Block Collection (bytes 4..dtd_start): decode Video Data
                 // Blocks (tag 2) Short Video Descriptors (VICs) for VIC-only modes (e.g. 4K60).
-                let mut pos = 4usize;
-                // 580.178.04 _nv002493kms enters the data-block decoder
-                // only for CTA revision >= 3. Older revisions retain DTDs.
-                while blk[1] >= 3 && pos < dtd_start {
-                    let hdr = blk[pos];
-                    let tag = (hdr >> 5) & 0x7;
-                    let len = (hdr & 0x1f) as usize;
-                    pos += 1;
-                    let end = pos.saturating_add(len).min(dtd_start);
-                    if tag == 2 {
-                        let mut j = pos;
-                        while j < end {
-                            let svd = blk[j];
+                for block in cta_data_blocks(blk) {
+                    if block.tag == 2 {
+                        for &svd in block.data {
                             // CTA-861-G: 1..=64 mask bit 7 (native flag); 129..=192 also mask bit 7.
                             let vic = if (svd & 0x7f) <= 64 { svd & 0x7f } else { svd };
                             let word = &mut seen_vics[usize::from(vic / 64)];
@@ -1136,10 +1401,17 @@ impl EdidTimings<'_> {
                                     return true;
                                 }
                             }
-                            j += 1;
+                        }
+                    } else if block.tag == 3 && vendors < 4 {
+                        if block.len < 3 {
+                            // A vendor block without an OUI invalidates the collection.
+                            *order = [0; HDMI_TO_CTA.len()];
+                            vendors = 4;
+                        } else if block.data.len() == block.len {
+                            vendors += 1;
+                            record_hdmi_vics(block.data, order);
                         }
                     }
-                    pos = end;
                 }
                 // 2b. CTA-861 extension DTDs (bytes dtd_start..127).
                 let mut dtd_off = dtd_start;
@@ -1196,6 +1468,28 @@ impl EdidTimings<'_> {
                     return true;
                 }
             }
+        }
+
+        // 5. Append HDMI vendor timings in stock priority order within the
+        // list. Keep existing indices and preferred DTDs on duplicate rasters.
+        for &vic in hdmi.iter().rev().flatten() {
+            if vic != 0
+                && let Some(mut mode) = cta_vic_timing(vic, w_mm, h_mm)
+            {
+                if vic == 98 {
+                    mode.pixel_clock_khz = 297_000;
+                    mode.refresh_mhz = 24_000;
+                }
+                if emit(mode) {
+                    return true;
+                }
+            }
+        }
+        // Command 7 checks frequency limits after selecting by index. If the
+        // new vendor codes are the only EDID modes, keep the old fallback
+        // list reachable for callers that cannot use 24–30 Hz.
+        if !ordinary && hdmi.iter().any(|codes| codes[0] != 0) {
+            return FALLBACK_MODES.iter().copied().any(emit);
         }
         false
     }
@@ -1406,16 +1700,72 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cta_1080i_video_codes_report_the_wire_raster_and_field_rate() {
+    fn cta_video_edid(vics: &[u8]) -> std::vec::Vec<u8> {
+        assert!(vics.len() <= 31);
         let mut base = established_edid([0; 3]);
         base[126] = 1;
         update_block_checksum(&mut base);
         let mut ext = [0u8; 128];
-        ext[..10].copy_from_slice(&[2, 3, 10, 0, 0x45, 0x85, 20, 39, 40, 46]);
+        let len = vics.len() as u8;
+        ext[..5].copy_from_slice(&[2, 3, 5 + len, 0, 0x40 | len]);
+        ext[5..5 + vics.len()].copy_from_slice(vics);
         update_block_checksum(&mut ext);
-        let edid = [base, ext].concat();
+        [base, ext].concat()
+    }
 
+    #[test]
+    fn cta_480p_and_576p_aspect_pairs_select_their_wire_rasters() {
+        let v480 = [480, 489, 495, 525];
+        let v576 = [576, 581, 586, 625];
+        let h480 = [720, 736, 798, 858];
+        let h576 = [720, 732, 796, 864];
+        let neg = MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC;
+        let pos_v = MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC;
+        // The two picture aspect ratios encode the same timings.
+        #[rustfmt::skip]
+        let cases = [
+            ([17, 18], 27_000, 50_000, h576, v576, neg),
+            ([2, 3], 27_000, 59_940, h480, v480, neg),
+            ([14, 15], 54_000, 59_940, [1440, 1472, 1596, 1716], v480, neg),
+            ([29, 30], 54_000, 50_000, [1440, 1464, 1592, 1728], v576, pos_v),
+            ([35, 36], 108_000, 59_940, [2880, 2944, 3192, 3432], v480, neg),
+            ([37, 38], 108_000, 50_000, [2880, 2928, 3184, 3456], v576, neg),
+            ([42, 43], 54_000, 100_000, h576, v576, neg),
+            ([48, 49], 54_000, 119_880, h480, v480, neg),
+            ([52, 53], 108_000, 200_000, h576, v576, neg),
+            ([56, 57], 108_000, 239_760, h480, v480, neg),
+        ];
+        let mut mode = NvkmsModeTiming::default();
+        for ([a, b], clock, rate, h, v, flags) in cases {
+            for edid in [
+                cta_video_edid(&[a]),
+                cta_video_edid(&[b]),
+                cta_video_edid(&[a | 0x80, b]),
+            ] {
+                assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+                assert_eq!(
+                    (mode.pixel_clock_khz, mode.refresh_mhz),
+                    (clock, rate),
+                    "VICs {a}/{b}"
+                );
+                assert_eq!(
+                    [mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal],
+                    h
+                );
+                assert_eq!(
+                    [mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal],
+                    v
+                );
+                assert_eq!(mode.flags, flags);
+                assert_eq!(mode.source, MODE_SOURCE_EDID);
+                assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn cta_1080i_video_codes_report_the_wire_raster_and_field_rate() {
+        let edid = cta_video_edid(&[0x85, 20, 39, 40, 46]);
         let mut mode = NvkmsModeTiming::default();
         let pos = MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC | MODE_FLAG_INTERLACE;
         let neg_v = MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC | MODE_FLAG_INTERLACE;
@@ -1462,6 +1812,258 @@ mod tests {
             .is_ok());
         }
         assert_eq!(validate_mode_index_from_edid(&edid, 5, &mut mode), 1);
+    }
+
+    #[test]
+    fn cta_720p_and_1080p_video_codes_match_stock_rasters_and_polarities() {
+        let pos = MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC;
+        let neg_h = MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC;
+        let v720 = [720, 725, 730, 750];
+        let v1080 = [1080, 1084, 1089, 1125];
+        #[rustfmt::skip]
+        let cases: &[(&[u8], u32, u32, [u32; 4], [u32; 4], u32)] = &[
+            // 1280x720p (16:9 and 64:27 pairs plus VIC 62 negative-HSync quirk)
+            (&[4, 69], 74_180, 59_940, [1280, 1390, 1430, 1650], v720, pos),
+            (&[19, 68], 74_250, 50_000, [1280, 1720, 1760, 1980], v720, pos),
+            (&[41, 70], 148_500, 100_000, [1280, 1720, 1760, 1980], v720, pos),
+            (&[47, 71], 148_350, 119_880, [1280, 1390, 1430, 1650], v720, pos),
+            (&[60, 65], 59_340, 23_976, [1280, 3040, 3080, 3300], v720, pos),
+            (&[61, 66], 74_250, 25_000, [1280, 3700, 3740, 3960], v720, pos),
+            (&[62], 74_180, 29_970, [1280, 3040, 3080, 3300], v720, neg_h),
+            (&[67], 74_180, 29_970, [1280, 3040, 3080, 3300], v720, pos),
+            (&[108, 109], 89_910, 47_950, [1280, 2240, 2280, 2500], v720, pos),
+            // 1680x720p (64:27)
+            (&[79], 59_340, 23_976, [1680, 3040, 3080, 3300], v720, pos),
+            (&[80], 59_400, 25_000, [1680, 2908, 2948, 3168], v720, pos),
+            (&[81], 59_340, 29_970, [1680, 2380, 2420, 2640], v720, pos),
+            (&[82], 82_500, 50_000, [1680, 1940, 1980, 2200], v720, pos),
+            (&[83], 98_900, 59_940, [1680, 1940, 1980, 2200], v720, pos),
+            (&[84], 165_000, 100_000, [1680, 1740, 1780, 2000], [720, 725, 730, 825], pos),
+            (&[85], 197_800, 119_880, [1680, 1740, 1780, 2000], [720, 725, 730, 825], pos),
+            (&[110], 98_900, 47_950, [1680, 2490, 2530, 2750], v720, pos),
+            // 1920x1080p (16:9 and 64:27 pairs, including VIC 33 25 Hz and VIC 64 100 Hz)
+            (&[32, 72], 74_180, 23_976, [1920, 2558, 2602, 2750], v1080, pos),
+            (&[33, 73], 74_250, 25_000, [1920, 2448, 2492, 2640], v1080, pos),
+            (&[34, 74], 74_180, 29_970, [1920, 2008, 2052, 2200], v1080, pos),
+            (&[111, 112], 148_350, 47_950, [1920, 2558, 2602, 2750], v1080, pos),
+            (&[31, 75], 148_500, 50_000, [1920, 2448, 2492, 2640], v1080, pos),
+            (&[16, 76], 148_350, 59_940, [1920, 2008, 2052, 2200], v1080, pos),
+            (&[64, 77], 297_000, 100_000, [1920, 2448, 2492, 2640], v1080, pos),
+            (&[63, 78], 296_700, 119_880, [1920, 2008, 2052, 2200], v1080, pos),
+            // 2560x1080p (64:27 ultrawide)
+            (&[86], 98_900, 23_976, [2560, 3558, 3602, 3750], [1080, 1084, 1089, 1100], pos),
+            (&[87], 90_000, 25_000, [2560, 3008, 3052, 3200], v1080, pos),
+            (&[88], 118_680, 29_970, [2560, 3328, 3372, 3520], v1080, pos),
+            (&[113], 197_790, 47_950, [2560, 3558, 3602, 3750], [1080, 1084, 1089, 1100], pos),
+            (&[89], 185_630, 50_000, [2560, 3108, 3152, 3300], v1080, pos),
+            (&[90], 197_800, 59_940, [2560, 2808, 2852, 3000], [1080, 1084, 1089, 1100], pos),
+            (&[91], 371_250, 100_000, [2560, 2778, 2822, 2970], [1080, 1084, 1089, 1250], pos),
+            (&[92], 494_510, 119_880, [2560, 3108, 3152, 3300], [1080, 1084, 1089, 1250], pos),
+        ];
+        let mut mode = NvkmsModeTiming::default();
+        for &(vics, clock, rate, h, v, flags) in cases {
+            let edid = cta_video_edid(vics);
+            assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+            assert_eq!(
+                (mode.pixel_clock_khz, mode.refresh_mhz),
+                (clock, rate),
+                "VICs {vics:?}"
+            );
+            assert_eq!(
+                [mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal],
+                h,
+                "VICs {vics:?}"
+            );
+            assert_eq!(
+                [mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal],
+                v,
+                "VICs {vics:?}"
+            );
+            assert_eq!(mode.flags, flags, "VICs {vics:?}");
+            assert_eq!(
+                validate_mode_timing(
+                    &mode,
+                    MAX_DISPLAY_WIDTH,
+                    MAX_DISPLAY_HEIGHT,
+                    MAX_PIXEL_CLOCK_KHZ
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                validate_mode_index_from_edid(&edid, 1, &mut mode),
+                1,
+                "VICs {vics:?} should collapse identical aspect-pair rasters"
+            );
+        }
+    }
+
+    #[test]
+    fn cta_480i_240p_576i_288p_and_5k_8k_video_codes_match_stock_table() {
+        let neg = MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC;
+        let neg_i = neg | MODE_FLAG_INTERLACE;
+        let pos = MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC;
+        let h1440_480 = [1440, 1478, 1602, 1716];
+        let h2880_480 = [2880, 2956, 3204, 3432];
+        let v480i = [480, 488, 494, 524];
+        let h1440_576 = [1440, 1464, 1590, 1728];
+        let h2880_576 = [2880, 2928, 3180, 3456];
+        let v576i = [576, 580, 586, 624];
+        let v288p = [288, 290, 293, 312];
+        #[rustfmt::skip]
+        let cases: &[(&[u8], u32, u32, [u32; 4], [u32; 4], u32)] = &[
+            // 480i and 240p (note VIC 12/13 use vfp=5 while VIC 8/9 use vfp=4)
+            (&[6, 7], 27_000, 59_940, h1440_480, v480i, neg_i),
+            (&[8, 9], 27_050, 59_940, h1440_480, [240, 244, 247, 263], neg),
+            (&[10, 11], 54_000, 59_940, h2880_480, v480i, neg_i),
+            (&[12, 13], 54_100, 59_940, h2880_480, [240, 245, 248, 263], neg),
+            (&[50, 51], 54_000, 119_880, h1440_480, v480i, neg_i),
+            (&[58, 59], 108_000, 239_760, h1440_480, v480i, neg_i),
+            // 576i and 288p
+            (&[21, 22], 27_000, 50_000, h1440_576, v576i, neg_i),
+            (&[23, 24], 26_960, 50_000, h1440_576, v288p, neg),
+            (&[25, 26], 54_000, 50_000, h2880_576, v576i, neg_i),
+            (&[27, 28], 53_910, 50_000, h2880_576, v288p, neg),
+            (&[44, 45], 54_000, 100_000, h1440_576, v576i, neg_i),
+            (&[54, 55], 108_000, 200_000, h1440_576, v576i, neg_i),
+            // 5120x2160p (5K2K; VIC 193 reports exact 120.000 Hz in stock EIA861B)
+            (&[121], 395_600, 23_976, [5120, 7116, 7204, 7500], [2160, 2168, 2178, 2200], pos),
+            (&[122], 396_000, 25_000, [5120, 6816, 6904, 7200], [2160, 2168, 2178, 2200], pos),
+            (&[123], 395_600, 29_970, [5120, 5784, 5872, 6000], [2160, 2168, 2178, 2200], pos),
+            (&[124], 741_730, 47_950, [5120, 5866, 5954, 6250], [2160, 2168, 2178, 2475], pos),
+            (&[125], 742_500, 50_000, [5120, 6216, 6304, 6600], [2160, 2168, 2178, 2250], pos),
+            (&[126], 741_760, 59_940, [5120, 5284, 5372, 5500], [2160, 2168, 2178, 2250], pos),
+            (&[127], 1_485_000, 100_000, [5120, 6216, 6304, 6600], [2160, 2168, 2178, 2250], pos),
+            (&[193], 1_485_000, 120_000, [5120, 5284, 5372, 5500], [2160, 2168, 2178, 2250], pos),
+            // 7680x4320p (8K) and 10240x4320p (10K)
+            (&[194, 202], 1_186_810, 23_976, [7680, 10_232, 10_408, 11_000], [4320, 4336, 4356, 4500], pos),
+            (&[195, 203], 1_188_000, 25_000, [7680, 10_032, 10_208, 10_800], [4320, 4336, 4356, 4400], pos),
+            (&[196, 204], 1_186_810, 29_970, [7680, 8232, 8408, 9000], [4320, 4336, 4356, 4400], pos),
+            (&[197, 205], 2_373_530, 47_950, [7680, 10_232, 10_408, 11_000], [4320, 4336, 4356, 4500], pos),
+            (&[198, 206], 2_376_000, 50_000, [7680, 10_032, 10_208, 10_800], [4320, 4336, 4356, 4400], pos),
+            (&[199, 207], 2_373_620, 59_940, [7680, 8232, 8408, 9000], [4320, 4336, 4356, 4400], pos),
+            (&[200, 208], 4_752_000, 100_000, [7680, 9792, 9968, 10_560], [4320, 4336, 4356, 4500], pos),
+            (&[201, 209], 4_747_250, 119_880, [7680, 8032, 8208, 8800], [4320, 4336, 4356, 4500], pos),
+            (&[210], 1_483_520, 23_976, [10_240, 11_732, 11_908, 12_500], [4320, 4336, 4356, 4950], pos),
+            (&[211], 1_485_000, 25_000, [10_240, 12_732, 12_908, 13_500], [4320, 4336, 4356, 4400], pos),
+            (&[212], 1_483_520, 29_970, [10_240, 10_528, 10_704, 11_000], [4320, 4336, 4356, 4500], pos),
+            (&[213], 2_966_910, 47_950, [10_240, 11_732, 11_908, 12_500], [4320, 4336, 4356, 4950], pos),
+            (&[214], 2_970_000, 50_000, [10_240, 12_732, 12_908, 13_500], [4320, 4336, 4356, 4400], pos),
+            (&[215], 2_967_030, 59_940, [10_240, 10_528, 10_704, 11_000], [4320, 4336, 4356, 4500], pos),
+            (&[216], 5_940_000, 100_000, [10_240, 12_432, 12_608, 13_200], [4320, 4336, 4356, 4500], pos),
+            (&[217], 5_934_060, 119_880, [10_240, 10_528, 10_704, 11_000], [4320, 4336, 4356, 4500], pos),
+        ];
+        let mut mode = NvkmsModeTiming::default();
+        for &(vics, clock, rate, h, v, flags) in cases {
+            let edid = cta_video_edid(vics);
+            if clock > MAX_PIXEL_CLOCK_KHZ {
+                // In the table, but not offered: the ioctl could never accept it.
+                for &vic in vics {
+                    assert!(cta_vic_timing(vic, 0, 0).is_none(), "VIC {vic}");
+                }
+                mode = cta_vic_table(vics[0], 0, 0).unwrap_or_else(|| panic!("VICs {vics:?}"));
+            } else {
+                assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+                assert_eq!(
+                    validate_mode_index_from_edid(&edid, 1, &mut NvkmsModeTiming::default()),
+                    1,
+                    "VICs {vics:?}"
+                );
+            }
+            assert_eq!(
+                (mode.pixel_clock_khz, mode.refresh_mhz),
+                (clock, rate),
+                "VICs {vics:?}"
+            );
+            assert_eq!(
+                [mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal],
+                h,
+                "VICs {vics:?}"
+            );
+            assert_eq!(
+                [mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal],
+                v,
+                "VICs {vics:?}"
+            );
+            assert_eq!(mode.flags, flags, "VICs {vics:?}");
+        }
+    }
+
+    #[test]
+    fn cta_video_codes_above_the_clock_limit_do_not_replace_the_fallback_list() {
+        let mut mode = NvkmsModeTiming::default();
+        // VIC 200 (7680x4320 at 100 Hz) needs 4,752 MHz, above MAX_PIXEL_CLOCK_KHZ.
+        let only_over_limit = cta_video_edid(&[200]);
+        let fallback_count = FALLBACK_MODES.len() as u32;
+        for index in 0..fallback_count {
+            assert_eq!(
+                validate_mode_index_from_edid(&only_over_limit, index, &mut mode),
+                0
+            );
+            assert_eq!(mode.source, MODE_SOURCE_VESA, "index {index}");
+        }
+        assert_eq!(
+            validate_mode_index_from_edid(&only_over_limit, fallback_count, &mut mode),
+            1
+        );
+
+        // A usable code beside it is the only mode offered.
+        let mixed = cta_video_edid(&[200, 16]);
+        assert_eq!(validate_mode_index_from_edid(&mixed, 0, &mut mode), 0);
+        assert_eq!(
+            (mode.hdisplay, mode.vdisplay, mode.source),
+            (1920, 1080, MODE_SOURCE_EDID)
+        );
+        assert_eq!(validate_mode_index_from_edid(&mixed, 1, &mut mode), 1);
+    }
+
+    #[test]
+    fn cta_vic_table_covers_every_valid_code_and_rejects_forbidden_and_reserved() {
+        let mut valid_count = 0usize;
+        let mut offered_count = 0usize;
+        for vic in 0u8..=255 {
+            let expected_some = (1..=127).contains(&vic) || (193..=219).contains(&vic);
+            let res = cta_vic_table(vic, 600, 340);
+            assert_eq!(res.is_some(), expected_some, "VIC {vic}");
+            let offered = cta_vic_timing(vic, 600, 340);
+            assert_eq!(
+                offered.is_some(),
+                res.is_some_and(|m| m.pixel_clock_khz <= MAX_PIXEL_CLOCK_KHZ),
+                "VIC {vic}"
+            );
+            offered_count += usize::from(offered.is_some());
+            if let Some(m) = res {
+                valid_count += 1;
+                assert!(
+                    m.hdisplay < m.hsync_start
+                        && m.hsync_start < m.hsync_end
+                        && m.hsync_end < m.htotal
+                );
+                assert!(
+                    m.vdisplay < m.vsync_start
+                        && m.vsync_start < m.vsync_end
+                        && m.vsync_end < m.vtotal
+                );
+                assert!(m.htotal <= 0x7fff && m.vtotal <= 0x7fff);
+                assert!(m.pixel_clock_khz > 0 && m.refresh_mhz > 0);
+            }
+        }
+        assert_eq!(valid_count, 154);
+        // 200, 201, 208, 209 and 213..=217 are above MAX_PIXEL_CLOCK_KHZ.
+        assert_eq!(offered_count, 145);
+
+        // A real desktop monitor's CTA Video Data Block (15 SVDs including VIC 7, 22, 33).
+        let edid = cta_video_edid(&[1, 3, 4, 5, 7, 16, 18, 19, 20, 22, 31, 32, 33, 34, 63]);
+        let mut mode = NvkmsModeTiming::default();
+        let mut count = 0u32;
+        let mut saw_1080p25 = false;
+        while validate_mode_index_from_edid(&edid, count, &mut mode) == 0 {
+            if mode.hdisplay == 1920 && mode.vdisplay == 1080 && mode.refresh_mhz == 25_000 {
+                saw_1080p25 = true;
+            }
+            count += 1;
+        }
+        assert_eq!(count, 15);
+        assert!(saw_1080p25);
     }
 
     #[test]
@@ -1687,6 +2289,38 @@ mod tests {
                 Ok(())
             );
             assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+
+            // 580.178.04 Type I and Type VII decode 540-line fields. Both
+            // produce a 1080-line frame and 60,000 mHz at 74.25 MHz.
+            let field = [
+                0x09, 0x22, 0x01, 0x14, 0x7f, 0x07, 0x17, 0x01, 0x57, 0x80, 0x2b, 0x00, 0x1b, 0x02,
+                0x15, 0x00, 0x01, 0x80, 0x04, 0x00,
+            ];
+            let ext = &mut edid[128..];
+            ext[8..28].copy_from_slice(&field);
+            if tag == 0x03 {
+                ext[8..11].copy_from_slice(&[0x00, 0x1d, 0x00]);
+            }
+            ext[28] = checksum(&ext[1..28]);
+            ext[127] = checksum(&ext[..127]);
+            assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+            assert_eq!(
+                mode.flags,
+                MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC | MODE_FLAG_INTERLACE
+            );
+            assert_eq!((mode.pixel_clock_khz, mode.refresh_mhz), (74_250, 60_000));
+            assert_eq!(
+                (mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal),
+                (1080, 1084, 1094, 1125)
+            );
+            assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+
+            let unit = if tag == 0x03 { 10 } else { 1 };
+            for (offset, value) in [(3, 0x34), (3, 0x54), (13, 0x7f), (15, 0x7f)] {
+                let mut invalid = field;
+                invalid[offset] = value;
+                assert!(displayid_detailed_timing(&invalid, unit, revision, 0, 0).is_none());
+            }
         }
     }
 
@@ -1984,6 +2618,298 @@ mod tests {
         }
     }
 
+    /// `struct NvKmsDpyOutputColorParams` as a client fills it.
+    fn color(format: Option<u32>, bpc: Option<u32>) -> [u8; 16] {
+        let mut color = [0u8; 16];
+        for (at, field) in [(0, format), (8, bpc)] {
+            color[at..at + 4].copy_from_slice(&field.unwrap_or(0x55).to_le_bytes());
+            color[at + 4] = field.is_some().into();
+        }
+        color
+    }
+
+    /// An EDID 1.4 whose display input byte is `input`, with `data` in a CTA extension.
+    fn edid_with_input(input: u8, data: &[u8]) -> std::vec::Vec<u8> {
+        let mut base = virtual_edid();
+        (base[18], base[19], base[20], base[126]) = (1, 4, input, 0);
+        update_block_checksum(&mut base);
+        with_cta_data(base.to_vec(), data)
+    }
+
+    /// The HDMI vendor block: OUI, physical address and the byte with the deep color bits.
+    const fn hdmi_block(caps: u8) -> [u8; 7] {
+        [3 << 5 | 6, 0x03, 0x0c, 0x00, 0x10, 0x00, caps]
+    }
+
+    /// #3536 review (JoshyDo): a request that names an output color is answered for that color.
+    #[test]
+    fn a_requested_output_color_has_to_be_one_the_output_can_have() {
+        let edid = edid_with_input(0xb5, &[]); // DisplayPort, 10 bits
+        for (format, bpc, answer) in [
+            (None, None, Ok(None)),
+            (Some(0), None, Ok(None)),
+            (None, Some(8), Ok(Some(8))),
+            (Some(0), Some(10), Ok(Some(10))),
+            // no output of nvdriver: YCbCr 4:2:2, 4:4:4, an unknown format, and the depths 6, 12 and 0
+            (Some(1), None, Err(EINVAL)),
+            (Some(2), Some(8), Err(EINVAL)),
+            (Some(3), None, Err(EINVAL)),
+            (Some(0), Some(6), Err(EINVAL)),
+            (None, Some(12), Err(EINVAL)),
+            (None, Some(0), Err(EINVAL)),
+        ] {
+            assert_eq!(
+                requested_output_bpc(&edid, true, &color(format, bpc)),
+                answer,
+                "{format:?} {bpc:?}"
+            );
+        }
+    }
+
+    /// #3536 review: a DisplayPort display that takes 6 bits only has no RGB output of nvdriver, whether or not the
+    /// request names a depth. Without a color there is nothing to refuse.
+    #[test]
+    fn a_6_bit_display_refuses_rgb_without_a_depth_too() {
+        let edid = edid_with_input(0x95, &[]);
+        assert_eq!(max_rgb_bpc(&edid, true), 6);
+        for (format, bpc, answer) in [
+            (Some(0), None, Err(EINVAL)),
+            (Some(0), Some(6), Err(EINVAL)),
+            (Some(0), Some(8), Err(EINVAL)),
+            (None, Some(8), Err(EINVAL)),
+            (None, None, Ok(None)),
+        ] {
+            assert_eq!(
+                requested_output_bpc(&edid, true, &color(format, bpc)),
+                answer,
+                "{format:?} {bpc:?}"
+            );
+        }
+        // 8 bits are enough for RGB without a depth
+        let edid = edid_with_input(0xa5, &[]);
+        assert_eq!(
+            requested_output_bpc(&edid, true, &color(Some(0), None)),
+            Ok(None)
+        );
+    }
+
+    /// The limits of 615.71.09 `nvDpyGetOutputColorFormatInfo` for RGB.
+    #[test]
+    fn the_display_limits_the_depth_as_in_stock() {
+        let (plain, deep) = (hdmi_block(0), hdmi_block(0x10));
+        // the same block, said to be one byte and two bytes longer than the collection holds
+        let longer = |by: u8| {
+            let mut block = deep;
+            block[0] += by;
+            block
+        };
+        for (dp, input, data, max) in [
+            // DisplayPort: the depth in the EDID's input byte
+            (true, 0x95, &[][..], 6),
+            (true, 0x85, &[], 6),
+            (true, 0xa5, &[], 8),
+            (true, 0xb5, &[], 10),
+            (true, 0xc5, &[], 10),
+            (true, 0x05, &[], 8), // an analog input
+            // behind an adapter to HDMI the vendor block has to allow more than 8
+            (true, 0xb2, &plain, 8),
+            (true, 0xb2, &deep, 10),
+            (true, 0xa2, &deep, 8),
+            // HDMI and DVI: the vendor block alone
+            (false, 0xb2, &[], 8),
+            (false, 0xb2, &plain, 8),
+            (false, 0xa2, &deep, 10),
+            (false, 0xa2, &longer(1), 10),
+            (false, 0xa2, &longer(2), 8),
+        ] {
+            let edid = edid_with_input(input, data);
+            assert_eq!(
+                max_rgb_bpc(&edid, dp),
+                max,
+                "dp {dp}, input {input:#x}, {data:x?}"
+            );
+        }
+        // a dropped block does not hide the one of a later extension
+        let two = with_cta_data(edid_with_input(0xa2, &longer(2)), &deep);
+        assert_eq!(max_rgb_bpc(&two, false), 10);
+        // EDID 1.3 does not tell a depth, and a damaged one nothing
+        let mut old = edid_with_input(0xb5, &[]);
+        let base = &mut old.as_chunks_mut::<128>().0[0];
+        base[19] = 3;
+        update_block_checksum(base);
+        assert_eq!(max_rgb_bpc(&old, true), 8);
+        assert_eq!(max_rgb_bpc(&[], true), 8);
+        let mut damaged = edid_with_input(0xa2, &deep);
+        damaged[200] ^= 1;
+        assert_eq!(max_rgb_bpc(&damaged, false), 8);
+    }
+
+    #[test]
+    fn cta_data_blocks_stop_at_the_first_timing() {
+        let mut ext = [0u8; 128];
+        ext[..9].copy_from_slice(&[2, 3, 9, 0, 0x41, 16, 0x64, 1, 2]);
+        let blocks = |ext: &[u8; 128]| -> std::vec::Vec<(u8, usize, std::vec::Vec<u8>)> {
+            cta_data_blocks(ext)
+                .map(|b| (b.tag, b.len, b.data.to_vec()))
+                .collect()
+        };
+        // the last block says more than the collection holds
+        assert_eq!(
+            blocks(&ext),
+            [(2, 1, [16].to_vec()), (3, 4, [1, 2].to_vec())]
+        );
+        for (at, value) in [(1, 2), (2, 4), (2, 0)] {
+            let mut none = ext;
+            none[at] = value;
+            assert!(blocks(&none).is_empty(), "{at} {value}");
+        }
+    }
+
+    fn with_cta_data(mut edid: std::vec::Vec<u8>, data: &[u8]) -> std::vec::Vec<u8> {
+        let base = &mut edid.as_chunks_mut::<128>().0[0];
+        base[126] += 1;
+        update_block_checksum(base);
+        let mut ext = [0u8; 128];
+        let end = 4 + data.len();
+        ext[..4].copy_from_slice(&[2, 3, end as u8, 0]);
+        ext[4..end].copy_from_slice(data);
+        update_block_checksum(&mut ext);
+        edid.extend_from_slice(&ext);
+        edid
+    }
+
+    #[test]
+    fn hdmi_vendor_codes_select_the_four_4k_timings() {
+        // HDMI LLC block from the v4l-utils LG OLED C9 HDMI capture.
+        let data = [
+            0x6e, 3, 0x0c, 0, 0x10, 0, 0xb8, 0x3c, 0x20, 0, 0x80, 1, 2, 3, 4,
+        ];
+        let edid = with_cta_data(established_edid([0; 3]).to_vec(), &data);
+        let mut mode = NvkmsModeTiming::default();
+        for (index, clock, rate, h) in [
+            (0, 297_000, 24_000, [4096, 5116, 5204, 5500]),
+            (1, 296_700, 23_976, [3840, 5116, 5204, 5500]),
+            (2, 297_000, 25_000, [3840, 4896, 4984, 5280]),
+            (3, 296_700, 29_970, [3840, 4016, 4104, 4400]),
+        ] {
+            assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+            assert_eq!((mode.pixel_clock_khz, mode.refresh_mhz), (clock, rate));
+            assert_eq!(
+                [mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal],
+                h
+            );
+            assert_eq!(
+                [mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal],
+                [2160, 2168, 2178, 2250]
+            );
+            assert_eq!(mode.flags, MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC);
+            assert_eq!(
+                (mode.source, mode.preferred, mode.image_size_mm),
+                (MODE_SOURCE_EDID, 0, [0; 2])
+            );
+        }
+        // A 60 Hz-only validation request rejects all four vendor modes.
+        // Its previous VESA choices must still be reachable after them.
+        for (i, fallback) in FALLBACK_MODES.iter().enumerate() {
+            assert_eq!(
+                validate_mode_index_from_edid(&edid, 4 + i as u32, &mut mode),
+                0
+            );
+            assert_eq!(&mode, fallback);
+        }
+        assert_eq!(validate_mode_index_from_edid(&edid, 9, &mut mode), 1);
+    }
+
+    #[test]
+    fn hdmi_vendor_codes_do_not_add_fallbacks_to_an_ordinary_mode_list() {
+        let data = [0x6b, 3, 0x0c, 0, 0x10, 0, 0, 0x3c, 0x20, 0, 0x20, 1];
+        // Established 640x480 at 60 Hz also uses a raster from FALLBACK_MODES.
+        let edid = with_cta_data(established_edid([0x20, 0, 0]).to_vec(), &data);
+        let mut mode = NvkmsModeTiming::default();
+        for (index, width) in [(0, 640), (1, 3840)] {
+            assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+            assert_eq!((mode.hdisplay, mode.source), (width, MODE_SOURCE_EDID));
+        }
+        assert_eq!(validate_mode_index_from_edid(&edid, 2, &mut mode), 1);
+    }
+
+    #[test]
+    fn hdmi_vendor_modes_follow_existing_indices_and_skip_duplicates() {
+        let prefix = many_detailed_timings_edid();
+        let video = [0x44, 95, 94, 93, 98];
+        let old = with_cta_data(prefix.to_vec(), &video);
+        // Both latency pairs precede the video list. VIC 4 repeats, VIC 5 is reserved.
+        let vendor = [
+            0x74, 3, 0x0c, 0, 0x20, 0, 0, 0x3c, 0xe0, 1, 2, 3, 4, 0, 0xc0, 1, 2, 3, 4, 4, 5,
+        ];
+        let edid = with_cta_data(old.clone(), &vendor);
+        let mut mode = NvkmsModeTiming::default();
+        let mut previous = NvkmsModeTiming::default();
+        let mut index = 0;
+        while validate_mode_index_from_edid(&old, index, &mut previous) == 0 {
+            assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+            assert_eq!(mode, previous);
+            index += 1;
+        }
+        assert!(index > MODE_BATCH as u32);
+        assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+        // HDMI VIC 4 is integer 24 Hz, distinct from CTA VIC 98 at 23.976 Hz.
+        assert_eq!((mode.hdisplay, mode.refresh_mhz), (4096, 24_000));
+        assert_eq!(
+            validate_mode_index_from_edid(&edid, index + 1, &mut mode),
+            1
+        );
+    }
+
+    #[test]
+    fn hdmi_vendor_duplicate_retains_the_preferred_dtd_and_image_size() {
+        let mut base = established_edid([0; 3]);
+        base[19] = 4;
+        // HDMI VIC 1 as a 3840x2160 DTD at 296.700 MHz with a 600x334 mm image.
+        base[54..72].copy_from_slice(&[
+            0xe6, 0x73, 0, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58, 0x8a, 0, 0x58, 0x4e, 0x21, 0,
+            0, 0x1e,
+        ]);
+        let data = [0x6d, 3, 0x0c, 0, 0x10, 0, 0, 0x3c, 0x20, 0, 0x60, 1, 2, 1];
+        let edid = with_cta_data(base.to_vec(), &data);
+        let mut mode = NvkmsModeTiming::default();
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!((mode.refresh_mhz, mode.preferred), (29_970, 1));
+        assert_eq!(mode.image_size_mm, [600, 334]);
+        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 0);
+        assert_eq!((mode.refresh_mhz, mode.preferred), (25_000, 0));
+        assert_eq!(validate_mode_index_from_edid(&edid, 2, &mut mode), 1);
+    }
+
+    #[test]
+    fn hdmi_vendor_codes_stay_within_the_declared_video_list() {
+        let base = established_edid([0; 3]);
+        let mut mode = NvkmsModeTiming::default();
+        // One latency pair, one VIC and two bytes of trailing 3D data.
+        let valid = [
+            0x6f, 3, 0x0c, 0, 0x10, 0, 0, 0x3c, 0xa0, 1, 2, 0x80, 0x22, 3, 1, 4,
+        ];
+        let edid = with_cta_data(base.to_vec(), &valid);
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!((mode.hdisplay, mode.refresh_mhz), (3840, 23_976));
+        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 0);
+        assert_eq!(mode, FALLBACK_MODES[0]);
+        for (byte, value) in [
+            (0, 0x70),  // Vendor block extends past the start of the DTDs.
+            (1, 0x04),  // Unrelated OUI.
+            (8, 0x80),  // HDMI video absent.
+            (12, 0x02), // Only 3D data.
+            (12, 0x80), // Four VICs requested, only three bytes left.
+            (13, 0x83), // HDMI VICs have no native bit.
+        ] {
+            let mut data = valid;
+            data[byte] = value;
+            let edid = with_cta_data(base.to_vec(), &data);
+            assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+            assert_eq!(mode.source, MODE_SOURCE_VESA, "byte {byte}");
+        }
+    }
+
     #[test]
     fn standard_timing_aspect_zero_depends_on_edid_revision() {
         let mut edid = [0u8; 128];
@@ -2236,6 +3162,26 @@ mod tests {
             );
         }
         assert_eq!(validate_mode_index_from_edid(&edid, 2, &mut mode), 1);
+    }
+
+    #[test]
+    fn established_vga_72_keeps_its_rate_alongside_the_standard_timing() {
+        let mut edid = established_edid([0x08, 0, 0]);
+        edid[38..40].copy_from_slice(&[0x31, 0x4c]); // Also request 640x480 at 72 Hz via DMT.
+        update_block_checksum(&mut edid);
+
+        let mut standard = NvkmsModeTiming::default();
+        let mut established = NvkmsModeTiming::default();
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut standard), 0);
+        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut established), 0);
+        assert_eq!(standard.refresh_mhz, 72_809);
+        assert_eq!(established.refresh_mhz, 72_000);
+        // Both replies have the same raster, including the border-free sync positions.
+        assert_eq!([established.hsync_start, established.hsync_end], [656, 696]);
+        assert_eq!([established.vsync_start, established.vsync_end], [481, 484]);
+        established.refresh_mhz = standard.refresh_mhz;
+        assert_eq!(established, standard);
+        assert_eq!(validate_mode_index_from_edid(&edid, 2, &mut established), 1);
     }
 
     #[test]

@@ -255,8 +255,10 @@ pub fn visit_selected(
     );
     // Definitions compiled into this transport, not a claim that every
     // command is supported by every firmware or observed on hardware.
-    emit(b"gmc-transport-v2\0");
+    emit(b"gmc-transport-v3\0");
     words!(
+        crate::gpu::msgq_gmc::ELEMENT_SIZE_MIN,
+        crate::gpu::msgq_gmc::ELEMENT_SIZE_MAX,
         p.major(),
         rpc::func::CONTINUATION_RECORD,
         rpc::RPC_MAX_LENGTH_620,
@@ -384,9 +386,9 @@ mod tests {
     }
 
     #[test]
-    fn selected_gmc_transport_v2_has_exact_versioned_word_sequence() {
-        use crate::gpu::{ga10x_gsp, gsp_rpc as rpc};
-        let marker = b"gmc-transport-v2\0";
+    fn selected_gmc_transport_v3_has_exact_versioned_word_sequence() {
+        use crate::gpu::{ga10x_gsp, gsp_rpc as rpc, msgq_gmc};
+        let marker = b"gmc-transport-v3\0";
         let encode = |p| {
             let mut bytes = Vec::new();
             visit_selected(p, |b| bytes.extend_from_slice(b));
@@ -402,7 +404,9 @@ mod tests {
                 .windows(marker.len())
                 .position(|w| w == marker)
                 .unwrap();
-            let words: [u64; 17] = [
+            let words: [u64; 19] = [
+                u64::from(msgq_gmc::ELEMENT_SIZE_MIN),
+                u64::from(msgq_gmc::ELEMENT_SIZE_MAX),
                 u64::from(p.major()),
                 u64::from(rpc::func::CONTINUATION_RECORD),
                 rpc::RPC_MAX_LENGTH_620 as u64,

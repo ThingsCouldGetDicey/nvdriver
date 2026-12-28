@@ -70,13 +70,16 @@ capture, schema-2 board reference, passing qualification matrix and detached
 Ed25519 signature over the exact reviewed JSON bytes. The reviewer public
 key must be a canonical 44-byte DER SubjectPublicKeyInfo; its SHA-256 pin
 must be obtained independently from the reviewer, not from the evidence
-bundle. Signature is the raw 64-byte Ed25519 signature. OpenSSL with
-Ed25519 support is required. No private key is needed by the verifier.
+bundle. Signature is the raw 64-byte Ed25519 signature. Signed matching
+requires OpenSSL 3.0+ for `pkeyutl -rawin`. The verifier needs only the public key.
 
-Use the existing command with the additional arguments:
-
-    --prestart --reviewer-key reviewer.der --reviewer-key-sha256 TRUSTED_PIN
-    --signature review.sig --signature-sha256 SIGNATURE_DIGEST
+```sh
+python3 tools/match_startup_provenance.py --artifact-dir captures \
+  --review reviewed.json --review-sha256 REVIEWER_PIN \
+  --current current.json --current-sha256 CAPTURE_ENVELOPE_DIGEST \
+  --prestart --reviewer-key reviewer.der --reviewer-key-sha256 TRUSTED_PIN \
+  --signature review.sig --signature-sha256 SIGNATURE_DIGEST
+```
 
 The current input must be a format-5 prefix ending at the pre-start
 boundary, before post-start observations. Its pre-start fingerprint must

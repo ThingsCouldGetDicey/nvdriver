@@ -179,13 +179,24 @@ fn main() {
     assert!(BoundPlan::new(&m, scope, ORDER, ORDER, Policy::PhysicallyQualified, &providers).is_err());
 
     let mut baseline_cases = 0;
-    for p in PROFILES {
+    // Reviewed local dispatch routes and AD102 table size, independent of
+    // both the candidate's admission list and its generated class databases.
+    const ADA: &[u32] = &[0x192, 0x193, 0x194, 0x196, 0x197];
+    const BASELINE: &[(&str, &[u32], usize)] = &[
+        ("615.71.09", ADA, 132),
+        ("620.73.04", ADA, 132),
+        ("620.85.02", ADA, 132),
+        ("621.73.03", ADA, 132),
+    ];
+    assert_eq!(PROFILES.len(), BASELINE.len());
+    for &(version, chips, rows) in BASELINE {
+        let p = PROFILES.iter().find(|p| p.version == version).expect(version);
         for a in 0..64u32 {
             for i in 0..16u32 {
-                let old = if a == 0x19 {
-                    p.class_db.iter().find(|r| r.chip_id == 0x190 | i).map(|r| r.classes)
-                } else { None };
-                assert_eq!(local_class_db(p, a << 4, i), old);
+                let chip = (a << 4) | i;
+                let expected = chips.contains(&chip).then_some(rows);
+                let actual = local_class_db(p, a << 4, i).map(|db| db.len());
+                assert_eq!(actual, expected, "{version} BOOT42 {chip:#x}");
                 baseline_cases += 1;
             }
         }
@@ -199,8 +210,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="emit measured synthetic integration evidence")
     args = parser.parse_args()
+    try:
+        verify(args)
+    except subprocess.TimeoutExpired as exc:
+        parser.error(str(exc))
+
+
+def verify(args):
     root = ROOT
-    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    base = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=60
+    ).strip()
     plan = generation.create(root, base, "17:2", "3f:1")
     target = Path(os.environ.get("CARGO_TARGET_DIR", str(root / "target"))).resolve()
     target.mkdir(parents=True, exist_ok=True)
@@ -238,9 +258,12 @@ def main():
             '[package]\nname = "nvdriver-generation-readiness"\nversion = "0.0.0"\nedition = "2024"\n'
             '[dependencies]\nnv-rs-core = { path = ' + json.dumps(str(root / "src/nvidia")) + ' }\n'
             'nv-rs-abi = { path = ' + json.dumps(str(root / "src/common/abi")) + ' }\n[workspace]\n')
-        result = subprocess.run([os.environ.get("CARGO", "cargo"), "run", "--quiet", "--offline",
-            "--manifest-path", str(p / "Cargo.toml")], cwd=root, env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
-            check=True, capture_output=True, text=True)
+        result = generation.run_cargo(
+            [os.environ.get("CARGO", "cargo"), "run", "--quiet", "--offline",
+             "--manifest-path", str(p / "Cargo.toml")],
+            cwd=root,
+            env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
+        )  # cargo's errors stay on stderr
         output = result.stdout.strip()
         observed = re.fullmatch(
             r"generated contracts=(\d+), reused subsystem selectors=(\d+), simulated lifecycle callbacks=(\d+), unchanged historical route selections=(\d+)",
