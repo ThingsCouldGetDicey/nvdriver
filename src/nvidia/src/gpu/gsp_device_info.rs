@@ -329,7 +329,10 @@ mod tests {
             missing.observe(page, i != 1);
         }
         assert!(!limited.complete());
-        let final_page = PageSummary { more: false, ..page };
+        let final_page = PageSummary {
+            more: false,
+            ..page
+        };
         missing.observe(final_page, true);
         assert!(!missing.complete());
     }

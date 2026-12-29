@@ -2876,6 +2876,56 @@ pub const RPC_LARGE_MAX_RECORDS: usize = 4;
 /// Slots of the transport's stale ring: (function, sequence) of replies that are dropped when they come.
 pub const RPC_STALE_SLOTS: usize = 8;
 
+/// The one request per transport whose caller gave the RM API node's lock away while GSP-RM answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Parked {
+    #[default]
+    Free,
+    Sent {
+        ticket: u32,
+        function: u32,
+        seq: u32,
+        deadline_ns: u64,
+    },
+    /// `len` reply bytes wait in the transport's park buffer.
+    Answered {
+        ticket: u32,
+        result: u32,
+        len: usize,
+    },
+    /// A read of GSP-RM's queue failed with `errno` before the reply came.
+    Failed { ticket: u32, errno: i32 },
+}
+
+impl Parked {
+    pub fn is_reply(&self, reply_function: u32, reply_seq: u32) -> bool {
+        matches!(*self, Self::Sent { function, seq, .. } if (function, seq) == (reply_function, reply_seq))
+    }
+
+    pub fn is_sent(&self, of: u32) -> bool {
+        matches!(*self, Self::Sent { ticket, .. } if ticket == of)
+    }
+
+    /// Whether `of` still waits for its reply at `now_ns`.
+    pub fn pending(&self, of: u32, now_ns: u64) -> bool {
+        matches!(*self, Self::Sent { ticket, deadline_ns, .. } if ticket == of && now_ns < deadline_ns)
+    }
+
+    /// Takes the request `of` out; `None` when it is not here (the transport was started again).
+    pub fn take(&mut self, of: u32) -> Option<Self> {
+        match *self {
+            Self::Sent { ticket, .. }
+            | Self::Answered { ticket, .. }
+            | Self::Failed { ticket, .. }
+                if ticket == of =>
+            {
+                Some(core::mem::take(self))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What the receive of a large RPC does after reply record k of n payload bytes lands at got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LargeReply {
@@ -7595,11 +7645,26 @@ mod tests {
         assert_eq!(client_extent, 42_342_547_456);
         assert!(client_extent > 42_336_256_000);
 
-        // Preserve #1172's GA100 detection in ga10x.rs for ce_pce_lce_update / ce_class_db.
+        // Preserve #1172's GA100 detection and the live stage wiring after
+        // the selector was moved into the shared startup plan.
+        use crate::gpu::chip_arch::BootId;
+        use crate::gpu::gsp_runtime_plan::{Stage, StartupPlan};
         let gpu = include_str!("../../kernel/ga10x.rs");
-        assert!(gpu.contains(
-            "p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0"
-        ));
+        assert!(gpu.contains("StartupPlan::for_existing_boot(self.boot_id(), self.gmc())"));
+        assert!(gpu.contains("Stage::CopyPceLce => self.ce_pce_lce_update()"));
+        assert!(
+            gpu.contains("Stage::CopyClassDatabase => {\n                    self.ce_class_db();")
+        );
+        for (boot42, expected) in [(0x17000000, true), (0x17200000, false)] {
+            let mut mapping = false;
+            StartupPlan::for_existing_boot(BootId::decode(0, boot42), false)
+                .execute(|stage| {
+                    mapping |= stage == Stage::CopyPceLce;
+                    Ok::<(), core::convert::Infallible>(())
+                })
+                .unwrap();
+            assert_eq!(mapping, expected);
+        }
     }
 
     #[test]
@@ -8819,6 +8884,32 @@ mod tests {
         );
         assert_eq!(fake.pushes, vec![(F, 10, max), (C, 11, max), (C, 12, 10)]);
         assert!(fake.notes.is_empty());
+    }
+
+    #[test]
+    fn a_parked_request_waits_for_its_own_reply_until_its_deadline() {
+        let sent = Parked::Sent {
+            ticket: 7,
+            function: 76,
+            seq: 5,
+            deadline_ns: 100,
+        };
+        assert!(sent.is_reply(76, 5));
+        assert!(!sent.is_reply(76, 4) && !sent.is_reply(10, 5) && !Parked::Free.is_reply(76, 5));
+        assert!(sent.pending(7, 99) && !sent.pending(7, 100) && !sent.pending(6, 99));
+        let answered = Parked::Answered {
+            ticket: 7,
+            result: 0,
+            len: 4,
+        };
+        assert!(!answered.pending(7, 0) && !answered.is_reply(76, 5));
+        for mut parked in [sent, answered] {
+            let before = parked;
+            assert_eq!(parked.take(6), None);
+            assert_eq!(parked.take(7), Some(before));
+            assert_eq!(parked, Parked::Free);
+            assert_eq!(parked.take(7), None);
+        }
     }
 
     #[test]

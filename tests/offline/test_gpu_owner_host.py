@@ -61,6 +61,10 @@ typedef int8_t s8;
 typedef int16_t s16;
 typedef int32_t s32;
 typedef int64_t s64;
+typedef uint32_t __u32;
+typedef uint64_t __u64;
+typedef int32_t __s32;
+typedef int64_t __s64;
 typedef uint64_t dma_addr_t;
 typedef uint64_t phys_addr_t;
 typedef uint64_t resource_size_t;
@@ -541,10 +545,13 @@ MOCK_CRYPTO_HASH_H = """\
 #define _MOCK_CRYPTO_HASH_H
 #include <linux/types.h>
 struct crypto_shash { int id; };
-struct shash_desc { struct crypto_shash *tfm; };
+struct shash_desc { struct crypto_shash *tfm; unsigned int length; u8 bytes[32]; };
 struct crypto_shash *crypto_alloc_shash(const char *alg_name, u32 type, u32 mask);
 unsigned int crypto_shash_descsize(struct crypto_shash *tfm);
 int crypto_shash_digest(struct shash_desc *desc, const u8 *data, unsigned int len, u8 *out);
+int crypto_shash_init(struct shash_desc *desc);
+int crypto_shash_update(struct shash_desc *desc, const u8 *data, unsigned int len);
+int crypto_shash_final(struct shash_desc *desc, u8 *out);
 void crypto_free_shash(struct crypto_shash *tfm);
 #endif
 """
@@ -606,6 +613,7 @@ HARNESS_C = r"""
 #include "clock_store_adapter.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#include "gpu_bridge.h"
 
 /* Parameter accessors emitted by our mock module_param / module_param_cb macros */
 extern void *mock_param_allow_laptop_tgp_override(void);
@@ -659,6 +667,8 @@ static struct {
     /* Crypto hash mock */
     int crypto_alloc_err;
     int crypto_digest_err;
+    unsigned int crypto_stream_updates, crypto_stream_finals, crypto_frees;
+    u8 crypto_stream_digest[32];
 
     /* Workqueue tracking */
     struct delayed_work *last_dwork;
@@ -719,6 +729,7 @@ static void reset_mock(void)
     M.process_ctx = true;
     M.crypto_alloc_err = 0;
     M.crypto_digest_err = 0;
+    M.crypto_stream_updates = M.crypto_stream_finals = M.crypto_frees = 0;
     M.last_dwork = NULL;
     M.last_dwork_delay = 0;
     M.queue_dwork_calls = 0;
@@ -1086,7 +1097,28 @@ int crypto_shash_digest(struct shash_desc *desc, const u8 *data, unsigned int le
         out[i] = (u8)((data[i % len] ^ (u8)i) + 1u);
     return 0;
 }
-void crypto_free_shash(struct crypto_shash *tfm) { (void)tfm; }
+int crypto_shash_init(struct shash_desc *desc) {
+    desc->length = 0;
+    memset(desc->bytes, 0, sizeof(desc->bytes));
+    return M.crypto_digest_err;
+}
+int crypto_shash_update(struct shash_desc *desc, const u8 *data, unsigned int len) {
+    M.crypto_stream_updates++;
+    if (M.crypto_digest_err)
+        return M.crypto_digest_err;
+    for (unsigned int i = 0; i < len; i++)
+        desc->bytes[desc->length++ % sizeof(desc->bytes)] ^= data[i];
+    return 0;
+}
+int crypto_shash_final(struct shash_desc *desc, u8 *out) {
+    M.crypto_stream_finals++;
+    if (M.crypto_digest_err)
+        return M.crypto_digest_err;
+    memcpy(out, desc->bytes, 32);
+    memcpy(M.crypto_stream_digest, out, 32);
+    return 0;
+}
+void crypto_free_shash(struct crypto_shash *tfm) { (void)tfm; M.crypto_frees++; }
 
 /* Driver subsystem mocks */
 bool nv_rs_clock_store_process_context(void) { return M.process_ctx; }
@@ -1148,6 +1180,13 @@ int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci, void (*fn)(void
 bool nv_rs_gpu_pm_is_suspended(const void *storage) { (void)storage; return M.pm_is_suspended; }
 bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return M.pm_is_runtime_suspended; }
 bool nv_rs_gpu_pm_has_resume_failed(const void *storage) { (void)storage; return M.pm_has_resume_failed; }
+int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
+u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return 0; }
+bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id) { (void)gpu_id; return false; }
+u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id) { (void)gpu_id; return 0; }
+bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen) { (void)gpu_id; (void)expected_pm_gen; return true; }
+u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id) { (void)gpu_id; return 0; }
+void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq) { (void)gpu_id; (void)expected_seq; }
 bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id) {
     (void)gpu_id;
     M.retry_dma_leases_calls++;
@@ -1447,6 +1486,35 @@ static void test_metadata_clamps_and_sha256(void)
     assert(memcmp(out, expected, sizeof(out)) == 0); /* all 32 bytes match mock digest */
 }
 
+static void test_catalog_streaming(void)
+{
+    struct device dev = { .init_name = "fixture" };
+    struct nv_rs_pci pci = { .dev = &dev, .refcount = 1 };
+    const u8 first[] = { 1, 2 }, second[] = { 3, 4 };
+    reset_mock();
+    assert(!nv_rs_provenance_catalog_begin(NULL, 1));
+    assert(!nv_rs_provenance_catalog_begin(&pci, 0));
+    void *catalog = nv_rs_provenance_catalog_begin(&pci, 1);
+    assert(catalog);
+    nv_rs_provenance_catalog_update(catalog, first, sizeof(first));
+    nv_rs_provenance_catalog_update(catalog, NULL, 0);
+    nv_rs_provenance_catalog_update(catalog, second, sizeof(second));
+    nv_rs_provenance_catalog_end(&pci, 1, catalog);
+    assert(M.crypto_stream_updates == 2 && M.crypto_stream_finals == 1);
+    assert(M.crypto_frees == 1);
+    assert(memcmp(M.crypto_stream_digest, (u8[]){ 1, 2, 3, 4 }, 4) == 0);
+
+    catalog = nv_rs_provenance_catalog_begin(&pci, 2);
+    assert(catalog);
+    M.crypto_digest_err = -EIO;
+    nv_rs_provenance_catalog_update(catalog, first, sizeof(first));
+    M.crypto_digest_err = 0;
+    nv_rs_provenance_catalog_update(catalog, second, sizeof(second));
+    nv_rs_provenance_catalog_end(&pci, 2, catalog);
+    assert(M.crypto_stream_updates == 3 && M.crypto_stream_finals == 1);
+    assert(M.crypto_frees == 2);
+}
+
 static void test_owner_lifecycle_and_diag_open(void)
 {
     struct pci_bus bus = { .domain = 0, .number = 0x10 };
@@ -1634,6 +1702,7 @@ int main(void)
     test_gsp_clk_overrides();
     test_laptop_tgp_overrides();
     test_metadata_clamps_and_sha256();
+    test_catalog_streaming();
     test_owner_lifecycle_and_diag_open();
     test_runtime_kthread_and_requests();
     printf("gpu_owner_host: PASS\n");
