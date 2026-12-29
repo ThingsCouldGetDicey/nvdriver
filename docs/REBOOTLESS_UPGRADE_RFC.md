@@ -183,8 +183,9 @@ the active production GPU or bypass AGENTS.md hardware rules.
   frontend independently maintains expected logical state, owner sets and
   outstanding tickets; a complete ordered inventory readback is compared
   against this registry, not solely against a worker's claimed success.
-  New work is refused while draining; existing tickets must finish before
-  switching. A candidate restores all objects and is checked for omitted,
+  New work is refused while draining; existing tickets must finish or be
+  cancelled by their owners before switching. Cancellation removes an
+  unexecuted ticket without changing resource state. A candidate restores all objects and is checked for omitted,
   extra, corrupted or wrong-type state, incompatible version, wrong reply
   ID and exit during restore. The original is rechecked at the commit
   boundary. Failure of the original poisons the fixture; failure of a

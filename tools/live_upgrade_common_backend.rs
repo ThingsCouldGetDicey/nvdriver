@@ -422,6 +422,19 @@ mod tests {
             }
             Ok(expected)
         }
+        // Cancellation relinquishes only an unexecuted admission ticket;
+        // it never changes resource contents or another owner's ticket.
+        fn cancel(&mut self, c: u64, t: u64) -> Result<(), u64> {
+            if self.poisoned {
+                return Err(FAILED);
+            }
+            let &(owner, h) = self.tickets.get(&t).ok_or(DENIED)?;
+            if owner != c || !self.owns(c, h) {
+                return Err(DENIED);
+            }
+            self.tickets.remove(&t);
+            Ok(())
+        }
         fn close(&mut self, c: u64, h: u64) -> Result<(), u64> {
             if self.poisoned {
                 return Err(FAILED);
@@ -458,6 +471,13 @@ mod tests {
             Ok(())
         }
         fn switch(&mut self, fault: u64) -> Result<(), u64> {
+            self.switch_with_interleave(fault, |_, _, _| {})
+        }
+        fn switch_with_interleave(
+            &mut self,
+            fault: u64,
+            mut interleave: impl FnMut(bool, &mut Backend, &mut Backend),
+        ) -> Result<(), u64> {
             if self.poisoned || !self.draining || self.generation != 1 {
                 return Err(FAILED);
             }
@@ -490,14 +510,17 @@ mod tests {
                     return Err(DENIED);
                 }
             };
-            if candidate.inventory().ok() != Some(expected)
-                || candidate.child.try_wait().ok() != Some(None)
-            {
-                self.draining = false;
-                return Err(DENIED);
-            }
+            interleave(false, &mut self.backend, &mut candidate);
+            let inventory_matches = candidate.inventory().ok() == Some(expected);
+            interleave(true, &mut self.backend, &mut candidate);
+            // Revalidate the original even when the candidate inventory failed.
             if !self.verify() {
                 return Err(FAILED);
+            }
+            // Check candidate liveness after the original's final inventory.
+            if !inventory_matches || candidate.child.try_wait().ok() != Some(None) {
+                self.draining = false;
+                return Err(DENIED);
             }
             self.backend = candidate;
             self.generation = 2;
@@ -587,6 +610,61 @@ mod tests {
         }
         f.drain().unwrap();
         f.switch(0).unwrap();
+    }
+
+    #[test]
+    fn exhausted_timeline_ticket_can_be_cancelled_by_owner_during_drain() {
+        let mut f = fixture();
+        let h = f.create(1, timeline(2)).unwrap();
+        f.share(1, h, 2).unwrap();
+        let a = f.admit(1, h).unwrap();
+        let b = f.admit(2, h).unwrap();
+        f.drain().unwrap();
+        assert_eq!(f.complete(1, a, u64::MAX), Ok(timeline(u64::MAX)));
+        assert_eq!(f.complete(2, b, u64::MAX), Err(DENIED));
+        assert_eq!(f.switch(0), Err(BUSY));
+        assert_eq!(f.cancel(1, b), Err(DENIED));
+        assert_eq!(f.cancel(2, b), Ok(()));
+        assert_eq!(f.cancel(2, b), Err(DENIED));
+        assert_eq!(f.complete(2, b, u64::MAX), Err(DENIED));
+        assert_eq!(f.switch(0), Ok(()));
+        assert_eq!(f.read(2, h), Ok(timeline(u64::MAX)));
+        assert_eq!(f.close(2, h), Ok(()));
+    }
+
+    #[test]
+    fn candidate_exit_after_final_readback_cannot_commit() {
+        let mut f = fixture();
+        let h = f.create(1, buffer(42, 0)).unwrap();
+        f.drain().unwrap();
+        let result = f.switch_with_interleave(0, |after_readback, _, candidate| {
+            if after_readback {
+                candidate.child.kill().unwrap();
+                candidate.child.wait().unwrap();
+            }
+        });
+        assert_eq!(result, Err(DENIED));
+        assert_eq!(f.generation, 1);
+        assert_eq!(f.read(1, h), Ok(buffer(42, 0)));
+        assert!(f.admit(1, h).is_ok());
+    }
+
+    #[test]
+    fn both_workers_exit_during_candidate_check_never_reopens_admission() {
+        let mut f = fixture();
+        let h = f.create(1, buffer(42, 0)).unwrap();
+        f.drain().unwrap();
+        let result = f.switch_with_interleave(0, |after_readback, original, candidate| {
+            if !after_readback {
+                candidate.child.kill().unwrap();
+                candidate.child.wait().unwrap();
+                original.child.kill().unwrap();
+                original.child.wait().unwrap();
+            }
+        });
+        assert_eq!(result, Err(FAILED));
+        assert!(f.poisoned);
+        assert_eq!(f.admit(1, h), Err(FAILED));
     }
 
     #[test]
