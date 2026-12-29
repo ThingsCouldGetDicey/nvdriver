@@ -5215,6 +5215,24 @@ impl Ga10xGpu {
                             };
                     }
                     self.mem.ce_class_db = copy != CopySetup::Legacy;
+                    ga10x_gsp::note(
+                        self.pci,
+                        b"heap split: user video memory from, to, kernel-side from, to\0",
+                        self.mem.client_base,
+                        self.mem.client_last,
+                        self.mem.int_floor,
+                        self.mem.int_top,
+                    );
+                    if self.mem.pma_total() != 0 {
+                        ga10x_gsp::note(
+                            self.pci,
+                            b"heap split: stock CPU-RM heap size\0",
+                            self.mem.pma_total(),
+                            0,
+                            0,
+                            0,
+                        );
+                    }
                 }
                 Stage::Bar1 => {
                     if zero_fb {
