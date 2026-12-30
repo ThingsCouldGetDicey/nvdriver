@@ -214,8 +214,10 @@ class ProvenanceTests(unittest.TestCase):
             for label in ("role=4 ", "role=5 ", "security (", "carveout wpr"):
                 row, = parse("\n".join(x for x in records if label not in x))
                 self.assertFalse(row["capture_complete"])
-        row, = parse("\n".join(x for x in lines_v4(True) if "role=6 " not in x))
+        tu_records = [x.replace("a 193 ", "a 162 ") for x in lines_v4(True)]
+        row, = parse("\n".join(x for x in tu_records if "role=6 " not in x))
         self.assertFalse(row["capture_complete"])
+        self.assertIn("auxiliary role 6", row["missing_or_inconsistent"])
         with self.assertRaisesRegex(ValueError, "invalid auxiliary source"):
             parse("\n".join(x.replace("role=6 source=0","role=6 source=2") for x in lines_v4(True)))
 
