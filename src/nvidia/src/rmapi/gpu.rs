@@ -9662,6 +9662,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// A GPU teardown dropped entries of surfaces: [`Self::reap_semsurfs`] has to look for those nothing names any more.
     pub(super) semsurfs_orphaned: bool,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
+    // Zero certifies emptiness; otherwise a possibly stale one-based slot.
+    semsurf_waiter_hint: core::sync::atomic::AtomicUsize,
     next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
@@ -9825,6 +9827,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             semsurfs: Slab::new(),
             semsurfs_orphaned: false,
             semsurf_waiters: Slab::new(),
+            semsurf_waiter_hint: core::sync::atomic::AtomicUsize::new(0),
             next_semsurf_id: 1,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
@@ -10664,7 +10667,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
         waiter.order = next_semsurf_waiter_order();
-        self.semsurf_waiters.insert(waiter)
+        let slot = self.semsurf_waiters.insert(waiter)?;
+        // This is the only way to add a live RM waiter. Exclusive access
+        // prevents observers seeing a new slot before publishing its hint.
+        *self.semsurf_waiter_hint.get_mut() = slot + 1;
+        Some(slot)
     }
 
     pub fn register_semsurf_waiter(
@@ -10903,8 +10910,35 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    /// The empty certificate describes RM waiter occupancy only, not DMA
+    /// ordering, fast waiters, mappers, pending rearms or deferred callbacks.
+    /// Successful exclusive insertion publishes its slot. Removal and
+    /// reordering cannot create a live entry, but may stale a nonempty hint.
+    /// Shared readers validate a hinted slot or re-scan to publish a new
+    /// live slot or a fully proved empty result.
+    #[inline]
+    pub fn semsurf_waiters_proven_empty(&self) -> bool {
+        self.semsurf_waiter_hint
+            .load(core::sync::atomic::Ordering::Relaxed)
+            == 0
+    }
+
     pub fn has_semsurf_waiters(&self) -> bool {
-        self.semsurf_waiters.iter().any(Option::is_some)
+        use core::sync::atomic::Ordering::Relaxed;
+        let hint = self.semsurf_waiter_hint.load(Relaxed);
+        if hint == 0 {
+            return false;
+        }
+        let slots = self.semsurf_waiters.as_slice();
+        if slots.get(hint - 1).is_some_and(Option::is_some) {
+            return true;
+        }
+        let next = slots
+            .iter()
+            .position(Option::is_some)
+            .map_or(0, |idx| idx + 1);
+        self.semsurf_waiter_hint.store(next, Relaxed);
+        next != 0
     }
 
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
@@ -11894,6 +11928,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os: &mut dyn OsMemory,
         out: &mut [FiredSemWaiter],
     ) -> (usize, bool) {
+        if self.semsurf_waiters_proven_empty() {
+            return (0, false);
+        }
         let mut emitted = 0usize;
         let mut any_wrote_new = false;
         let mut chain_passes = 0u32;
@@ -21381,6 +21418,141 @@ mod semsurf_poll_tests;
 #[cfg(test)]
 mod waiter_tests {
     use super::*;
+
+    std::thread_local! {
+        static IDLE_SLOT_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    struct IdleObservedSlots<T>(std::vec::Vec<Option<T>>);
+    impl<T> crate::rmapi::slab::SlotStorage<T> for IdleObservedSlots<T> {
+        const EMPTY: Self = Self(std::vec::Vec::new());
+        fn as_slice(&self) -> &[Option<T>] {
+            IDLE_SLOT_READS.with(|v| v.set(v.get() + 1));
+            self.0.as_slice()
+        }
+        fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+            IDLE_SLOT_READS.with(|v| v.set(v.get() + 1));
+            self.0.as_mut_slice()
+        }
+        fn push_none(&mut self) -> Option<usize> {
+            <std::vec::Vec<Option<T>> as crate::rmapi::slab::SlotStorage<T>>::push_none(&mut self.0)
+        }
+        fn pop_slot(&mut self) {
+            self.0.pop();
+        }
+    }
+    struct IdleObservedAlloc;
+    impl RmAlloc for IdleObservedAlloc {
+        type Slots<T> = IdleObservedSlots<T>;
+        type Vec<T> = <crate::rmapi::slab::HostAlloc as RmAlloc>::Vec<T>;
+    }
+
+    fn idle_certificate_waiter(index: u64) -> SemSurfWaiter {
+        SemSurfWaiter {
+            semsurf_id: 1,
+            gpu: 5,
+            client: 2,
+            handle: 3,
+            index,
+            wait_val: index + 1,
+            new_val: 0,
+            notify_handle: 0,
+            callback_fn: 0,
+            callback_arg: 0,
+            os_record: 0,
+            order: 0,
+            threshold_pending: false,
+        }
+    }
+
+    #[test]
+    fn pr1001_idle_certificate_skips_retained_storage() {
+        let mut classes: GpuClasses<0, IdleObservedAlloc> = GpuClasses::new();
+        for index in 0..128 {
+            assert!(classes
+                .add_semsurf_waiter(idle_certificate_waiter(index))
+                .is_some());
+        }
+        for index in 0..128 {
+            assert!(classes.remove_semsurf_waiter(2, 1, index, index + 1, 0));
+        }
+        assert!(!classes.has_semsurf_waiters());
+        IDLE_SLOT_READS.with(|v| v.set(0));
+        for _ in 0..64 {
+            assert!(!classes.has_semsurf_waiters());
+            assert!(classes.semsurf_waiters_proven_empty());
+            let mut out = [FiredSemWaiter::default(); 8];
+            assert_eq!(
+                classes.poll_semsurf_waiters_with_writes(None, &mut memory::NoOs, &mut out),
+                (0, false)
+            );
+        }
+        assert_eq!(IDLE_SLOT_READS.with(|v| v.get()), 0);
+        assert!(classes
+            .add_semsurf_waiter(idle_certificate_waiter(129))
+            .is_some());
+        assert!(classes.has_semsurf_waiters());
+        assert!(classes.remove_semsurf_waiter(2, 1, 129, 130, 0));
+        assert!(!classes.has_semsurf_waiters());
+    }
+
+    #[test]
+    fn pr1001_live_hint_revalidates_after_removal_and_reuse() {
+        let mut classes: GpuClasses<0, IdleObservedAlloc> = GpuClasses::new();
+        let first = classes
+            .add_semsurf_waiter(idle_certificate_waiter(0))
+            .unwrap();
+        let second = classes
+            .add_semsurf_waiter(idle_certificate_waiter(1))
+            .unwrap();
+        assert_eq!(*classes.semsurf_waiter_hint.get_mut(), second + 1);
+        IDLE_SLOT_READS.with(|v| v.set(0));
+        assert!(classes.has_semsurf_waiters());
+        assert_eq!(IDLE_SLOT_READS.with(|v| v.get()), 1);
+        assert!(classes.remove_semsurf_waiter(2, 1, 1, 2, 0));
+        assert!(classes.has_semsurf_waiters());
+        assert_eq!(*classes.semsurf_waiter_hint.get_mut(), first + 1);
+        assert!(classes.remove_semsurf_waiter(2, 1, 0, 1, 0));
+        assert!(!classes.has_semsurf_waiters());
+        assert!(classes.semsurf_waiters_proven_empty());
+        let reused = classes
+            .add_semsurf_waiter(idle_certificate_waiter(2))
+            .unwrap();
+        assert_eq!(*classes.semsurf_waiter_hint.get_mut(), reused + 1);
+        assert!(classes.has_semsurf_waiters());
+    }
+
+    #[test]
+    fn pr1001_idle_certificate_matches_reference_under_mutations() {
+        let mut classes: GpuClasses<0> = GpuClasses::new();
+        let mut rng = 0x9e3779b97f4a7c15u64;
+        let mut live = [false; 128];
+        for _ in 0..8192 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let index = (rng as usize) & 127;
+            if live[index] {
+                assert!(classes.remove_semsurf_waiter(2, 1, index as u64, index as u64 + 1, 0));
+                live[index] = false;
+            } else {
+                assert!(classes
+                    .add_semsurf_waiter(idle_certificate_waiter(index as u64))
+                    .is_some());
+                live[index] = true;
+            }
+            if rng & 63 == 0 {
+                // Missing records are removed by the reference poll itself.
+                let mut out = [FiredSemWaiter::default(); 8];
+                assert_eq!(
+                    classes.poll_semsurf_waiters_with_writes(None, &mut memory::NoOs, &mut out),
+                    (0, false)
+                );
+                live.fill(false);
+            }
+            assert_eq!(classes.has_semsurf_waiters(), live.iter().any(|&v| v));
+        }
+    }
 
     #[test]
     fn unregistering_removes_the_waiter_registered_first() {

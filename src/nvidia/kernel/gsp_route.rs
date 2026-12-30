@@ -14866,7 +14866,11 @@ fn poll_semsurf_waiters_and_queue(
                 pass_fired = true;
             }
         }
-        loop {
+        // A proven-empty RM slab needs neither a callback batch nor a
+        // poll. Unknown/live occupancy keeps the full reference path.
+        // Mapper and fast-waiter work above, and all rearms below, remain
+        // independent. Insertion under the node lock invalidates the proof.
+        while !node.classes.semsurf_waiters_proven_empty() {
             let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(8);
             if cap == 0 {
                 break;
