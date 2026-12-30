@@ -20115,7 +20115,6 @@ mod tests {
 
         let refs = [
             None,
-            Some(VbiosTableRef::Unavailable),
             Some(VbiosTableRef::Live {
                 gpu_id: 0,
                 generation: 1,
@@ -20136,6 +20135,14 @@ mod tests {
             );
             assert!(short.iter().all(|&b| b == 0x5a));
         }
+        // An unavailable decode is an error, never a legacy fallback.
+        facts.vbios_pwr_topology = Some(VbiosTableRef::Unavailable);
+        let mut out = std::vec![0x5au8; 11680];
+        assert_eq!(
+            pmgr_pwr_monitor_info_for_gpu(&facts, &mut out),
+            status::INVALID_STATE
+        );
+        assert!(out.iter().all(|&b| b == 0x5a));
 
         // The recorded Tesla P100 PCIe 16 GB gets its ten-channel fallback for the same refs; the
         // other recorded GP100 boards keep the GV100 reply.
@@ -20163,6 +20170,13 @@ mod tests {
                 );
                 assert!(short.iter().all(|&b| b == 0x5a));
             }
+            facts.vbios_pwr_topology = Some(VbiosTableRef::Unavailable);
+            let mut out = std::vec![0x5au8; 11680];
+            assert_eq!(
+                pmgr_pwr_monitor_info_for_gpu(&facts, &mut out),
+                status::INVALID_STATE
+            );
+            assert!(out.iter().all(|&b| b == 0x5a));
         }
     }
 

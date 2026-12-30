@@ -47708,7 +47708,6 @@ fn vbios_power_topology_matches_stock_tesla_p4_0x2080a612() {
 }
 
 #[test]
-#[test]
 fn power_topology_unavailable_is_not_legacy_fallback() {
     use crate::rmapi::nvml_ctrl::{pmgr_pwr_monitor_info_for_gpu, VbiosTableRef};
     let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);

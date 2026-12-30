@@ -282,9 +282,12 @@ class ProvenanceTests(unittest.TestCase):
         records = lines_v5()
         i = next(i for i,x in enumerate(records) if "prestart (" in x)
         for altered in (records[:i]+records[i+1:], records[:i]+[records[i+1],records[i]]+records[i+2:],
-                        records+[records[-2]], records[:i]+[records[i].replace("a 1 a 0","a 1 2 0")]+records[i+1:]):
+                        records[:i]+[records[i].replace("a 1 a 0","a 1 2 0")]+records[i+1:]):
             with self.assertRaises(ValueError):
                 parse("\n".join(altered))
+        power = next(x for x in records if "power limit" in x)
+        with self.assertRaisesRegex(ValueError, "observation outside its startup phase"):
+            parse("\n".join([x for x in records if x != power] + [power]))
         row, = parse("\n".join(x for x in records if "carveout wpr" not in x))
         self.assertFalse(row["prestart_complete"])
         self.assertFalse(row["capture_complete"])
