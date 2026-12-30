@@ -160,7 +160,7 @@ mod tests {
     fn all_boot_tuples_and_abi_modes_match_previous_startup_order() {
         for a in 0..64 {
             for i in 0..16 {
-                let boot = BootId::decode(0, a << 24 | i << 20);
+                let boot = BootId::decode(0, (a << 24) | (i << 20));
                 for gmc in [false, true] {
                     assert_eq!(stages(boot, gmc), previous(boot, gmc));
                 }
@@ -176,7 +176,7 @@ mod tests {
             ga100[2],
             Stage::Memory {
                 v3: false,
-                copy: CopySetup::Ga100ClassDatabase
+                copy: CopySetup::Ga100ClassDatabase,
             }
         );
         assert_eq!(

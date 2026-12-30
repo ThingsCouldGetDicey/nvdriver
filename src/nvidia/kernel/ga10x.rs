@@ -5157,17 +5157,22 @@ impl Ga10xGpu {
                     // (stock divergence SD-177). The access map it includes is GSP-RM's answer; without one the area keeps its
                     // own sizing.
                     let usable = info.heap_limit.saturating_add(1).saturating_sub(info.heap_base);
-                    let stock_extra = self
-                        .boot_id()
-                        .profile()
-                        .and_then(|p| nv_rs_core::gpu::fb_heap_gmc::stock_extra_context(p.family, p.boot42_impl, usable));
+                    let stock_extra = self.boot_id().profile().and_then(|p| {
+                        nv_rs_core::gpu::fb_heap_gmc::stock_extra_context(
+                            p.family,
+                            p.boot42_impl,
+                            usable,
+                        )
+                    });
                     let early_access_map = match stock_extra {
                         Some(_) if r580_pma => Some(r580_access_map),
                         Some(_) => self.user_register_access_map(&info).ok(),
                         None => None,
                     };
                     let stock_reserved_heap = match (stock_extra, early_access_map) {
-                        (Some(extra), Some(map)) => nv_rs_core::gpu::fb_heap_gmc::reserved_heap(usable, map, extra),
+                        (Some(extra), Some(map)) => {
+                            nv_rs_core::gpu::fb_heap_gmc::reserved_heap(usable, map, extra)
+                        }
                         _ => 0,
                     };
                     let pool = crate::ga10x_mem::PoolFootprint {
@@ -5310,11 +5315,12 @@ impl Ga10xGpu {
                 Stage::CopyClassDatabase => {
                     self.ce_class_db();
                     // Only copy-engine flags affect copy-engine admission.
-                    self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist_flags(
-                        self.mem.ce_stubbed,
-                        &self.mem.info.engine_caps,
-                        &self.runlist_valid,
-                    );
+                    self.mem.ce_stubbed =
+                        nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist_flags(
+                            self.mem.ce_stubbed,
+                            &self.mem.info.engine_caps,
+                            &self.runlist_valid,
+                        );
                     ga10x_gsp::note(
                         self.pci,
                         b"runlists COPY0, COPY1, COPY4; copy engines not exposed (mask)\0",
