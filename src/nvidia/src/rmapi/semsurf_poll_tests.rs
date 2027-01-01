@@ -1079,7 +1079,7 @@ fn registration_threshold_existence_matches_canonical_selection() {
                 continue;
             }
             let backing_kind = (state - 1) / 2;
-            let monitored = (state - 1) % 2 != 0;
+            let monitored = !(state - 1).is_multiple_of(2);
             let rec = classes.insert_test_monitored_semsurf(id, backing_kind as u64, id as u64 + 1);
             classes
                 .semsurfs

@@ -11729,7 +11729,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return Err(status::NO_MEMORY);
         }
         waiter.order = next_semsurf_waiter_order();
-        let slot = self.semsurf_waiters.insert(waiter).ok_or(status::NO_MEMORY)?;
+        let slot = self
+            .semsurf_waiters
+            .insert(waiter)
+            .ok_or(status::NO_MEMORY)?;
         // The exclusive insertion is the only source of new occupied RM slots.
         *self.semsurf_waiter_hint.get_mut() = slot + 1;
         Ok(slot)
@@ -13517,14 +13520,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         // slot needs the sparse search; no persistent metadata is needed.
         match slots.first() {
             Some(Some(_)) => self.poll_semsurf_after_thresholds::<R, false>(
-                0, gpu_filter, os, capacity, reserve_callback, emit,
+                0,
+                gpu_filter,
+                os,
+                capacity,
+                reserve_callback,
+                emit,
             ),
             Some(None) => {
                 let Some(offset) = slots[1..].iter().position(Option::is_some) else {
                     return (0, false);
                 };
                 self.poll_semsurf_after_thresholds::<R, true>(
-                    offset + 1, gpu_filter, os, capacity, reserve_callback, emit,
+                    offset + 1,
+                    gpu_filter,
+                    os,
+                    capacity,
+                    reserve_callback,
+                    emit,
                 )
             }
             None => (0, false),
@@ -23547,7 +23560,11 @@ mod waiter_tests {
         let mut os = memory::NoOs;
         assert_eq!(
             classes.poll_ready_semsurf_waiters_with_callback_reservations(
-                None, &mut os, 8, |_| None::<()>, |_, _, _| panic!("unexpected emission"),
+                None,
+                &mut os,
+                8,
+                |_| None::<()>,
+                |_, _, _| panic!("unexpected emission"),
             ),
             (0, false)
         );
