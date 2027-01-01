@@ -10003,9 +10003,9 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     semsurfs: Slab<SemSurfEntry, 0, A>,
     /// A GPU teardown dropped entries of surfaces: [`Self::reap_semsurfs`] has to look for those nothing names any more.
     pub(super) semsurfs_orphaned: bool,
-    semsurf_waiters: Slab<SemSurfWaiter, MAX_SEMSURF_WAITERS, A>,
-    // Zero certifies emptiness; otherwise a possibly stale one-based slot.
-    semsurf_waiter_hint: core::sync::atomic::AtomicUsize,
+    // Zero certifies emptiness; otherwise a possibly stale one-based slot
+    // packed into the bounded slab's allocation counter.
+    semsurf_waiters: Slab<SemSurfWaiter, MAX_SEMSURF_WAITERS, A, true>,
     pending_semsurf_thresholds: PendingSemSurfThresholds<A>,
     semsurf_rescan: Option<PendingSemSurfThreshold>,
     semsurf_rescan_revisit: Option<PendingSemSurfThreshold>,
@@ -10182,7 +10182,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             semsurfs: Slab::new(),
             semsurfs_orphaned: false,
             semsurf_waiters: Slab::new(),
-            semsurf_waiter_hint: core::sync::atomic::AtomicUsize::new(0),
             pending_semsurf_thresholds: PendingSemSurfThresholds::new(),
             semsurf_rescan: None,
             semsurf_rescan_revisit: None,
@@ -11733,8 +11732,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .semsurf_waiters
             .insert(waiter)
             .ok_or(status::NO_MEMORY)?;
-        // The exclusive insertion is the only source of new occupied RM slots.
-        *self.semsurf_waiter_hint.get_mut() = slot + 1;
         Ok(slot)
     }
 
@@ -12038,14 +12035,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// live slot or a fully proved empty result.
     #[inline]
     pub fn semsurf_waiters_proven_empty(&self) -> bool {
-        self.semsurf_waiter_hint
-            .load(core::sync::atomic::Ordering::Relaxed)
-            == 0
+        self.semsurf_waiters.occupancy_hint() == 0
     }
 
     pub fn has_semsurf_waiters(&self) -> bool {
-        use core::sync::atomic::Ordering::Relaxed;
-        let hint = self.semsurf_waiter_hint.load(Relaxed);
+        let hint = self.semsurf_waiters.occupancy_hint();
         if hint == 0 {
             return false;
         }
@@ -12057,7 +12051,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .iter()
             .position(Option::is_some)
             .map_or(0, |idx| idx + 1);
-        self.semsurf_waiter_hint.store(next, Relaxed);
+        self.semsurf_waiters.repair_occupancy_hint(next);
         next != 0
     }
 
@@ -23500,20 +23494,20 @@ mod waiter_tests {
         let second = classes
             .add_semsurf_waiter(idle_certificate_waiter(1))
             .unwrap();
-        assert_eq!(*classes.semsurf_waiter_hint.get_mut(), second + 1);
+        assert_eq!(classes.semsurf_waiters.occupancy_hint(), second + 1);
         IDLE_SLOT_READS.with(|v| v.set(0));
         assert!(classes.has_semsurf_waiters());
         assert_eq!(IDLE_SLOT_READS.with(|v| v.get()), 1);
         assert!(classes.remove_semsurf_waiter(2, 1, 1, 2, 0));
         assert!(classes.has_semsurf_waiters());
-        assert_eq!(*classes.semsurf_waiter_hint.get_mut(), first + 1);
+        assert_eq!(classes.semsurf_waiters.occupancy_hint(), first + 1);
         assert!(classes.remove_semsurf_waiter(2, 1, 0, 1, 0));
         assert!(!classes.has_semsurf_waiters());
         assert!(classes.semsurf_waiters_proven_empty());
         let reused = classes
             .add_semsurf_waiter(idle_certificate_waiter(2))
             .unwrap();
-        assert_eq!(*classes.semsurf_waiter_hint.get_mut(), reused + 1);
+        assert_eq!(classes.semsurf_waiters.occupancy_hint(), reused + 1);
         assert!(classes.has_semsurf_waiters());
     }
 

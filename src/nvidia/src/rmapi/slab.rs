@@ -13,6 +13,7 @@ extern crate std;
 
 use core::ops::{Deref, DerefMut, Index, IndexMut};
 use core::slice;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Backing slot storage for `Slab<T, CAP, A>`.
 pub trait SlotStorage<T>: Sized {
@@ -277,27 +278,99 @@ impl<const N: usize> RmAlloc for LimitedAlloc<N> {
 pub type DefaultAlloc = NoAlloc;
 
 /// Growable slot table with optional compile-time cap (`CAP == 0` means unbounded).
-pub struct Slab<T, const CAP: usize = 0, A: RmAlloc = DefaultAlloc> {
+pub struct Slab<T, const CAP: usize = 0, A: RmAlloc = DefaultAlloc, const WITNESS: bool = false> {
     slots: A::Slots<T>,
     /// Next slot index likely to be free (O(1) allocation when removals use `clear_slot`).
     free_hint: usize,
     /// Allocations since `alloc_slot` last looked behind `free_hint`.
-    since_search: usize,
+    /// In capped witness mode, the low ten bits are the one-based occupancy
+    /// hint and the high bits are the (saturating) allocation counter.
+    since_search: AtomicUsize,
 }
 
-impl<T, const CAP: usize, A: RmAlloc> Default for Slab<T, CAP, A> {
+impl<T, const CAP: usize, A: RmAlloc, const WITNESS: bool> Default for Slab<T, CAP, A, WITNESS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
+impl<T, const CAP: usize, A: RmAlloc, const WITNESS: bool> Slab<T, CAP, A, WITNESS> {
+    const WITNESS_BITS: u32 = 10;
+    const WITNESS_MASK: usize = (1 << Self::WITNESS_BITS) - 1;
+
     pub const fn new() -> Self {
+        assert!(!WITNESS || (CAP > 0 && CAP <= Self::WITNESS_MASK));
         Self {
             slots: A::Slots::<T>::EMPTY,
             free_hint: 0,
-            since_search: 0,
+            since_search: AtomicUsize::new(0),
         }
+    }
+
+    /// Zero is an exact empty certificate, positive is a possibly stale slot.
+    /// In witness mode new occupied slots must originate through allocation;
+    /// direct mutable accesses may only remove, reorder or edit live entries.
+    #[inline]
+    pub(crate) fn occupancy_hint(&self) -> usize {
+        debug_assert!(WITNESS);
+        self.since_search.load(Ordering::Relaxed) & Self::WITNESS_MASK
+    }
+
+    /// Shared readers hold a stable slab: the high allocation counter cannot
+    /// change while they repair the hint. A zero requires a full empty proof.
+    #[inline]
+    pub(crate) fn repair_occupancy_hint(&self, hint: usize) {
+        debug_assert!(WITNESS && hint <= CAP);
+        let packed = self.since_search.load(Ordering::Relaxed);
+        self.since_search
+            .store((packed & !Self::WITNESS_MASK) | hint, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn publish_allocated_slot(&mut self, slot: Option<usize>) -> Option<usize> {
+        if WITNESS && let Some(idx) = slot {
+            let packed = self.since_search.get_mut();
+            *packed = (*packed & !Self::WITNESS_MASK) | (idx + 1);
+        }
+        slot
+    }
+
+    // The ordinary algorithm only observes whether allocations since the
+    // last backwards search exceed len/2. For len <= CAP, saturation at
+    // CAP+1 is equivalent to every larger count. Publish the chosen slot
+    // and the updated counter together, preserving the allocation order.
+    #[inline]
+    fn alloc_slot_with_witness(&mut self) -> Option<usize> {
+        let packed = *self.since_search.get_mut();
+        let mut since = ((packed >> Self::WITNESS_BITS) + 1).min(CAP + 1);
+        let len = self.slots.as_slice().len();
+        let hint = self.free_hint.min(len);
+        let slot = 'allocation: {
+            if let Some(idx) = self.free_from(hint) {
+                break 'allocation Some(idx);
+            }
+            let search = since > len / 2;
+            if search {
+                since = 0;
+                if let Some(idx) = self.free_before(hint) {
+                    break 'allocation Some(idx);
+                }
+            }
+            if len < CAP
+                && let Some(idx) = self.slots.push_none()
+            {
+                self.free_hint = idx + 1;
+                break 'allocation Some(idx);
+            }
+            if search {
+                None
+            } else {
+                self.free_before(hint)
+            }
+        };
+        let witness = slot.map_or(packed & Self::WITNESS_MASK, |idx| idx + 1);
+        *self.since_search.get_mut() = (since << Self::WITNESS_BITS) | witness;
+        slot
     }
 
     #[inline]
@@ -365,18 +438,21 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     /// Returns the index of a free (`None`) slot, growing the backing slab if needed.
     /// Returns `None` if `CAP != 0` is reached or memory allocation fails.
     pub fn alloc_slot(&mut self) -> Option<usize> {
+        if WITNESS {
+            return self.alloc_slot_with_witness();
+        }
         let len = self.slots.as_slice().len();
         let hint = self.free_hint.min(len);
-        self.since_search += 1;
+        *self.since_search.get_mut() += 1;
         if let Some(idx) = self.free_from(hint) {
             return Some(idx);
         }
         // Slots that were cleared in place (`*slot = None`) are behind the hint. Looking for them costs up to `len`, so
         // it waits until half as many allocations were made since the last time: O(1) amortized, and the slab stays
         // within twice the most slots ever in use.
-        let search = self.since_search > len / 2;
+        let search = *self.since_search.get_mut() > len / 2;
         if search {
-            self.since_search = 0;
+            *self.since_search.get_mut() = 0;
             if let Some(idx) = self.free_before(hint) {
                 return Some(idx);
             }
@@ -434,12 +510,13 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         let slice = self.slots.as_slice();
         let start = start_hint.min(slice.len());
         if let Some(rel) = slice[start..].iter().position(Option::is_none) {
-            return Some(start + rel);
+            return self.publish_allocated_slot(Some(start + rel));
         }
         if CAP != 0 && slice.len() >= CAP {
             return None;
         }
-        self.slots.push_none()
+        let slot = self.slots.push_none();
+        self.publish_allocated_slot(slot)
     }
 
     /// Inserts `value` into a free slot (growing if needed) and returns its index.
@@ -452,7 +529,8 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     /// A free slot among the existing ones, never growing the slab (the hint first, then behind it).
     pub fn alloc_slot_in_place(&mut self) -> Option<usize> {
         let hint = self.free_hint.min(self.slots.as_slice().len());
-        self.free_from(hint).or_else(|| self.free_before(hint))
+        let slot = self.free_from(hint).or_else(|| self.free_before(hint));
+        self.publish_allocated_slot(slot)
     }
 
     /// The first free slot at or after `hint`, which then moves past it.
@@ -518,7 +596,7 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     }
 }
 
-impl<T, const CAP: usize, A: RmAlloc> Deref for Slab<T, CAP, A> {
+impl<T, const CAP: usize, A: RmAlloc, const WITNESS: bool> Deref for Slab<T, CAP, A, WITNESS> {
     type Target = [Option<T>];
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -526,14 +604,16 @@ impl<T, const CAP: usize, A: RmAlloc> Deref for Slab<T, CAP, A> {
     }
 }
 
-impl<T, const CAP: usize, A: RmAlloc> DerefMut for Slab<T, CAP, A> {
+impl<T, const CAP: usize, A: RmAlloc, const WITNESS: bool> DerefMut for Slab<T, CAP, A, WITNESS> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.slots.as_mut_slice()
     }
 }
 
-impl<T, const CAP: usize, A: RmAlloc> Index<usize> for Slab<T, CAP, A> {
+impl<T, const CAP: usize, A: RmAlloc, const WITNESS: bool> Index<usize>
+    for Slab<T, CAP, A, WITNESS>
+{
     type Output = Option<T>;
     #[inline]
     fn index(&self, index: usize) -> &Self::Output {
@@ -541,7 +621,9 @@ impl<T, const CAP: usize, A: RmAlloc> Index<usize> for Slab<T, CAP, A> {
     }
 }
 
-impl<T, const CAP: usize, A: RmAlloc> IndexMut<usize> for Slab<T, CAP, A> {
+impl<T, const CAP: usize, A: RmAlloc, const WITNESS: bool> IndexMut<usize>
+    for Slab<T, CAP, A, WITNESS>
+{
     #[inline]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         &mut self.slots.as_mut_slice()[index]
@@ -893,6 +975,83 @@ mod tests {
         index.remove(5, 0, 1);
         assert_eq!(chain(&index, 5, 0), [2, 0]);
         assert_eq!(index.next[1], 1);
+    }
+
+    #[test]
+    fn packed_witness_preserves_bounded_slab_allocation_and_repair() {
+        const CAP: usize = 512;
+        let mut reference: Slab<u32, CAP, HostAlloc> = Slab::new();
+        let mut tracked: Slab<u32, CAP, HostAlloc, true> = Slab::new();
+        for value in 0..CAP as u32 {
+            assert_eq!(reference.insert(value), tracked.insert(value));
+        }
+        assert_eq!(reference.insert(999), None);
+        assert_eq!(tracked.insert(999), None);
+        assert_eq!(tracked.occupancy_hint(), CAP);
+        let mut random = 0x9e3779b97f4a7c15u64;
+        for step in 0..32_768u32 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let len = reference.len();
+            let at = (random as usize) % len.max(1);
+            match (random >> 32) % 11 {
+                0..=2 => assert_eq!(reference.insert(step), tracked.insert(step)),
+                3 if len != 0 => {
+                    reference[at] = None;
+                    tracked[at] = None;
+                }
+                4 if len != 0 => assert_eq!(reference.clear_slot(at), tracked.clear_slot(at)),
+                5 => {
+                    reference.trim_end();
+                    tracked.trim_end();
+                }
+                6 => {
+                    let a = reference.alloc_slot_from(at);
+                    let b = tracked.alloc_slot_from(at);
+                    assert_eq!(a, b);
+                    if let Some(i) = a {
+                        reference[i] = Some(step);
+                        tracked[i] = Some(step);
+                    }
+                }
+                7 => {
+                    let a = reference.alloc_slot_in_place();
+                    let b = tracked.alloc_slot_in_place();
+                    assert_eq!(a, b);
+                    if let Some(i) = a {
+                        reference[i] = Some(step);
+                        tracked[i] = Some(step);
+                    }
+                }
+                8 => {
+                    reference.as_mut_slice().reverse();
+                    tracked.as_mut_slice().reverse();
+                }
+                9 => assert_eq!(reference.reserve_extra(3), tracked.reserve_extra(3)),
+                _ if len != 0 => {
+                    reference.release_empty(at);
+                    tracked.release_empty(at);
+                }
+                _ => {}
+            }
+            assert_eq!(reference.as_slice(), tracked.as_slice());
+            assert_eq!(reference.free_hint, tracked.free_hint);
+            let counter = *reference.since_search.get_mut();
+            let packed = *tracked.since_search.get_mut();
+            assert_eq!(packed >> 10, counter.min(CAP + 1));
+            let hint = tracked.occupancy_hint();
+            assert!(hint != 0 || reference.count() == 0);
+            if step % 7 == 0 {
+                let repaired = tracked
+                    .iter()
+                    .position(Option::is_some)
+                    .map_or(0, |i| i + 1);
+                tracked.repair_occupancy_hint(repaired);
+                assert_eq!(tracked.occupancy_hint(), repaired);
+                assert_eq!(*tracked.since_search.get_mut() >> 10, counter.min(CAP + 1));
+            }
+        }
     }
 
     #[test]
