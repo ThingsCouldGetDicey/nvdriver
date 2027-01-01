@@ -15653,7 +15653,11 @@ fn poll_semsurf_waiters_and_queue(
                 pass_fired = true;
             }
         }
-        loop {
+        // A proven-empty RM slab needs no callback batch unless threshold work
+        // is still pending. The mapper, fast-waiter and rearm paths stay intact.
+        while !node.classes.semsurf_waiters_proven_empty()
+            || node.classes.has_pending_semsurf_thresholds()
+        {
             let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
             let mut reservations = [None, None, None, None, None, None, None, None];
             let (n, rm_wrote) = node
