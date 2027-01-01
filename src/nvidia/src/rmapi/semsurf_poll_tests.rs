@@ -1061,3 +1061,60 @@ fn a_close_frees_the_surfaces_that_a_gpu_teardown_left() {
     assert!(node.classes.find_semsurf(rec.id).is_none());
     assert!(!node.classes.memory.has_backing_ref(GPU, page));
 }
+
+/// Exhaustive finite backing/monitor combinations against the authoritative
+/// maximum-size target selection, including absent IDs, zero-token backing,
+/// missing memory, non-system backing, flags, aliases and distinct sizes.
+#[test]
+fn registration_threshold_existence_matches_canonical_selection() {
+    const STATES: usize = 11;
+    let mut comparisons = 0;
+    for configuration in 0..STATES.pow(3) {
+        let mut classes = GpuClasses::<0>::new();
+        let mut digits = configuration;
+        for id in 1..=3u32 {
+            let state = digits % STATES;
+            digits /= STATES;
+            if state == 0 {
+                continue;
+            }
+            let backing_kind = (state - 1) / 2;
+            let monitored = (state - 1) % 2 != 0;
+            let rec = classes.insert_test_monitored_semsurf(id, backing_kind as u64, id as u64 + 1);
+            classes
+                .semsurfs
+                .iter_mut()
+                .flatten()
+                .find(|surface| surface.id == id)
+                .unwrap()
+                .monitored_fence = monitored;
+            match backing_kind {
+                3 => {
+                    assert!(classes.memory.remove(0, rec.sem_pin).is_some());
+                }
+                4 => {
+                    classes.memory.find_mut(0, rec.sem_pin).unwrap().backing = Backing::Virtual {
+                        space: 0,
+                        range: None,
+                        pte_kind: 0,
+                        page_size: 4096,
+                        sparse: false,
+                    };
+                }
+                _ => {}
+            }
+        }
+        for id in 0..=4 {
+            let old = classes
+                .find_semsurf(id)
+                .is_some_and(|surface| classes.monitored_threshold_surface(&surface).is_some());
+            assert_eq!(
+                classes.registration_has_monitored_threshold(id),
+                old,
+                "configuration {configuration}, id {id}"
+            );
+            comparisons += 1;
+        }
+    }
+    assert_eq!(comparisons, 6655);
+}

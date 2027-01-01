@@ -8729,6 +8729,35 @@ pub fn waiter_mask_remove(mask: &mut SemSurfWaiterMask, slot: usize) {
     }
 }
 
+/// Enumerates the exact group certificate in ascending slot order. All set
+/// bits were inserted from the slab range [anchor, total), so no padding
+/// bits or lower members can exist. The short word range avoids scanning
+/// unrelated slots while preserving the original traversal order.
+#[inline]
+fn semsurf_group_slots(
+    mask: &SemSurfWaiterMask,
+    anchor: usize,
+    total: usize,
+) -> impl Iterator<Item = usize> + '_ {
+    let mut word_idx = anchor / 64;
+    let end = total.div_ceil(64);
+    let mut bits = mask[word_idx];
+    core::iter::from_fn(move || {
+        while word_idx < end {
+            if bits != 0 {
+                let slot = word_idx * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                return Some(slot);
+            }
+            word_idx += 1;
+            if word_idx < end {
+                bits = mask[word_idx];
+            }
+        }
+        None
+    })
+}
+
 /// Pops the next ready waiter slot from `ready_mask` ordered by `(wait_val, order, slot_idx)`.
 #[inline(never)]
 pub fn pop_next_ready_semsurf_waiter(
@@ -11657,6 +11686,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os.schedule_semsurf_work();
     }
 
+    // Retry storage reservation needs existence, not the largest canonical
+    // target. A monitored surface returned by find_semsurf is itself an
+    // eligible alias; zero-page backing also follows the canonical rule.
+    fn registration_has_monitored_threshold(&self, id: u32) -> bool {
+        let Some(surface) = self.find_semsurf(id) else {
+            return false;
+        };
+        let Some(mem) = self.memory.find(0, surface.sem_pin) else {
+            return false;
+        };
+        let Backing::System { pages, .. } = mem.backing else {
+            return false;
+        };
+        surface.monitored_fence
+            || (pages != 0
+                && self.semsurfs.iter().flatten().any(|s| {
+                    self.monitored_semsurf_backing(s)
+                        .is_some_and(|(p, _)| p == pages)
+                }))
+    }
+
     pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Result<usize, NvStatus> {
         let mut live = 0;
         let mut client_waiters = 0;
@@ -11670,9 +11720,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if waiter.callback_fn == 0 && live >= MAX_SEMSURF_WAITERS - SEMSURF_KERNEL_WAITER_RESERVE {
             return Err(status::NO_MEMORY);
         }
-        let has_threshold = self
-            .find_semsurf(waiter.semsurf_id)
-            .is_some_and(|surface| self.monitored_threshold_surface(&surface).is_some());
+        let has_threshold = self.registration_has_monitored_threshold(waiter.semsurf_id);
         if has_threshold
             && !self
                 .pending_semsurf_thresholds
@@ -13267,6 +13315,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         };
         let mut group_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
         waiter_mask_insert(&mut group_mask, anchor_idx);
+        let mut singleton_group = true;
         for slot_idx in (anchor_idx + 1)..total {
             if waiter_mask_contains(visited_mask, slot_idx) {
                 continue;
@@ -13290,6 +13339,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             waiter_mask_insert(visited_mask, slot_idx);
             waiter_mask_insert(&mut group_mask, slot_idx);
+            singleton_group = false;
         }
         // Try the anchor first; if its mapping returns an error (e.g. BUSY_RETRY on one GPU's
         // alias while another GPU's alias of the same backing is readable), fall back to other
@@ -13298,11 +13348,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         {
             Ok(v) => v,
             Err(_) => {
+                if singleton_group {
+                    return;
+                }
                 let mut found = None;
-                for slot_idx in (anchor_idx + 1)..total {
-                    if !waiter_mask_contains(&group_mask, slot_idx) {
-                        continue;
-                    }
+                for slot_idx in semsurf_group_slots(&group_mask, anchor_idx, total).skip(1) {
                     let Some(w) = self.semsurf_waiters[slot_idx] else {
                         continue;
                     };
@@ -13323,16 +13373,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 v
             }
         };
+        // A sole group member with no pending threshold has an empty
+        // ready certificate and no threshold side effect. Return only after
+        // the existing read/alias handling has completed successfully.
+        if singleton_group
+            && self.semsurf_waiters[anchor_idx]
+                .is_some_and(|w| cur < w.wait_val && !w.threshold_pending)
+        {
+            return;
+        }
         let mut ready_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
-        for slot_idx in anchor_idx..total {
-            if !waiter_mask_contains(&group_mask, slot_idx) {
-                continue;
-            }
+        let mut any_ready = false;
+        for slot_idx in semsurf_group_slots(&group_mask, anchor_idx, total) {
             let Some(w) = self.semsurf_waiters[slot_idx] else {
                 continue;
             };
             if cur >= w.wait_val {
                 waiter_mask_insert(&mut ready_mask, slot_idx);
+                any_ready = true;
             } else if w.threshold_pending
                 && self
                     .find_semsurf(w.semsurf_id)
@@ -13353,10 +13411,25 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     .threshold_pending = false;
             }
         }
+        // All threshold effects were handled in the loop above. If no
+        // bit was inserted, the priority search can only return None; no
+        // write, reservation or notification can become possible here.
+        if !any_ready {
+            return;
+        }
         let mut callback_blocked = false;
-        while let Some(slot_idx) =
+        // If discovery found no other member, the ready certificate can
+        // only contain this bit: it is trivially the exact priority minimum.
+        while let Some(slot_idx) = if singleton_group {
+            if waiter_mask_contains(&ready_mask, anchor_idx) {
+                waiter_mask_remove(&mut ready_mask, anchor_idx);
+                Some(anchor_idx)
+            } else {
+                None
+            }
+        } else {
             pop_next_ready_semsurf_waiter(&self.semsurf_waiters, &mut ready_mask)
-        {
+        } {
             if *emitted >= capacity {
                 break;
             }
@@ -13395,12 +13468,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
                 cur = w.new_val;
                 *wrote_new = true;
-                for next_idx in anchor_idx..total {
-                    if waiter_mask_contains(&group_mask, next_idx)
-                        && next_idx != slot_idx
-                        && self.semsurf_waiters[next_idx].is_some_and(|nw| cur >= nw.wait_val)
-                    {
-                        waiter_mask_insert(&mut ready_mask, next_idx);
+                if !singleton_group {
+                    for next_idx in semsurf_group_slots(&group_mask, anchor_idx, total) {
+                        if next_idx != slot_idx
+                            && self.semsurf_waiters[next_idx].is_some_and(|nw| cur >= nw.wait_val)
+                        {
+                            waiter_mask_insert(&mut ready_mask, next_idx);
+                        }
                     }
                 }
             }
@@ -13428,14 +13502,45 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gpu_filter: Option<u32>,
         os: &mut dyn OsMemory,
         capacity: usize,
-        mut reserve_callback: impl FnMut(u32) -> Option<R>,
-        mut emit: impl FnMut(usize, FiredSemWaiter, Option<R>),
+        reserve_callback: impl FnMut(u32) -> Option<R>,
+        emit: impl FnMut(usize, FiredSemWaiter, Option<R>),
     ) -> (usize, bool) {
         self.flush_pending_semsurf_thresholds(os);
         // Rearms are independent of RM waiter occupancy; flush before skipping.
         if self.semsurf_waiters_proven_empty() {
             return (0, false);
         }
+        // A vacant prefix stays vacant for this whole mutable poll. If no live
+        // anchor exists, threshold-only progress has already been serviced.
+        let slots = self.semsurf_waiters.as_slice();
+        // Dense admission is a single direct test. Only a vacant first
+        // slot needs the sparse search; no persistent metadata is needed.
+        match slots.first() {
+            Some(Some(_)) => self.poll_semsurf_after_thresholds::<R, false>(
+                0, gpu_filter, os, capacity, reserve_callback, emit,
+            ),
+            Some(None) => {
+                let Some(offset) = slots[1..].iter().position(Option::is_some) else {
+                    return (0, false);
+                };
+                self.poll_semsurf_after_thresholds::<R, true>(
+                    offset + 1, gpu_filter, os, capacity, reserve_callback, emit,
+                )
+            }
+            None => (0, false),
+        }
+    }
+
+    #[inline(always)]
+    fn poll_semsurf_after_thresholds<R, const SPARSE: bool>(
+        &mut self,
+        first: usize,
+        gpu_filter: Option<u32>,
+        os: &mut dyn OsMemory,
+        capacity: usize,
+        mut reserve_callback: impl FnMut(u32) -> Option<R>,
+        mut emit: impl FnMut(usize, FiredSemWaiter, Option<R>),
+    ) -> (usize, bool) {
         let mut emitted = 0usize;
         let mut any_wrote_new = false;
         let mut chain_passes = 0u32;
@@ -13446,11 +13551,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let mut dirty_count = 0usize;
             let mut visited_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
             let total = self.semsurf_waiters.len();
-            for anchor_idx in 0..total {
+            for anchor_idx in first..total {
                 if emitted >= capacity || dirty_overflow {
                     break;
                 }
-                if waiter_mask_contains(&visited_mask, anchor_idx) {
+                if (SPARSE && self.semsurf_waiters[anchor_idx].is_none())
+                    || waiter_mask_contains(&visited_mask, anchor_idx)
+                {
                     continue;
                 }
                 waiter_mask_insert(&mut visited_mask, anchor_idx);
