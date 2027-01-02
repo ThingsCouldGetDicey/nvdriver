@@ -11716,9 +11716,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Result<usize, NvStatus> {
         let mut live = 0;
         let mut client_waiters = 0;
-        for current in self.semsurf_waiters.iter().flatten() {
-            live += 1;
-            client_waiters += usize::from(current.client == waiter.client);
+        if !self.semsurf_waiters_proven_empty() {
+            for current in self.semsurf_waiters.iter().flatten() {
+                live += 1;
+                client_waiters += usize::from(current.client == waiter.client);
+            }
         }
         if client_waiters >= SEMSURF_WAITERS_PER_CLIENT {
             return Err(status::INSUFFICIENT_RESOURCES);
@@ -11779,16 +11781,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         wait_val: u64,
         notify_handle: u64,
     ) -> Option<(u64, usize)> {
+        let matches = |w: &SemSurfWaiter| {
+            w.client == client
+                && w.semsurf_id == semsurf_id
+                && w.index == index
+                && w.wait_val == wait_val
+                && w.notify_handle == notify_handle
+        };
+        if let Some(idx) = self.semsurf_waiters.singleton_slot_hint()
+            && let Some(w) = self
+                .semsurf_waiters
+                .as_slice()
+                .get(idx)
+                .and_then(Option::as_ref)
+        {
+            return matches(w).then_some((w.order, idx));
+        }
         let mut first: Option<(u64, usize)> = None;
         for (idx, slot) in self.semsurf_waiters.iter().enumerate() {
             if let Some(w) = slot {
-                if w.client == client
-                    && w.semsurf_id == semsurf_id
-                    && w.index == index
-                    && w.wait_val == wait_val
-                    && w.notify_handle == notify_handle
-                    && first.is_none_or(|(order, _)| w.order < order)
-                {
+                if matches(w) && first.is_none_or(|(order, _)| w.order < order) {
                     first = Some((w.order, idx));
                 }
             }
@@ -11811,7 +11823,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     /// Removes the waiter at `idx` and refreshes (or defers) its monitored-fence threshold.
     pub fn remove_semsurf_waiter_at(&mut self, idx: usize, os: &mut dyn OsMemory) {
-        let Some(waiter) = self.semsurf_waiters[idx].take() else {
+        let Some(waiter) = self.semsurf_waiters.take_slot_without_free_hint(idx) else {
             return;
         };
         if let Some(rec) = self.find_semsurf(waiter.semsurf_id) {
@@ -11870,7 +11882,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let first =
             self.find_oldest_semsurf_waiter(client, semsurf_id, index, wait_val, notify_handle);
         if let Some((_, idx)) = first {
-            self.semsurf_waiters[idx] = None;
+            self.semsurf_waiters.take_slot_without_free_hint(idx);
         }
         first.is_some()
     }
@@ -12047,16 +12059,30 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.semsurf_waiters.occupancy_hint() == 0
     }
 
+    #[inline]
     pub fn has_semsurf_waiters(&self) -> bool {
         let hint = self.semsurf_waiters.occupancy_hint();
         if hint == 0 {
             return false;
         }
-        let slots = self.semsurf_waiters.as_slice();
-        if slots.get(hint - 1).is_some_and(Option::is_some) {
+        if self
+            .semsurf_waiters
+            .as_slice()
+            .get(hint - 1)
+            .is_some_and(Option::is_some)
+        {
             return true;
         }
-        let next = slots
+        self.repair_semsurf_waiter_hint()
+    }
+
+    // Stale positive certificates are uncommon. Keep the full exact scan out
+    // of the zero/valid-hint path without changing the repair discipline.
+    #[cold]
+    #[inline(never)]
+    fn repair_semsurf_waiter_hint(&self) -> bool {
+        let next = self
+            .semsurf_waiters
             .iter()
             .position(Option::is_some)
             .map_or(0, |idx| idx + 1);
@@ -23481,6 +23507,44 @@ mod waiter_tests {
             }
             assert_eq!(classes.has_semsurf_waiters(), live.iter().any(|&v| v));
         }
+    }
+
+    #[test]
+    fn pr1001_singleton_empty_proof_survives_stale_slot_and_duplicates() {
+        let mut classes: GpuClasses<0, IdleObservedAlloc> = GpuClasses::new();
+        for index in 0..128 {
+            classes
+                .add_semsurf_waiter(idle_certificate_waiter(index))
+                .unwrap();
+        }
+        for index in 0..128 {
+            assert!(classes.remove_semsurf_waiter(2, 1, index, index + 1, 0));
+        }
+        assert!(!classes.has_semsurf_waiters());
+        let idx = classes
+            .add_semsurf_waiter(idle_certificate_waiter(0))
+            .unwrap();
+        assert_eq!(classes.semsurf_waiters.singleton_slot_hint(), Some(idx));
+        assert!(!classes.remove_semsurf_waiter(2, 1, 1, 2, 0));
+        // A reorder may make the witness stale without invalidating cardinality.
+        classes.semsurf_waiters.as_mut_slice().reverse();
+        assert!(classes.remove_semsurf_waiter(2, 1, 0, 1, 0));
+        assert!(classes.semsurf_waiters_proven_empty());
+        IDLE_SLOT_READS.with(|v| v.set(0));
+        assert!(!classes.has_semsurf_waiters());
+        assert_eq!(IDLE_SLOT_READS.with(|v| v.get()), 0);
+        let first = classes
+            .add_semsurf_waiter(idle_certificate_waiter(0))
+            .unwrap();
+        let second = classes
+            .add_semsurf_waiter(idle_certificate_waiter(0))
+            .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(classes.semsurf_waiters.singleton_slot_hint(), None);
+        assert!(classes.remove_semsurf_waiter(2, 1, 0, 1, 0));
+        assert!(classes.semsurf_waiters[first].is_none());
+        assert!(classes.semsurf_waiters[second].is_some());
+        assert!(classes.has_semsurf_waiters());
     }
 
     #[test]

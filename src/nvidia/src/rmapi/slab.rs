@@ -284,7 +284,8 @@ pub struct Slab<T, const CAP: usize = 0, A: RmAlloc = DefaultAlloc, const WITNES
     free_hint: usize,
     /// Allocations since `alloc_slot` last looked behind `free_hint`.
     /// In capped witness mode, the low ten bits are the one-based occupancy
-    /// hint and the high bits are the (saturating) allocation counter.
+    /// hint, bit ten certifies at most one occupied slot, and the high bits
+    /// are the (saturating) allocation counter.
     since_search: AtomicUsize,
 }
 
@@ -297,6 +298,9 @@ impl<T, const CAP: usize, A: RmAlloc, const WITNESS: bool> Default for Slab<T, C
 impl<T, const CAP: usize, A: RmAlloc, const WITNESS: bool> Slab<T, CAP, A, WITNESS> {
     const WITNESS_BITS: u32 = 10;
     const WITNESS_MASK: usize = (1 << Self::WITNESS_BITS) - 1;
+    const SINGLETON_BIT: usize = 1 << Self::WITNESS_BITS;
+    const CERT_BITS: u32 = Self::WITNESS_BITS + 1;
+    const CERT_MASK: usize = Self::WITNESS_MASK | Self::SINGLETON_BIT;
 
     pub const fn new() -> Self {
         assert!(!WITNESS || (CAP > 0 && CAP <= Self::WITNESS_MASK));
@@ -322,15 +326,57 @@ impl<T, const CAP: usize, A: RmAlloc, const WITNESS: bool> Slab<T, CAP, A, WITNE
     pub(crate) fn repair_occupancy_hint(&self, hint: usize) {
         debug_assert!(WITNESS && hint <= CAP);
         let packed = self.since_search.load(Ordering::Relaxed);
-        self.since_search
-            .store((packed & !Self::WITNESS_MASK) | hint, Ordering::Relaxed);
+        let singleton = if hint == 0 {
+            0
+        } else {
+            packed & Self::SINGLETON_BIT
+        };
+        self.since_search.store(
+            (packed & !Self::CERT_MASK) | singleton | hint,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// An exact positive singleton witness is usable only after validating its slot.
+    /// A stale singleton witness still bounds occupancy by one.
+    #[inline]
+    pub(crate) fn singleton_slot_hint(&self) -> Option<usize> {
+        debug_assert!(WITNESS);
+        let packed = self.since_search.load(Ordering::Relaxed);
+        (packed & Self::SINGLETON_BIT != 0).then(|| (packed & Self::WITNESS_MASK) - 1)
+    }
+
+    /// Preserve the original in-place removal policy (do not update free_hint).
+    /// If the removed value was the only possible live entry, prove emptiness.
+    #[inline]
+    pub(crate) fn take_slot_without_free_hint(&mut self, idx: usize) -> Option<T> {
+        let taken = self.slots.as_mut_slice()[idx].take();
+        if WITNESS && taken.is_some() {
+            let packed = self.since_search.get_mut();
+            if *packed & Self::SINGLETON_BIT != 0 {
+                *packed &= !Self::CERT_MASK;
+            }
+        }
+        taken
+    }
+
+    #[inline]
+    fn allocated_certificate(packed: usize, idx: usize) -> usize {
+        // An insertion into a proved-empty slab is the only way to acquire
+        // the singleton certificate. Every other insertion loses the bound.
+        let singleton = if packed & Self::WITNESS_MASK == 0 {
+            Self::SINGLETON_BIT
+        } else {
+            0
+        };
+        singleton | (idx + 1)
     }
 
     #[inline]
     fn publish_allocated_slot(&mut self, slot: Option<usize>) -> Option<usize> {
         if WITNESS && let Some(idx) = slot {
             let packed = self.since_search.get_mut();
-            *packed = (*packed & !Self::WITNESS_MASK) | (idx + 1);
+            *packed = (*packed & !Self::CERT_MASK) | Self::allocated_certificate(*packed, idx);
         }
         slot
     }
@@ -342,7 +388,7 @@ impl<T, const CAP: usize, A: RmAlloc, const WITNESS: bool> Slab<T, CAP, A, WITNE
     #[inline]
     fn alloc_slot_with_witness(&mut self) -> Option<usize> {
         let packed = *self.since_search.get_mut();
-        let mut since = ((packed >> Self::WITNESS_BITS) + 1).min(CAP + 1);
+        let mut since = ((packed >> Self::CERT_BITS) + 1).min(CAP + 1);
         let len = self.slots.as_slice().len();
         let hint = self.free_hint.min(len);
         let slot = 'allocation: {
@@ -368,8 +414,10 @@ impl<T, const CAP: usize, A: RmAlloc, const WITNESS: bool> Slab<T, CAP, A, WITNE
                 self.free_before(hint)
             }
         };
-        let witness = slot.map_or(packed & Self::WITNESS_MASK, |idx| idx + 1);
-        *self.since_search.get_mut() = (since << Self::WITNESS_BITS) | witness;
+        let cert = slot.map_or(packed & Self::CERT_MASK, |idx| {
+            Self::allocated_certificate(packed, idx)
+        });
+        *self.since_search.get_mut() = (since << Self::CERT_BITS) | cert;
         slot
     }
 
@@ -998,8 +1046,10 @@ mod tests {
             match (random >> 32) % 11 {
                 0..=2 => assert_eq!(reference.insert(step), tracked.insert(step)),
                 3 if len != 0 => {
-                    reference[at] = None;
-                    tracked[at] = None;
+                    assert_eq!(
+                        reference[at].take(),
+                        tracked.take_slot_without_free_hint(at)
+                    );
                 }
                 4 if len != 0 => assert_eq!(reference.clear_slot(at), tracked.clear_slot(at)),
                 5 => {
@@ -1039,9 +1089,12 @@ mod tests {
             assert_eq!(reference.free_hint, tracked.free_hint);
             let counter = *reference.since_search.get_mut();
             let packed = *tracked.since_search.get_mut();
-            assert_eq!(packed >> 10, counter.min(CAP + 1));
+            assert_eq!(packed >> 11, counter.min(CAP + 1));
             let hint = tracked.occupancy_hint();
             assert!(hint != 0 || reference.count() == 0);
+            if tracked.singleton_slot_hint().is_some() {
+                assert!(reference.count() <= 1);
+            }
             if step % 7 == 0 {
                 let repaired = tracked
                     .iter()
@@ -1049,7 +1102,7 @@ mod tests {
                     .map_or(0, |i| i + 1);
                 tracked.repair_occupancy_hint(repaired);
                 assert_eq!(tracked.occupancy_hint(), repaired);
-                assert_eq!(*tracked.since_search.get_mut() >> 10, counter.min(CAP + 1));
+                assert_eq!(*tracked.since_search.get_mut() >> 11, counter.min(CAP + 1));
             }
         }
     }
