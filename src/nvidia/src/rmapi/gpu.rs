@@ -23494,7 +23494,11 @@ mod waiter_tests {
         let mut os = memory::NoOs;
         assert_eq!(
             classes.poll_ready_semsurf_waiters_with_callback_reservations(
-                None, &mut os, 8, |_| None::<()>, |_, _, _| panic!("unexpected emission"),
+                None,
+                &mut os,
+                8,
+                |_| None::<()>,
+                |_, _, _| panic!("unexpected emission"),
             ),
             (0, false)
         );
